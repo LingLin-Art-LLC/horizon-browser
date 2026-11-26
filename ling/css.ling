@@ -1,0 +1,3358 @@
+# CSS: the browser's own stylesheet, the page's <style> blocks, its <link rel=stylesheet>
+# sheets and @imports, and style="" attributes, cascaded per node into a flat style list
+# (indices S_*; see c_base_style for the defaults).
+#
+# Sheets are cut at "}" and "{" (no per-character pass over a whole sheet): @media / @supports
+# / @layer blocks are evaluated against the window (width, height, dark or light), @font-face,
+# @keyframes and the like are skipped. Selectors are parsed into compounds and combinators
+# (descendant, >, +, ~), with classes, ids, attribute tests and the structural pseudo-classes
+# (:first-child, :nth-child(), :not(), :is(), ...); states Horizon never shows (:hover, :focus)
+# never match. Rules are bucketed by their rightmost id / class / tag, and the cascade orders
+# declarations by origin, !important, specificity and source order through one weight per rule.
+# Custom properties (--x) and var() are resolved per node, calc() / min() / max() / clamp() too.
+#
+# Lengths are numbers of px, or encoded: a percentage (L_PCT), calc(% + px) (L_CALC), auto,
+# none -- resolved against the containing width by c_res at layout time.
+
+fn S_DISPLAY() { return 0.0 }
+fn S_COLOR() { return 1.0 }
+fn S_BG() { return 2.0 }
+fn S_SIZE() { return 3.0 }
+fn S_BOLD() { return 4.0 }
+fn S_ALIGN() { return 5.0 }
+fn S_MT() { return 6.0 }
+fn S_MR() { return 7.0 }
+fn S_MB() { return 8.0 }
+fn S_ML() { return 9.0 }
+fn S_PT() { return 10.0 }
+fn S_PR() { return 11.0 }
+fn S_PB() { return 12.0 }
+fn S_PL() { return 13.0 }
+fn S_WIDTH() { return 14.0 }
+fn S_UNDER() { return 15.0 }
+fn S_PRE() { return 16.0 }        # 0 normal, 1 pre, 2 nowrap, 3 pre-wrap / pre-line
+fn S_MONO() { return 17.0 }
+fn S_LIST() { return 18.0 }       # 0 none, 1 disc, 2 decimal, 3 circle / square
+fn S_BORDER() { return 19.0 }     # unused (kept so old indices stay put)
+fn S_BWT() { return 20.0 }        # border widths top right bottom left (px)
+fn S_BST() { return 24.0 }        # border style present per side (1 / 0)
+fn S_BCT() { return 28.0 }        # border colours per side (-2 = currentcolor)
+fn S_RADIUS() { return 32.0 }
+fn S_POS() { return 33.0 }        # 0 static, 1 relative, 2 absolute, 3 fixed, 4 sticky
+fn S_TOP() { return 34.0 }
+fn S_RIGHT() { return 35.0 }
+fn S_BOTTOM() { return 36.0 }
+fn S_LEFT() { return 37.0 }
+fn S_FDIR() { return 38.0 }       # 0 row, 1 column, 2 row-reverse, 3 column-reverse
+fn S_FWRAP() { return 39.0 }
+fn S_JUSTIFY() { return 40.0 }    # 0 start, 1 center, 2 end, 3 between, 4 around, 5 evenly
+fn S_ALIGNI() { return 41.0 }     # 0 stretch, 1 start, 2 center, 3 end, 4 baseline
+fn S_ALIGNS() { return 42.0 }     # -1 auto, else as S_ALIGNI
+fn S_GAPR() { return 43.0 }
+fn S_GAPC() { return 44.0 }
+fn S_GROW() { return 45.0 }
+fn S_SHRINK() { return 46.0 }
+fn S_BASIS() { return 47.0 }
+fn S_HEIGHT() { return 48.0 }
+fn S_MINW() { return 49.0 }
+fn S_MAXW() { return 50.0 }
+fn S_MINH() { return 51.0 }
+fn S_MAXH() { return 52.0 }
+fn S_BOXS() { return 53.0 }       # 1 border-box
+fn S_LH() { return 54.0 }         # 0 normal, > 0 factor of the font size, < 0 minus px
+fn S_TT() { return 55.0 }         # 0 none, 1 uppercase, 2 lowercase, 3 capitalize
+fn S_FLOAT() { return 56.0 }      # 0 none, 1 left, 2 right
+fn S_OVER() { return 57.0 }       # 1 hidden / clip / auto / scroll
+fn S_BGIMG() { return 58.0 }      # url or ""
+fn S_BGSIZE() { return 59.0 }     # 0 auto, 1 cover, 2 contain, 3 stretch
+fn S_GCOLS() { return 60.0 }      # grid-template-columns text or ""
+fn S_GSPAN() { return 61.0 }      # 0 one track, n span n, -1 the whole row
+fn S_ORDER() { return 62.0 }
+fn S_VALIGN() { return 63.0 }     # 0 baseline, 1 middle, 2 top, 3 bottom
+fn S_HIDE() { return 64.0 }       # moved out of view (transform / clip): not drawn when positioned
+fn S_FIT() { return 65.0 }        # object-fit: 0 fill, 1 cover, 2 contain
+fn S_RATIO() { return 66.0 }      # aspect-ratio w / h, 0 none
+fn S_JITEMS() { return 67.0 }     # justify-items (grid): as S_ALIGNI
+fn S_OPAC() { return 68.0 }
+fn S_GAREA() { return 69.0 }      # grid-area (a name, or "r / c / r2 / c2")
+fn S_GCOLV() { return 70.0 }      # grid-column ("2 / 4", "span 2", "1 / -1")
+fn S_GROWV() { return 71.0 }      # grid-row
+fn S_GAREAS() { return 72.0 }     # grid-template-areas (the quoted rows)
+fn S_MASK() { return 73.0 }       # mask-image url: the box's colour shown through that picture
+fn S_CLEAR() { return 74.0 }      # clear: 1 left, 2 right, 3 both
+fn S_BGL() { return 75.0 }        # background layers, top first: [1, angle, [[colour, pos] ...]] gradients, [2, angle, colour, period, line] hatching
+fn S_CLIPTXT() { return 76.0 }    # background-clip: text (the layers colour the text instead)
+fn S_LSP() { return 77.0 }        # letter-spacing px
+fn S_RING() { return 78.0 }       # box-shadow without blur: [width, colour, inset] or []
+fn S_Z() { return 79.0 }          # z-index (0 for auto)
+fn S_TILE() { return 80.0 }       # background-size in px (0: none given), for hairline tiles
+fn S_BLUR() { return 81.0 }       # filter: blur(px)
+fn S_WFIT() { return 82.0 }       # width: max-content / fit-content (shrink to fit)
+fn S_NOPTR() { return 83.0 }      # pointer-events: none (inherited): clicks pass through
+fn S_N() { return 84.0 }
+
+# display values
+fn D_NONE() { return 0.0 }
+fn D_INLINE() { return 1.0 }
+fn D_BLOCK() { return 2.0 }
+fn D_LIST() { return 3.0 }
+fn D_IBLOCK() { return 4.0 }
+fn D_FLEX() { return 5.0 }
+fn D_IFLEX() { return 6.0 }
+fn D_GRID() { return 7.0 }
+fn D_IGRID() { return 8.0 }
+fn D_TABLE() { return 9.0 }
+fn D_ROW() { return 10.0 }
+fn D_CELL() { return 11.0 }
+fn D_ROWS() { return 12.0 }
+fn D_CONTENTS() { return 13.0 }
+fn D_CAPTION() { return 14.0 }
+
+# ── encoded lengths ──
+fn L_AUTO() { return 0.0 - 30000000.0 }
+fn L_NONE() { return 0.0 - 40000000.0 }
+fn L_BAD() { return 0.0 - 50000000.0 }
+fn L_PCT(p) { return 0.0 - 10000000.0 - max(0.0, p) }
+fn L_CALC(pct, px) { return 0.0 - 1000000000.0 - (round(pct * 100.0) * 200000.0 + round(px) + 100000.0) }
+fn c_is_pct(v) { return v <= 0.0 - 10000000.0 && v > 0.0 - 20000000.0 }
+fn c_is_calc(v) { return v <= 0.0 - 1000000000.0 }
+fn c_is_auto(v) { return v == L_AUTO() }
+fn c_is_none(v) { return v == L_NONE() }
+fn c_is_len(v) { return v > 0.0 - 9000000.0 || c_is_pct(v) || c_is_calc(v) }
+fn c_has_pct(v) { return c_is_pct(v) || c_is_calc(v) }
+
+# An encoded length in px against `base` (the containing block's width); auto / none -> `dflt`.
+fn c_res(v, base, dflt) {
+    if v > 0.0 - 9000000.0 { return v }
+    if c_is_pct(v) { return base * (0.0 - 10000000.0 - v) / 100.0 }
+    if c_is_calc(v) {
+        bind r = 0.0 - 1000000000.0 - v
+        bind pc = floor(r / 200000.0)
+        bind px = r - pc * 200000.0 - 100000.0
+        return base * pc / 10000.0 + px
+    }
+    return dflt
+}
+
+# ── colours ──
+# Colours are 0xRRGGBB, plus A * 2^24 for a translucent one (A = alpha * 255, 1 .. 254).
+# -1 transparent / none, -2 currentcolor, -3 not a colour.
+
+fn C_A1() { return 16777216.0 }
+fn c_alpha(c) {
+    if c < C_A1() { return 1.0 }
+    return floor(c / C_A1()) / 255.0
+}
+fn c_rgb24(c) {
+    if c < C_A1() { return c }
+    return c - floor(c / C_A1()) * C_A1()
+}
+# `c` laid over `under` (both colours; translucent ones blend, transparent leaves `under`)
+fn c_over(c, under) {
+    if c < 0.0 { return under }
+    if c < C_A1() { return c }
+    return c_mix(under, c_rgb24(c), c_alpha(c))
+}
+
+fn c_hex(ch) { return str_find("0123456789abcdef", ch) }
+
+fn c_hex6(h) {
+    bind val = 0.0
+    bind k = 0.0
+    bind d = 0.0
+    while k < 6.0 {
+        bind d = c_hex(str_slice(h, k, 1.0))
+        if d < 0.0 { return 0.0 - 1.0 }
+        bind val = val * 16.0 + d
+        bind k = k + 1.0
+    }
+    return val
+}
+
+fn c_with_alpha(rgb, a) {
+    if a <= 0.02 { return 0.0 - 1.0 }
+    if a >= 0.98 { return rgb }
+    return rgb + max(1.0, min(254.0, round(a * 255.0))) * C_A1()
+}
+
+# function arguments "a, b c / d" -> list of trimmed strings
+fn c_args(inner) {
+    bind s = str_replace(str_replace(inner, "/", " "), ",", " ")
+    bind parts = str_split(s, " ")
+    bind out = []
+    bind k = 0.0
+    bind p = ""
+    while k < len(parts) {
+        bind p = str_trim(list_get(parts, k))
+        if p != "" { bind out = list_push(out, p) }
+        bind k = k + 1.0
+    }
+    return out
+}
+
+fn c_alpha_arg(a) {
+    if str_ends_with(a, "%") { return c_num(a) / 100.0 }
+    return c_num(a)
+}
+
+fn c_hsl(h_in, s_in, l_in) {
+    bind h = h_in - floor(h_in / 360.0) * 360.0
+    bind s = max(0.0, min(1.0, s_in))
+    bind l = max(0.0, min(1.0, l_in))
+    bind cc = (1.0 - abs(2.0 * l - 1.0)) * s
+    bind hp = h / 60.0
+    bind x = cc * (1.0 - abs(hp - floor(hp / 2.0) * 2.0 - 1.0))
+    bind r = 0.0
+    bind g = 0.0
+    bind b = 0.0
+    if hp < 1.0 {
+        bind r = cc
+        bind g = x
+    } else if hp < 2.0 {
+        bind r = x
+        bind g = cc
+    } else if hp < 3.0 {
+        bind g = cc
+        bind b = x
+    } else if hp < 4.0 {
+        bind g = x
+        bind b = cc
+    } else if hp < 5.0 {
+        bind r = x
+        bind b = cc
+    } else {
+        bind r = cc
+        bind b = x
+    }
+    bind m = l - cc / 2.0
+    return floor((r + m) * 255.0 + 0.5) * 65536.0 + floor((g + m) * 255.0 + 0.5) * 256.0 + floor((b + m) * 255.0 + 0.5)
+}
+
+fn C_NAMES() { return " black:000000 white:ffffff red:ff0000 green:008000 blue:0000ff gray:808080 grey:808080 silver:c0c0c0 orange:ffa500 yellow:ffff00 purple:800080 navy:000080 teal:008080 maroon:800000 olive:808000 aqua:00ffff cyan:00ffff fuchsia:ff00ff magenta:ff00ff lime:00ff00 pink:ffc0cb brown:a52a2a gold:ffd700 darkgray:a9a9a9 darkgrey:a9a9a9 lightgray:d3d3d3 lightgrey:d3d3d3 whitesmoke:f5f5f5 dodgerblue:1e90ff royalblue:4169e1 steelblue:4682b4 skyblue:87ceeb lightblue:add8e6 darkblue:00008b crimson:dc143c tomato:ff6347 coral:ff7f50 salmon:fa8072 khaki:f0e68c beige:f5f5dc ivory:fffff0 linen:faf0e6 snow:fffafa gainsboro:dcdcdc dimgray:696969 dimgrey:696969 slategray:708090 slategrey:708090 darkslategray:2f4f4f lightslategray:778899 indigo:4b0082 violet:ee82ee orchid:da70d6 plum:dda0dd tan:d2b48c wheat:f5deb3 chocolate:d2691e sienna:a0522d firebrick:b22222 darkred:8b0000 darkgreen:006400 forestgreen:228b22 seagreen:2e8b57 limegreen:32cd32 springgreen:00ff7f turquoise:40e0d0 darkorange:ff8c00 goldenrod:daa520 lavender:e6e6fa mintcream:f5fffa azure:f0ffff aliceblue:f0f8ff antiquewhite:faebd7 aquamarine:7fffd4 bisque:ffe4c4 blanchedalmond:ffebcd blueviolet:8a2be2 burlywood:deb887 cadetblue:5f9ea0 chartreuse:7fff00 cornflowerblue:6495ed cornsilk:fff8dc darkcyan:008b8b darkgoldenrod:b8860b darkkhaki:bdb76b darkmagenta:8b008b darkolivegreen:556b2f darkorchid:9932cc darksalmon:e9967a darkseagreen:8fbc8f darkslateblue:483d8b darkturquoise:00ced1 darkviolet:9400d3 deeppink:ff1493 deepskyblue:00bfff floralwhite:fffaf0 ghostwhite:f8f8ff greenyellow:adff2f honeydew:f0fff0 hotpink:ff69b4 indianred:cd5c5c lawngreen:7cfc00 lemonchiffon:fffacd lightcoral:f08080 lightcyan:e0ffff lightgoldenrodyellow:fafad2 lightgreen:90ee90 lightpink:ffb6c1 lightsalmon:ffa07a lightseagreen:20b2aa lightskyblue:87cefa lightsteelblue:b0c4de lightyellow:ffffe0 mediumaquamarine:66cdaa mediumblue:0000cd mediumorchid:ba55d3 mediumpurple:9370db mediumseagreen:3cb371 mediumslateblue:7b68ee mediumspringgreen:00fa9a mediumturquoise:48d1cc mediumvioletred:c71585 midnightblue:191970 mistyrose:ffe4e1 moccasin:ffe4b5 navajowhite:ffdead oldlace:fdf5e6 olivedrab:6b8e23 orangered:ff4500 palegoldenrod:eee8aa palegreen:98fb98 paleturquoise:afeeee palevioletred:db7093 papayawhip:ffefd5 peachpuff:ffdab9 peru:cd853f powderblue:b0e0e6 rebeccapurple:663399 rosybrown:bc8f8f saddlebrown:8b4513 sandybrown:f4a460 seashell:fff5ee slateblue:6a5acd yellowgreen:9acd32 canvas:ffffff canvastext:000000 linktext:0000ee buttonface:efefef buttontext:000000 field:ffffff fieldtext:000000 graytext:808080 highlight:3390ff " }
+
+# A CSS colour (see C_A1); -3 when `v` is not one.
+fn c_col(v) {
+    bind s = str_trim(v)
+    if s == "" { return 0.0 - 3.0 }
+    if str_starts_with(s, "#") {
+        bind h = str_slice(s, 1.0, str_len(s))
+        if str_len(h) == 3.0 || str_len(h) == 4.0 {
+            bind r = c_hex(str_slice(h, 0.0, 1.0))
+            bind g = c_hex(str_slice(h, 1.0, 1.0))
+            bind b = c_hex(str_slice(h, 2.0, 1.0))
+            if r < 0.0 || g < 0.0 || b < 0.0 { return 0.0 - 3.0 }
+            bind rgb = (r * 17.0) * 65536.0 + (g * 17.0) * 256.0 + b * 17.0
+            if str_len(h) == 4.0 { return c_with_alpha(rgb, c_hex(str_slice(h, 3.0, 1.0)) / 15.0) }
+            return rgb
+        }
+        if str_len(h) == 6.0 || str_len(h) == 8.0 {
+            bind rgb = c_hex6(str_slice(h, 0.0, 6.0))
+            if rgb < 0.0 { return 0.0 - 3.0 }
+            if str_len(h) == 8.0 {
+                bind a1 = c_hex(str_slice(h, 6.0, 1.0))
+                bind a2 = c_hex(str_slice(h, 7.0, 1.0))
+                if a1 >= 0.0 && a2 >= 0.0 { return c_with_alpha(rgb, (a1 * 16.0 + a2) / 255.0) }
+            }
+            return rgb
+        }
+        return 0.0 - 3.0
+    }
+    bind ob = str_find(s, "(")
+    if ob > 0.0 && str_ends_with(s, ")") {
+        bind fname = str_slice(s, 0.0, ob)
+        bind inner = str_slice(s, ob + 1.0, str_len(s) - ob - 2.0)
+        if fname == "rgb" || fname == "rgba" {
+            bind a = c_args(inner)
+            if len(a) < 3.0 { return 0.0 - 3.0 }
+            bind rr = c_num(list_get(a, 0.0))
+            bind gg = c_num(list_get(a, 1.0))
+            bind bb = c_num(list_get(a, 2.0))
+            if str_ends_with(list_get(a, 0.0), "%") {
+                bind rr = rr * 2.55
+                bind gg = gg * 2.55
+                bind bb = bb * 2.55
+            }
+            bind rgb = floor(max(0.0, min(255.0, rr))) * 65536.0 + floor(max(0.0, min(255.0, gg))) * 256.0 + floor(max(0.0, min(255.0, bb)))
+            if len(a) >= 4.0 { return c_with_alpha(rgb, c_alpha_arg(list_get(a, 3.0))) }
+            return rgb
+        }
+        if fname == "hsl" || fname == "hsla" {
+            bind a = c_args(inner)
+            if len(a) < 3.0 { return 0.0 - 3.0 }
+            bind hh = c_num(list_get(a, 0.0))
+            if str_ends_with(list_get(a, 0.0), "turn") { bind hh = hh * 360.0 }
+            bind rgb = c_hsl(hh, c_num(list_get(a, 1.0)) / 100.0, c_num(list_get(a, 2.0)) / 100.0)
+            if len(a) >= 4.0 { return c_with_alpha(rgb, c_alpha_arg(list_get(a, 3.0))) }
+            return rgb
+        }
+        if fname == "light-dark" {
+            bind parts = c_split_top(inner, ",")
+            if len(parts) >= 2.0 {
+                bind pick = sel(st_get("c_pref_dark", 1.0) > 0.5, list_get(parts, 1.0), list_get(parts, 0.0))
+                bind r = c_col(pick)
+                return r
+            }
+        }
+        if fname == "color-mix" {
+            # color-mix(in srgb, A p%, B q%): A and B blended (alpha too; transparent fades)
+            bind parts = c_split_top(inner, ",")
+            if len(parts) >= 3.0 {
+                bind ta = c_tokens(str_trim(list_get(parts, 1.0)))
+                bind tb = c_tokens(str_trim(list_get(parts, 2.0)))
+                bind ca = c_col(list_get(ta, 0.0))
+                bind cb = c_col(list_get(tb, 0.0))
+                bind pa = 0.0 - 1.0
+                bind pb = 0.0 - 1.0
+                if len(ta) >= 2.0 { bind pa = c_num(list_get(ta, 1.0)) / 100.0 }
+                if len(tb) >= 2.0 { bind pb = c_num(list_get(tb, 1.0)) / 100.0 }
+                if pa < 0.0 && pb < 0.0 { bind pa = 0.5 }
+                if pa < 0.0 { bind pa = 1.0 - pb }
+                if ca < 0.0 - 1.5 || cb < 0.0 - 1.5 { return 0.0 - 3.0 }
+                bind aa = sel(ca < 0.0, 0.0, c_alpha(ca))
+                bind ab = sel(cb < 0.0, 0.0, c_alpha(cb))
+                bind alpha = aa * pa + ab * (1.0 - pa)
+                if alpha <= 0.02 { return 0.0 - 1.0 }
+                bind ra = sel(ca < 0.0, c_rgb24(max(0.0, cb)), c_rgb24(ca))
+                bind rb = sel(cb < 0.0, ra, c_rgb24(cb))
+                bind wa = aa * pa / alpha
+                return c_with_alpha(c_mix(rb, ra, wa), alpha)
+            }
+        }
+        if fname == "var" { return 0.0 - 3.0 }
+        return 0.0 - 3.0
+    }
+    if s == "transparent" || s == "none" { return 0.0 - 1.0 }
+    if s == "currentcolor" { return 0.0 - 2.0 }
+    bind names = C_NAMES()
+    bind p = str_find(names, " " + s + ":")
+    if p < 0.0 { return 0.0 - 3.0 }
+    return c_hex6(str_slice(names, p + str_len(s) + 2.0, 6.0))
+}
+
+# The old interface (jsdom): a colour, -1 for none / unknown.
+fn c_color(v) {
+    bind c = c_col(str_lower(v))
+    if c < 0.0 { return 0.0 - 1.0 }
+    return c_rgb24(c)
+}
+
+# ── numbers and lengths ──
+
+# The number at the start of `s` ("12.5px" -> 12.5); 0 when there is none.
+fn c_num(s) {
+    bind e = c_num_end(s)
+    if e < 1.0 { return 0.0 }
+    return to_number(str_slice(s, 0.0, e))
+}
+
+fn c_num_end(s) {
+    bind k = 0.0
+    bind n = str_len(s)
+    while k < n && str_find("0123456789.+-", str_slice(s, k, 1.0)) >= 0.0 {
+        bind k = k + 1.0
+    }
+    return k
+}
+
+fn c_is_numeric(s) {
+    if s == "" { return false }
+    return str_find("0123456789.+-", str_slice(s, 0.0, 1.0)) >= 0.0 && c_num_end(s) > 0.0
+}
+
+# one length token in px (percentages -> L_PCT); L_BAD when it is not one
+fn c_len1(t) {
+    bind s = t
+    if s == "0" || s == "0px" || s == "-0" { return 0.0 }
+    if !c_is_numeric(s) { return L_BAD() }
+    bind e = c_num_end(s)
+    bind n = to_number(str_slice(s, 0.0, e))
+    bind unit = str_slice(s, e, str_len(s) - e)
+    if unit == "px" { return n }
+    if unit == "%" {
+        if n < 0.0 { return L_BAD() }
+        return L_PCT(n)
+    }
+    if unit == "rem" { return n * st_get("c_rsize", 16.0) }
+    if unit == "em" { return n * st_get("c_size", 16.0) }
+    if unit == "vw" || unit == "svw" || unit == "lvw" || unit == "dvw" { return n * st_get("c_vw", 1024.0) / 100.0 }
+    if unit == "vh" || unit == "svh" || unit == "lvh" || unit == "dvh" { return n * st_get("c_vh", 700.0) / 100.0 }
+    if unit == "vmin" { return n * min(st_get("c_vw", 1024.0), st_get("c_vh", 700.0)) / 100.0 }
+    if unit == "vmax" { return n * max(st_get("c_vw", 1024.0), st_get("c_vh", 700.0)) / 100.0 }
+    if unit == "pt" { return n * 1.3333 }
+    if unit == "pc" { return n * 16.0 }
+    if unit == "ch" || unit == "ex" || unit == "cap" || unit == "ic" { return n * st_get("c_size", 16.0) * 0.5 }
+    if unit == "lh" { return n * st_get("c_size", 16.0) * 1.2 }
+    if unit == "cm" { return n * 37.8 }
+    if unit == "mm" { return n * 3.78 }
+    if unit == "q" { return n * 0.945 }
+    if unit == "in" { return n * 96.0 }
+    if unit == "" { return n }
+    return L_BAD()
+}
+
+# A length value: px, or encoded (%, calc with %, auto, none); L_BAD when unusable.
+fn c_len(v) {
+    bind s = str_trim(v)
+    if s == "auto" { return L_AUTO() }
+    if s == "none" { return L_NONE() }
+    if str_starts_with(s, "calc(") || str_starts_with(s, "min(") || str_starts_with(s, "max(") || str_starts_with(s, "clamp(") || str_starts_with(s, "-webkit-calc(") {
+        bind r = c_calc(s)
+        return r
+    }
+    if s == "fit-content" || s == "max-content" || s == "min-content" || str_starts_with(s, "fit-content(") || s == "-webkit-fill-available" || s == "stretch" { return L_AUTO() }
+    bind r = c_len1(s)
+    return r
+}
+
+# ── calc() ──
+# Values are pairs [px, pct] (unitless numbers flagged with a third entry); min / max / clamp
+# with percentages resolve them against the window width (the containing width is not known yet).
+
+fn c_calc(s) {
+    bind t = str_replace(str_replace(str_replace(str_replace(str_replace(s, "(", " ( "), ")", " ) "), "*", " * "), "/", " / "), ",", " , ")
+    bind parts = str_split(t, " ")
+    st_lclear("cx_t")
+    bind k = 0.0
+    bind p = ""
+    while k < len(parts) {
+        bind p = str_trim(list_get(parts, k))
+        if p != "" { st_lpush("cx_t", p) }
+        bind k = k + 1.0
+    }
+    st_set("cx_i", 0.0)
+    st_set("cx_bad", 0.0)
+    bind r = c_cx_factor()
+    if st_get("cx_bad", 0.0) > 0.5 { return L_BAD() }
+    bind px = list_get(r, 0.0)
+    bind pc = list_get(r, 1.0)
+    if abs(pc) < 0.0001 { return px }
+    if abs(px) < 0.01 && pc > 0.0 { return L_PCT(pc) }
+    if pc < 0.0 { return px + pc * st_get("c_vw", 1024.0) / 100.0 }
+    return L_CALC(pc, px)
+}
+
+fn c_cx_peek() { return st_lget("cx_t", st_get("cx_i", 0.0)) }
+fn c_cx_has() { return st_get("cx_i", 0.0) < st_llen("cx_t") }
+fn c_cx_next() {
+    bind t = c_cx_peek()
+    st_set("cx_i", st_get("cx_i", 0.0) + 1.0)
+    return t
+}
+
+fn c_cx_expr() {
+    bind a = c_cx_term()
+    bind op = ""
+    bind b = []
+    while c_cx_has() && (c_cx_peek() == "+" || c_cx_peek() == "-") {
+        bind op = c_cx_next()
+        bind b = c_cx_term()
+        if op == "+" { bind a = [list_get(a, 0.0) + list_get(b, 0.0), list_get(a, 1.0) + list_get(b, 1.0), 0.0] } else { bind a = [list_get(a, 0.0) - list_get(b, 0.0), list_get(a, 1.0) - list_get(b, 1.0), 0.0] }
+    }
+    return a
+}
+
+fn c_cx_term() {
+    bind a = c_cx_factor()
+    bind op = ""
+    bind b = []
+    bind f = 0.0
+    while c_cx_has() && (c_cx_peek() == "*" || c_cx_peek() == "/") {
+        bind op = c_cx_next()
+        bind b = c_cx_factor()
+        if op == "*" {
+            if list_get(a, 2.0) > 0.5 {
+                bind f = list_get(a, 0.0)
+                bind a = [list_get(b, 0.0) * f, list_get(b, 1.0) * f, list_get(b, 2.0)]
+            } else {
+                bind f = list_get(b, 0.0)
+                bind a = [list_get(a, 0.0) * f, list_get(a, 1.0) * f, 0.0]
+            }
+        } else {
+            bind f = list_get(b, 0.0)
+            if f == 0.0 { bind f = 1.0 }
+            bind a = [list_get(a, 0.0) / f, list_get(a, 1.0) / f, list_get(a, 2.0)]
+        }
+    }
+    return a
+}
+
+# a percentage pair as px against the window width (min / max / clamp cannot keep it symbolic)
+fn c_cx_flat(a) { return list_get(a, 0.0) + list_get(a, 1.0) * st_get("c_vw", 1024.0) / 100.0 }
+
+fn c_cx_factor() {
+    if !c_cx_has() {
+        st_set("cx_bad", 1.0)
+        return [0.0, 0.0, 0.0]
+    }
+    bind t = c_cx_next()
+    if t == "(" {
+        bind r = c_cx_expr()
+        if c_cx_peek() == ")" { c_cx_next() }
+        return r
+    }
+    if t == "calc" || t == "-webkit-calc" {
+        c_cx_next()
+        bind r = c_cx_expr()
+        if c_cx_peek() == ")" { c_cx_next() }
+        return r
+    }
+    if t == "min" || t == "max" || t == "clamp" {
+        c_cx_next()
+        bind vals = []
+        bind v = []
+        bind going = true
+        while going && c_cx_has() {
+            bind v = c_cx_expr()
+            bind vals = list_push(vals, c_cx_flat(v))
+            if c_cx_peek() == "," { c_cx_next() } else { bind going = false }
+        }
+        if c_cx_peek() == ")" { c_cx_next() }
+        if len(vals) < 1.0 { return [0.0, 0.0, 0.0] }
+        bind r = list_get(vals, 0.0)
+        bind k = 1.0
+        if t == "clamp" && len(vals) >= 3.0 { return [max(list_get(vals, 0.0), min(list_get(vals, 1.0), list_get(vals, 2.0))), 0.0, 0.0] }
+        while k < len(vals) {
+            if t == "min" { bind r = min(r, list_get(vals, k)) } else { bind r = max(r, list_get(vals, k)) }
+            bind k = k + 1.0
+        }
+        return [r, 0.0, 0.0]
+    }
+    if t == "-" {
+        bind r = c_cx_factor()
+        return [0.0 - list_get(r, 0.0), 0.0 - list_get(r, 1.0), list_get(r, 2.0)]
+    }
+    if c_is_numeric(t) {
+        bind e = c_num_end(t)
+        if e == str_len(t) { return [to_number(t), 0.0, 1.0] }
+        bind n = c_len1(t)
+        if c_is_pct(n) { return [0.0, 0.0 - 10000000.0 - n, 0.0] }
+        if n == L_BAD() { st_set("cx_bad", 1.0) }
+        return [n, 0.0, 0.0]
+    }
+    st_set("cx_bad", 1.0)
+    return [0.0, 0.0, 0.0]
+}
+
+# font-size: keywords, lengths (em / % of the parent's size)
+fn c_size(v, parent) {
+    bind s = str_trim(v)
+    if s == "xx-small" { return 9.0 }
+    if s == "x-small" { return 10.0 }
+    if s == "small" { return 13.0 }
+    if s == "medium" { return 16.0 }
+    if s == "large" { return 18.0 }
+    if s == "x-large" { return 24.0 }
+    if s == "xx-large" { return 32.0 }
+    if s == "xxx-large" { return 48.0 }
+    if s == "smaller" { return parent * 0.83 }
+    if s == "larger" { return parent * 1.2 }
+    if s == "inherit" { return parent }
+    bind keep = st_get("c_size", 16.0)
+    st_set("c_size", parent)
+    bind n = c_len(s)
+    st_set("c_size", keep)
+    if c_is_pct(n) || c_is_calc(n) { bind n = c_res(n, parent, parent) }
+    if n == L_BAD() || n == L_AUTO() || n == L_NONE() || n < 1.0 { return 0.0 - 1.0 }
+    return max(6.0, min(n, 160.0))
+}
+
+# split at `ch` outside parentheses and quotes
+fn c_split_top(s, ch) {
+    bind parts = str_split(s, ch)
+    if len(parts) < 2.0 { return parts }
+    bind out = []
+    bind acc = ""
+    bind have = false
+    bind k = 0.0
+    bind p = ""
+    while k < len(parts) {
+        bind p = list_get(parts, k)
+        if have { bind acc = acc + ch + p } else { bind acc = p }
+        bind have = true
+        if len(str_split(acc, "(")) == len(str_split(acc, ")")) && len(str_split(acc, "\"")) - (floor((len(str_split(acc, "\"")) - 1.0) / 2.0) * 2.0) == 1.0 {
+            bind out = list_push(out, acc)
+            bind have = false
+        }
+        bind k = k + 1.0
+    }
+    if have { bind out = list_push(out, acc) }
+    return out
+}
+
+# whitespace-separated tokens, keeping (...) groups whole
+fn c_tokens(v) {
+    bind t = str_replace(str_replace(str_replace(v, "\n", " "), "\t", " "), "\r", " ")
+    bind parts = c_split_top(t, " ")
+    bind out = []
+    bind k = 0.0
+    bind p = ""
+    while k < len(parts) {
+        bind p = str_trim(list_get(parts, k))
+        if p != "" { bind out = list_push(out, p) }
+        bind k = k + 1.0
+    }
+    return out
+}
+
+# 1-4 values -> [t, r, b, l] (encoded lengths; L_BAD entries for unusable ones)
+fn c_box4(v) {
+    bind toks = c_tokens(v)
+    bind vals = []
+    bind k = 0.0
+    while k < len(toks) && k < 4.0 {
+        bind vals = list_push(vals, c_len(list_get(toks, k)))
+        bind k = k + 1.0
+    }
+    bind n = len(vals)
+    if n < 0.5 { return [L_BAD(), L_BAD(), L_BAD(), L_BAD()] }
+    if n == 1.0 { return [list_get(vals, 0.0), list_get(vals, 0.0), list_get(vals, 0.0), list_get(vals, 0.0)] }
+    if n == 2.0 { return [list_get(vals, 0.0), list_get(vals, 1.0), list_get(vals, 0.0), list_get(vals, 1.0)] }
+    if n == 3.0 { return [list_get(vals, 0.0), list_get(vals, 1.0), list_get(vals, 2.0), list_get(vals, 1.0)] }
+    return vals
+}
+
+# url(...) inside a value -> the address ("" when none)
+fn c_url_of(raw) {
+    bind p = str_find(str_lower(raw), "url(")
+    if p < 0.0 { return "" }
+    bind rest = str_slice(raw, p + 4.0, str_len(raw))
+    bind e = str_find(rest, ")")
+    if e < 0.0 { return "" }
+    bind u = str_trim(str_slice(rest, 0.0, e))
+    if str_starts_with(u, "\"") || str_starts_with(u, "'") { bind u = str_slice(u, 1.0, str_len(u) - 2.0) }
+    return str_trim(u)
+}
+
+# ── the user-agent sheet ──
+
+fn UA_CSS() { return "html,body,address,article,aside,blockquote,center,dd,details,dialog,div,dl,dt,fieldset,figcaption,figure,footer,form,h1,h2,h3,h4,h5,h6,header,hgroup,hr,legend,main,menu,nav,ol,p,pre,section,summary,ul,search,optgroup,option{display:block} head,script,style,title,meta,link,base,template,noscript,datalist,param,source,track,area,map,noembed,noframes,rp,object,embed,[hidden],audio:not([controls]),dialog:not([open]),input[type=hidden]{display:none} details:not([open])>:not(summary){display:none} table{display:table;border-spacing:2px;text-align:left;border-color:gray} tr{display:table-row} td,th{display:table-cell;padding:1px;vertical-align:middle} thead,tbody,tfoot{display:table-row-group} caption{display:table-caption;text-align:center} col,colgroup{display:none} th{font-weight:bold;text-align:center} li{display:list-item} body{margin:8px;line-height:normal} h1{font-size:2em;font-weight:bold;margin:.67em 0} h2{font-size:1.5em;font-weight:bold;margin:.83em 0} h3{font-size:1.17em;font-weight:bold;margin:1em 0} h4{font-size:1em;font-weight:bold;margin:1.33em 0} h5{font-size:.83em;font-weight:bold;margin:1.67em 0} h6{font-size:.67em;font-weight:bold;margin:2.33em 0} p,dl,figure,blockquote{margin:1em 0} blockquote,figure{margin-left:40px;margin-right:40px} ul,ol,menu{margin:1em 0;padding-left:40px} ul{list-style-type:disc} ol{list-style-type:decimal} ul ul,ol ul{list-style-type:circle;margin:0} ol ol,ul ol{margin:0} dd{margin-left:40px} b,strong,dt{font-weight:bold} u,ins{text-decoration:underline} pre{white-space:pre;font-family:monospace;margin:1em 0} code,kbd,samp,tt{font-family:monospace} small,sub,sup{font-size:smaller} big{font-size:larger} center{text-align:center} a{text-decoration:underline} input,select,textarea,button{display:inline-block} img,svg,video,audio,canvas,iframe{display:inline-block} iframe{border:2px solid #888} hr{margin:.5em 0} fieldset{margin:0 2px;padding:.35em .75em .625em;border:1px solid #999} legend{padding:0 2px} mark{background-color:#ff0;color:#000}" }
+
+# Horizon's own reading look (pages without stylesheets, and pages that ask for dark)
+fn UA_DARK() { return "body{color:#e6e0f0} a{color:#6aa8ff} pre{background-color:#161616;padding:10px} blockquote{padding-left:12px;border-left:2px solid #3c3c3c;margin-left:24px} mark{background-color:#806000;color:#fff} hr{border-top:1px solid #444} fieldset{border-color:#444} iframe{border-color:#444}" }
+fn UA_LIGHT() { return "body{color:#000} a{color:#0000ee} hr{border-top:1px solid #aaa}" }
+
+# The colours a page starts from: Horizon's dark ground, or white when the page styles itself.
+fn c_ground() { return sel(st_get("c_dark", 1.0) > 0.5, C_VIEW(), C_WHITE()) }
+fn c_ink() { return sel(st_get("c_dark", 1.0) > 0.5, 15131888.0, 0.0) }
+
+# ── rules ──
+# r_steps  the parsed selector (see c_parse_sel)   r_decl  its declarations (c_decls)
+# r_w      the cascade weight (origin tier, specificity, order)   r_pe  0, or 1 ::before, 2 ::after
+# rb:<key> the rules whose rightmost compound has that id (#x), class (.x), tag (tx) or none (*)
+
+fn c_reset() {
+    st_lclear("r_steps")
+    st_lclear("r_decl")
+    st_lclear("r_w")
+    st_lclear("r_pe")
+    st_lclear("r_req")
+    bind keys = st_get("rb_keys", [])
+    bind k = 0.0
+    while k < len(keys) {
+        st_lclear("rb:" + list_get(keys, k))
+        bind k = k + 1.0
+    }
+    st_set("rb_keys", [])
+    st_set("r_count", 0.0)
+    st_set("c_tier", 0.0)
+    st_set("c_base", [])
+    st_set("c_struct", 0.0)
+    st_set("c_sib", 0.0)
+    bind na = st_llen("au_keys")
+    bind q = 0.0
+    while q < na {
+        st_del(st_lget("au_keys", q))
+        bind q = q + 1.0
+    }
+    st_lclear("au_keys")
+    # the presentational attributes (c_hints) count by value; the ones pseudo-classes test
+    # (href, checked, disabled ...) by being there (c_share_key)
+    bind hint = ["align", "bgcolor", "background", "width", "height", "valign", "color", "size", "face", "border", "cellpadding", "text", "type"]
+    bind q = 0.0
+    while q < len(hint) {
+        c_attr_used(list_get(hint, q))
+        bind q = q + 1.0
+    }
+    st_set("c_imports", 0.0)
+    c_add_sheet(UA_CSS())
+    if st_get("c_dark", 1.0) > 0.5 { c_add_sheet(UA_DARK()) } else { c_add_sheet(UA_LIGHT()) }
+    st_set("c_tier", 1.0)
+    return 0.0
+}
+
+# every node styles again (classes, attributes or the tree changed)
+fn c_invalidate() {
+    st_lclear("n_sf")
+    st_lclear("n_ci")
+    st_lclear("n_hv")
+    st_lclear("n_bef")
+    st_lclear("n_aft")
+    st_lclear("n_pb")
+    st_lclear("n_pa")
+    st_lclear("n_af")
+    st_lclear("n_anc")
+    st_lclear("n_of")
+    st_lclear("n_own")
+    # remembered walks and sibling numbers
+    bind n = st_llen("dm_keys")
+    bind k = 0.0
+    while k < n {
+        st_del(st_lget("dm_keys", k))
+        bind k = k + 1.0
+    }
+    st_lclear("dm_keys")
+    st_lclear("n_sibf")
+    st_lclear("sib_parents")
+    bind n = st_llen("ss_keys")
+    bind k = 0.0
+    while k < n {
+        st_del(st_lget("ss_keys", k))
+        bind k = k + 1.0
+    }
+    st_lclear("ss_keys")
+    # the custom properties nodes declared
+    bind n = st_llen("cv_keys")
+    bind k = 0.0
+    while k < n {
+        st_del(st_lget("cv_keys", k))
+        bind k = k + 1.0
+    }
+    st_lclear("cv_keys")
+    return 0.0
+}
+
+fn c_strip_comments(s) {
+    if str_find(s, "/*") < 0.0 { return s }
+    bind parts = str_split(s, "/*")
+    bind out = list_get(parts, 0.0)
+    bind k = 1.0
+    bind p = ""
+    bind e = 0.0
+    while k < len(parts) {
+        bind p = list_get(parts, k)
+        bind e = str_find(p, "*/")
+        if e >= 0.0 { bind out = out + " " + str_slice(p, e + 2.0, str_len(p)) }
+        bind k = k + 1.0
+    }
+    return out
+}
+
+# A stylesheet, in order. Blocks nest through @media and friends; each "}" closes the
+# innermost one. The stack: cp_kind (1 a rule, 2 an at-rule that applies, 3 one that does not).
+fn c_add_sheet(css) {
+    bind s = c_strip_comments(css)
+    bind pieces = str_split(s, "}")
+    bind np = len(pieces)
+    bind depth = 0.0
+    bind off = 0.0
+    bind k = 0.0
+    bind piece = ""
+    bind parts = []
+    bind nparts = 0.0
+    bind j = 0.0
+    bind pre = ""
+    bind stmts = []
+    bind kind = 0.0
+    bind body = ""
+    while k < np && st_get("r_count", 0.0) < 30000.0 {
+        bind piece = list_get(pieces, k)
+        bind parts = str_split(piece, "{")
+        bind nparts = len(parts)
+        bind j = 0.0
+        while j < nparts - 1.0 {
+            bind pre = list_get(parts, j)
+            if str_find(pre, ";") >= 0.0 {
+                # statements before the prelude (@import, @charset, @layer a, b;)
+                bind stmts = str_split(pre, ";")
+                if off < 0.5 { c_statements(stmts, len(stmts) - 1.0) }
+                bind pre = list_get(stmts, len(stmts) - 1.0)
+            }
+            bind pre = str_trim(pre)
+            bind kind = 1.0
+            if str_starts_with(pre, "@") {
+                bind kind = sel(c_at_applies(pre), 2.0, 3.0)
+            } else if depth > 0.0 && st_lget("cp_kind", depth - 1.0) == 1.0 {
+                # a rule nested in a rule (CSS nesting): not followed
+                bind kind = 3.0
+            }
+            st_lset("cp_kind", depth, kind)
+            st_lset("cp_pre", depth, pre)
+            if kind == 3.0 { bind off = off + 1.0 }
+            bind depth = depth + 1.0
+            bind j = j + 1.0
+        }
+        bind body = list_get(parts, nparts - 1.0)
+        if nparts > 1.0 {
+            if depth > 0.0 && off < 0.5 && st_lget("cp_kind", depth - 1.0) == 1.0 { c_add_rules(st_lget("cp_pre", depth - 1.0), body) }
+        } else if depth < 0.5 && off < 0.5 && str_find(body, "@") >= 0.0 {
+            bind stmts = str_split(body, ";")
+            c_statements(stmts, len(stmts))
+        }
+        if k < np - 1.0 && depth > 0.0 {
+            bind depth = depth - 1.0
+            if st_lget("cp_kind", depth) == 3.0 { bind off = max(0.0, off - 1.0) }
+        }
+        bind k = k + 1.0
+    }
+    return 0.0
+}
+
+# @import url(x) [media]; the first `n` statements of the list
+fn c_statements(stmts, n) {
+    bind k = 0.0
+    bind t = ""
+    bind u = ""
+    bind rest = ""
+    while k < n {
+        bind t = str_trim(list_get(stmts, k))
+        if str_starts_with(str_lower(t), "@import") {
+            bind u = c_url_of(t)
+            bind rest = str_trim(str_slice(t, 7.0, str_len(t)))
+            if u == "" && (str_starts_with(rest, "\"") || str_starts_with(rest, "'")) {
+                bind u = str_slice(rest, 1.0, str_len(rest))
+                bind u = str_slice(u, 0.0, max(0.0, str_find(u, str_slice(rest, 0.0, 1.0))))
+            }
+            bind rest = str_lower(rest)
+            bind cp = str_find(rest, ")")
+            bind media = ""
+            if cp >= 0.0 { bind media = str_trim(str_slice(rest, cp + 1.0, str_len(rest))) }
+            if str_starts_with(media, "layer") { bind media = "" }
+            if u != "" && (media == "" || c_media_ok(media)) { c_import(u) }
+        }
+        bind k = k + 1.0
+    }
+    return 0.0
+}
+
+# An imported sheet (the page layer fetches it; app.ling's p_fetch_sheet), at most 30.
+fn c_import(u) {
+    if st_get("c_imports", 0.0) >= 30.0 || st_get("c_import_depth", 0.0) >= 4.0 { return 0.0 }
+    st_set("c_imports", st_get("c_imports", 0.0) + 1.0)
+    bind css = p_fetch_sheet(u)
+    if css != "" {
+        st_set("c_import_depth", st_get("c_import_depth", 0.0) + 1.0)
+        c_add_sheet(css)
+        st_set("c_import_depth", st_get("c_import_depth", 0.0) - 1.0)
+    }
+    return 0.0
+}
+
+# Does the at-rule with this prelude apply (its rules are followed)?
+fn c_at_applies(pre_in) {
+    bind pre = str_lower(pre_in)
+    if str_starts_with(pre, "@media") { return c_media_ok(str_trim(str_slice(pre, 6.0, str_len(pre)))) }
+    if str_starts_with(pre, "@supports") {
+        bind q = str_trim(str_slice(pre, 9.0, str_len(pre)))
+        if str_starts_with(q, "not") { return false }
+        # what Horizon does not do
+        if str_find(q, "backdrop-filter") >= 0.0 || str_find(q, "selector(") >= 0.0 || str_find(q, ":has") >= 0.0 || str_find(q, "container") >= 0.0 { return false }
+        return true
+    }
+    if str_starts_with(pre, "@container") {
+        # sizes of containers are not tracked: the query is asked of the window (a container is
+        # usually the page's main column, so this errs on the wide side)
+        bind q = str_trim(str_slice(pre, 10.0, str_len(pre)))
+        if !str_starts_with(q, "(") && str_find(q, "(") > 0.0 && !str_starts_with(q, "not") { bind q = str_slice(q, str_find(q, "("), str_len(q)) }
+        bind q = str_replace(str_replace(q, "inline-size", "width"), "block-size", "height")
+        return c_media_ok(q)
+    }
+    if str_starts_with(pre, "@layer") || str_starts_with(pre, "@document") || str_starts_with(pre, "@-moz-document") || str_starts_with(pre, "@scope") { return true }
+    return false
+}
+
+# A media query list against the window: width / height, dark or light, a mouse, no print.
+fn c_media_ok(q_in) {
+    bind q = str_trim(q_in)
+    if q == "" || q == "all" || q == "screen" { return true }
+    bind alts = c_split_top(q, ",")
+    bind k = 0.0
+    while k < len(alts) {
+        if c_media_one(str_trim(list_get(alts, k))) { return true }
+        bind k = k + 1.0
+    }
+    return false
+}
+
+fn c_media_one(q_in) {
+    bind q = q_in
+    bind neg = false
+    if str_starts_with(q, "not ") {
+        bind neg = true
+        bind q = str_slice(q, 4.0, str_len(q))
+    }
+    if str_starts_with(q, "only ") { bind q = str_slice(q, 5.0, str_len(q)) }
+    bind ok = true
+    bind head = q
+    bind par = str_find(q, "(")
+    if par >= 0.0 { bind head = str_slice(q, 0.0, par) }
+    if str_find(head, "print") >= 0.0 || str_find(head, "speech") >= 0.0 || str_find(head, "tv") >= 0.0 || str_find(head, "handheld") >= 0.0 || str_find(head, "projection") >= 0.0 { bind ok = false }
+    bind feats = str_split(q, "(")
+    bind j = 1.0
+    bind f = ""
+    bind e = 0.0
+    while ok && j < len(feats) {
+        bind f = list_get(feats, j)
+        bind e = str_find(f, ")")
+        if e >= 0.0 { bind f = str_slice(f, 0.0, e) }
+        if !c_media_feature(str_trim(f)) { bind ok = false }
+        bind j = j + 1.0
+    }
+    if neg { return !ok }
+    return ok
+}
+
+fn c_mq_len(v) {
+    bind s = str_trim(v)
+    if str_ends_with(s, "em") { return c_num(s) * 16.0 }
+    bind n = c_len1(s)
+    if n == L_BAD() { return 0.0 }
+    return n
+}
+
+fn c_media_feature(f) {
+    bind vw = st_get("c_vw", 1024.0)
+    bind vh = st_get("c_vh", 700.0)
+    bind colon = str_find(f, ":")
+    if colon < 0.0 {
+        # range syntax: (width >= 600px), (400px <= width <= 900px), or a bare name
+        bind g = str_replace(str_replace(f, ">=", " ge "), "<=", " le ")
+        bind g = str_replace(str_replace(g, ">", " gt "), "<", " lt ")
+        bind t = c_tokens(g)
+        if len(t) == 3.0 {
+            bind name = list_get(t, 0.0)
+            bind op = list_get(t, 1.0)
+            bind val = list_get(t, 2.0)
+            if name != "width" && name != "height" {
+                # 600px < width: flip it round
+                bind val = list_get(t, 0.0)
+                bind name = list_get(t, 2.0)
+                if op == "ge" { bind op = "le" } else if op == "le" { bind op = "ge" } else if op == "gt" { bind op = "lt" } else { bind op = "gt" }
+            }
+            bind x = sel(name == "height", vh, vw)
+            bind n = c_mq_len(val)
+            if op == "ge" { return x >= n }
+            if op == "le" { return x <= n }
+            if op == "gt" { return x > n }
+            return x < n
+        }
+        if len(t) == 5.0 {
+            bind lo = c_mq_len(list_get(t, 0.0))
+            bind hi = c_mq_len(list_get(t, 4.0))
+            bind x = sel(list_get(t, 2.0) == "height", vh, vw)
+            return x >= lo && x <= hi
+        }
+        if f == "hover" || f == "pointer" || f == "color" || f == "any-hover" || f == "any-pointer" { return true }
+        return false
+    }
+    bind name = str_trim(str_slice(f, 0.0, colon))
+    bind val = str_trim(str_slice(f, colon + 1.0, str_len(f)))
+    if name == "min-width" { return vw >= c_mq_len(val) }
+    if name == "max-width" { return vw <= c_mq_len(val) }
+    if name == "min-height" { return vh >= c_mq_len(val) }
+    if name == "max-height" { return vh <= c_mq_len(val) }
+    if name == "min-device-width" { return vw >= c_mq_len(val) }
+    if name == "max-device-width" { return vw <= c_mq_len(val) }
+    if name == "prefers-color-scheme" { return (val == "dark") == (st_get("c_pref_dark", 1.0) > 0.5) }
+    if name == "prefers-reduced-motion" { return val == "reduce" }
+    if name == "prefers-contrast" || name == "forced-colors" || name == "inverted-colors" { return val == "no-preference" || val == "none" }
+    if name == "hover" || name == "any-hover" { return val == "hover" }
+    if name == "pointer" || name == "any-pointer" { return val == "fine" }
+    if name == "orientation" { return (val == "landscape") == (vw >= vh) }
+    if name == "display-mode" { return val == "browser" }
+    if name == "scripting" { return val == "enabled" }
+    if name == "update" { return val == "fast" }
+    if name == "min-resolution" || name == "-webkit-min-device-pixel-ratio" || name == "min--moz-device-pixel-ratio" || name == "min-device-pixel-ratio" {
+        return c_num(val) <= 1.0 || str_ends_with(val, "dpi") && c_num(val) <= 96.0
+    }
+    if name == "max-resolution" || name == "-webkit-max-device-pixel-ratio" || name == "max-device-pixel-ratio" { return true }
+    if name == "min-aspect-ratio" || name == "max-aspect-ratio" || name == "aspect-ratio" {
+        bind sl = str_split(val, "/")
+        bind ar = c_num(list_get(sl, 0.0))
+        if len(sl) >= 2.0 && c_num(str_trim(list_get(sl, 1.0))) > 0.0 { bind ar = ar / c_num(str_trim(list_get(sl, 1.0))) }
+        if name == "min-aspect-ratio" { return vw / vh >= ar }
+        if name == "max-aspect-ratio" { return vw / vh <= ar }
+        return abs(vw / vh - ar) < 0.01
+    }
+    return false
+}
+
+# Declarations "a: b; c: d !important" -> flat list [key, value lowercased, value as written,
+# important (1 / 0), pass (0 custom property, 1 font size, 2 the rest), ...]. A ";" inside
+# parentheses (data: URLs) does not end a declaration.
+fn c_decls(body) {
+    bind parts = c_split_top(body, ";")
+    bind out = []
+    bind k = 0.0
+    bind d = ""
+    bind colon = 0.0
+    bind key = ""
+    bind raw = ""
+    bind imp = 0.0
+    bind ip = 0.0
+    while k < len(parts) {
+        bind d = list_get(parts, k)
+        bind colon = str_find(d, ":")
+        if colon > 0.0 {
+            bind key = str_lower(str_trim(str_slice(d, 0.0, colon)))
+            bind raw = str_trim(str_slice(d, colon + 1.0, str_len(d)))
+            bind imp = 0.0
+            bind ip = str_find(str_lower(raw), "!important")
+            if ip >= 0.0 {
+                bind imp = 1.0
+                bind raw = str_trim(str_slice(raw, 0.0, ip))
+            }
+            if str_starts_with(key, "--") {
+                bind out = list_push(list_push(list_push(list_push(list_push(out, key), raw), raw), imp), 0.0)
+            } else if key != "" && raw != "" {
+                bind out = list_push(list_push(list_push(list_push(list_push(out, key), str_lower(raw)), raw), imp), sel(key == "font-size" || key == "font", 1.0, 2.0))
+            }
+        }
+        bind k = k + 1.0
+    }
+    return out
+}
+
+fn c_add_rules(prelude, body) {
+    bind decls = c_decls(body)
+    if len(decls) < 1.0 { return 0.0 }
+    bind sels = c_split_top(prelude, ",")
+    bind j = 0.0
+    bind steps = []
+    bind tier = st_get("c_tier", 1.0)
+    bind order = 0.0
+    while j < len(sels) {
+        bind steps = c_parse_sel(list_get(sels, j))
+        if len(steps) > 0.0 {
+            bind order = st_get("r_count", 0.0)
+            st_lpush("r_steps", steps)
+            st_lpush("r_decl", decls)
+            st_lpush("r_w", tier * 1000000000000.0 + min(st_get("cps_spec", 0.0), 9000000.0) * 100000.0 + min(order, 99999.0))
+            st_lpush("r_pe", st_get("cps_pe", 0.0))
+            st_lpush("r_req", c_required(steps))
+            c_bucket_add(c_bucket_key(list_get(steps, 0.0)), order)
+            st_set("r_count", order + 1.0)
+        }
+        bind j = j + 1.0
+    }
+    return 0.0
+}
+
+# What a rule's ancestors must have: the key (#id, .class, ttag) of each compound reached
+# from the subject through descendant / child combinators. A node whose ancestors lack one
+# cannot match, which is found without walking the tree (an ancestor filter, as browsers do).
+fn c_required(steps) {
+    bind out = []
+    bind k = 1.0
+    bind comb = ""
+    bind key = ""
+    while k + 1.0 < len(steps) {
+        bind comb = list_get(steps, k)
+        if comb != " " && comb != ">" { return out }
+        bind key = c_bucket_key(list_get(steps, k + 1.0))
+        if key != "*" { bind out = list_push(out, " " + key + " ") }
+        bind k = k + 2.0
+    }
+    return out
+}
+
+# a node's own keys " ttag #id .a .b " (made once per node)
+fn c_own(p) {
+    if st_lget("n_of", p) > 0.5 { return st_lget("n_own", p) }
+    c_node_info(p)
+    bind mine = " t" + n_tag(p) + " "
+    if st_lget("n_id", p) != "" { bind mine = mine + "#" + st_lget("n_id", p) + " " }
+    bind cl = str_split(str_trim(st_lget("n_cls", p)), " ")
+    bind k = 0.0
+    while k < len(cl) {
+        if list_get(cl, k) != "" { bind mine = mine + "." + list_get(cl, k) + " " }
+        bind k = k + 1.0
+    }
+    bind pattrs = n_attrs(p)
+    bind an = c_attr_names(pattrs)
+    bind k = 0.0
+    bind av = ""
+    while k < len(an) {
+        bind mine = mine + "[" + list_get(an, k) + " "
+        bind av = str_lower(h_attr_of(pattrs, list_get(an, k)))
+        if av != "" && str_find(av, " ") < 0.0 { bind mine = mine + "[" + list_get(an, k) + "=" + av + " " }
+        bind k = k + 1.0
+    }
+    st_lset("n_own", p, mine)
+    st_lset("n_of", p, 1.0)
+    return mine
+}
+
+# the keys of node i's ancestors, " ttag #id .cls ... " (made once per node, parents first)
+fn c_anc(i) {
+    if st_lget("n_af", i) > 0.5 { return st_lget("n_anc", i) }
+    bind p = n_par(i)
+    bind out = " "
+    if p > 0.0 { bind out = c_anc(p) + c_own(p) }
+    st_lset("n_anc", i, out)
+    st_lset("n_af", i, 1.0)
+    return out
+}
+
+# could compound `comp` match node p at all (its key among p's own)?
+fn c_maybe(comp, p) {
+    bind ck = list_get(comp, 5.0)
+    if ck == "" || ck == 0.0 { return true }
+    return str_find(c_own(p), ck) >= 0.0
+}
+
+fn c_bucket_key(comp) {
+    if list_get(comp, 1.0) != "" { return "#" + list_get(comp, 1.0) }
+    # an exact attribute value is the most telling key ([data-variant=primary])
+    bind ats = list_get(comp, 3.0)
+    bind q = 0.0
+    while q < len(ats) {
+        if list_get(list_get(ats, q), 1.0) == "=" && list_get(list_get(ats, q), 2.0) != "" && str_find(list_get(list_get(ats, q), 2.0), " ") < 0.0 { return "[" + list_get(list_get(ats, q), 0.0) + "=" + list_get(list_get(ats, q), 2.0) }
+        bind q = q + 1.0
+    }
+    bind cls = list_get(comp, 2.0)
+    if len(cls) > 0.0 { return "." + list_get(cls, 0.0) }
+    if list_get(comp, 0.0) != "" { return "t" + list_get(comp, 0.0) }
+    # attribute-only compounds ([data-theme=dark], [hidden]) by their first attribute's name
+    bind at = list_get(comp, 3.0)
+    if len(at) > 0.0 { return "[" + list_get(list_get(at, 0.0), 0.0) }
+    bind ps = list_get(comp, 4.0)
+    if len(ps) > 0.0 && list_get(list_get(ps, 0.0), 0.0) == "root" { return "thtml" }
+    return "*"
+}
+
+# the attribute names in an attribute string (a rough cut: a word in a quoted value may
+# show up too, which only costs a bucket that does not match)
+fn c_attr_names(attrs) {
+    bind out = []
+    if attrs == "" { return out }
+    bind toks = str_split(str_replace(str_replace(attrs, "\n", " "), "\t", " "), " ")
+    bind k = 0.0
+    bind t = ""
+    bind e = 0.0
+    while k < len(toks) {
+        bind t = list_get(toks, k)
+        bind e = str_find(t, "=")
+        if e > 0.0 {
+            bind t = str_slice(t, 0.0, e)
+        }
+        if t != "" && e != 0.0 && str_find(t, "\"") < 0.0 && str_find(t, "'") < 0.0 && str_find(t, "/") < 0.0 && str_find(t, ":") < 0.0 {
+            bind out = list_push(out, str_lower(t))
+        }
+        bind k = k + 1.0
+    }
+    return out
+}
+
+fn c_bucket_add(key, r) {
+    if st_llen("rb:" + key) < 0.5 { st_set("rb_keys", list_push(st_get("rb_keys", []), key)) }
+    st_lpush("rb:" + key, r)
+    return 0.0
+}
+
+# ── selectors ──
+# A selector parses into compounds and combinators, rightmost first:
+#   [compound, combinator, compound, ...]   combinator " ", ">", "+" or "~"
+#   compound [tag, id, [classes], [[attr, op, value]], [[pseudo, a, b, [selectors]]]]
+# [] for one that cannot match here (:hover, ::placeholder, :has ...). Its specificity goes to
+# cps_spec (ids * 10000 + classes * 100 + tags), a ::before / ::after to cps_pe.
+
+fn c_delim(ch) { return str_find(" >+~.#[:,()*|&\t\n", ch) >= 0.0 }
+
+# the name at k (CSS escapes kept as their character); its end -> c_rn_end
+fn c_read_name(s, k_in) {
+    bind k = k_in
+    bind n = str_len(s)
+    bind out = ""
+    bind ch = ""
+    while k < n {
+        bind ch = str_slice(s, k, 1.0)
+        if ch == "\\" && k + 1.0 < n {
+            bind out = out + str_slice(s, k + 1.0, 1.0)
+            bind k = k + 2.0
+        } else if c_delim(ch) {
+            st_set("c_rn_end", k)
+            return out
+        } else {
+            bind out = out + ch
+            bind k = k + 1.0
+        }
+    }
+    st_set("c_rn_end", k)
+    return out
+}
+
+# the text of a ( ... ) group starting at k (k is the "("); its end (after ")") -> c_rn_end
+fn c_read_group(s, k_in) {
+    bind k = k_in + 1.0
+    bind n = str_len(s)
+    bind dep = 1.0
+    bind start = k
+    bind ch = ""
+    while k < n {
+        bind ch = str_slice(s, k, 1.0)
+        if ch == "(" { bind dep = dep + 1.0 }
+        if ch == ")" {
+            bind dep = dep - 1.0
+            if dep < 0.5 {
+                st_set("c_rn_end", k + 1.0)
+                return str_slice(s, start, k - start)
+            }
+        }
+        bind k = k + 1.0
+    }
+    st_set("c_rn_end", n)
+    return str_slice(s, start, n - start)
+}
+
+# The usual selector (names, classes, ids and combinators only) without reading it a
+# character at a time: split at the combinators, then at "." and "#".
+fn c_parse_fast(s) {
+    bind t = str_replace(str_replace(str_replace(s, ">", " > "), "+", " + "), "~", " ~ ")
+    bind toks = str_split(t, " ")
+    bind steps = []
+    bind comb = ""
+    bind spec = 0.0
+    bind k = 0.0
+    bind tok = ""
+    bind parts = []
+    bind j = 0.0
+    bind tag = ""
+    bind id = ""
+    bind cls = []
+    bind p = ""
+    while k < len(toks) {
+        bind tok = list_get(toks, k)
+        if tok == ">" || tok == "+" || tok == "~" {
+            if len(steps) < 1.0 { return [] }
+            bind comb = tok
+            if tok != ">" { st_set("c_sib", 1.0) }
+        } else if tok != "" {
+            bind parts = str_split(str_replace(tok, "#", ".#"), ".")
+            bind tag = str_lower(list_get(parts, 0.0))
+            bind id = ""
+            bind cls = []
+            if tag != "" { bind spec = spec + 1.0 }
+            bind j = 1.0
+            while j < len(parts) {
+                bind p = list_get(parts, j)
+                if str_starts_with(p, "#") {
+                    if str_len(p) < 2.0 { return [] }
+                    bind id = str_lower(str_slice(p, 1.0, str_len(p)))
+                    bind spec = spec + 10000.0
+                } else if p != "" {
+                    bind cls = list_push(cls, str_lower(p))
+                    bind spec = spec + 100.0
+                } else {
+                    return []
+                }
+                bind j = j + 1.0
+            }
+            if len(steps) > 0.0 { bind steps = list_push(steps, sel(comb == "", " ", comb)) }
+            bind steps = list_push(steps, [tag, id, cls, [], []])
+            bind comb = ""
+        }
+        bind k = k + 1.0
+    }
+    if comb != "" || len(steps) < 1.0 { return [] }
+    bind out = []
+    bind j = len(steps) - 1.0
+    bind st1 = []
+    while j >= 0.0 {
+        bind st1 = list_get(steps, j)
+        if j - floor(j / 2.0) * 2.0 == 0.0 {
+            bind ck = c_bucket_key(st1)
+            bind st1 = list_push(st1, sel(ck == "*", "", " " + ck + " "))
+        }
+        bind out = list_push(out, st1)
+        bind j = j - 1.0
+    }
+    st_set("cps_spec", spec)
+    st_set("cps_pe", 0.0)
+    return out
+}
+
+fn c_parse_sel(sel_in) {
+    bind s = str_trim(str_replace(str_replace(str_replace(sel_in, "\n", " "), "\t", " "), "\r", " "))
+    st_set("cps_spec", 0.0)
+    st_set("cps_pe", 0.0)
+    if s == "" { return [] }
+    if str_find(s, "[") < 0.0 && str_find(s, ":") < 0.0 && str_find(s, "\\") < 0.0 && str_find(s, "(") < 0.0 && str_find(s, "*") < 0.0 && str_find(s, "&") < 0.0 && str_find(s, "|") < 0.0 && str_find(s, ",") < 0.0 {
+        bind fast = c_parse_fast(s)
+        return fast
+    }
+    bind n = str_len(s)
+    bind k = 0.0
+    bind steps = []
+    bind tag = ""
+    bind id = ""
+    bind cls = []
+    bind attrs = []
+    bind pseudo = []
+    bind have = false
+    bind comb = ""
+    bind spec = 0.0
+    bind pe = 0.0
+    bind ch = ""
+    bind name = ""
+    bind arg = ""
+    bind e = 0.0
+    bind p = []
+    while k < n {
+        bind ch = str_slice(s, k, 1.0)
+        if ch == " " || ch == ">" || ch == "+" || ch == "~" {
+            if have {
+                bind steps = list_push(steps, [tag, id, cls, attrs, pseudo])
+                bind tag = ""
+                bind id = ""
+                bind cls = []
+                bind attrs = []
+                bind pseudo = []
+                bind have = false
+                bind comb = " "
+                if pe > 0.5 { return [] }
+            }
+            if ch != " " {
+                if len(steps) < 0.5 { return [] }
+                bind comb = ch
+                if ch == "+" || ch == "~" { st_set("c_sib", 1.0) }
+            }
+            bind k = k + 1.0
+        } else {
+            if !have && len(steps) > 0.0 {
+                if comb == "" { return [] }
+                bind steps = list_push(steps, comb)
+                bind comb = ""
+            }
+            bind have = true
+            if ch == "." {
+                bind name = c_read_name(s, k + 1.0)
+                bind k = st_get("c_rn_end", n)
+                if name == "" { return [] }
+                bind cls = list_push(cls, str_lower(name))
+                bind spec = spec + 100.0
+            } else if ch == "#" {
+                bind name = c_read_name(s, k + 1.0)
+                bind k = st_get("c_rn_end", n)
+                if name == "" { return [] }
+                bind id = str_lower(name)
+                bind spec = spec + 10000.0
+            } else if ch == "[" {
+                bind e = str_find(str_slice(s, k, n - k), "]")
+                if e < 0.0 { return [] }
+                bind p = c_parse_attr(str_slice(s, k + 1.0, e - 1.0))
+                if len(p) < 1.0 { return [] }
+                bind attrs = list_push(attrs, p)
+                bind spec = spec + 100.0
+                bind k = k + e + 1.0
+            } else if ch == ":" {
+                if str_slice(s, k + 1.0, 1.0) == ":" {
+                    bind name = str_lower(c_read_name(s, k + 2.0))
+                    bind k = st_get("c_rn_end", n)
+                    if name == "before" { bind pe = 1.0 } else if name == "after" { bind pe = 2.0 } else { return [] }
+                    bind spec = spec + 1.0
+                } else {
+                    bind name = str_lower(c_read_name(s, k + 1.0))
+                    bind k = st_get("c_rn_end", n)
+                    bind arg = ""
+                    if k < n && str_slice(s, k, 1.0) == "(" {
+                        bind arg = c_read_group(s, k)
+                        bind k = st_get("c_rn_end", n)
+                    }
+                    if name == "before" || name == "after" {
+                        bind pe = sel(name == "before", 1.0, 2.0)
+                    } else {
+                        # (a nested parse below overwrites the selector-wide state: kept here)
+                        bind keep_spec = spec
+                        bind keep_pe = pe
+                        bind p = c_parse_pseudo(name, arg)
+                        bind spec = keep_spec
+                        bind pe = keep_pe
+                        if len(p) < 1.0 { return [] }
+                        if name != "where" { bind spec = spec + 100.0 }
+                        bind one = []
+                        if list_get(p, 0.0) == "is" && len(list_get(p, 3.0)) == 1.0 && len(list_get(list_get(p, 3.0), 0.0)) == 1.0 { bind one = list_get(list_get(list_get(p, 3.0), 0.0), 0.0) }
+                        if len(one) > 0.0 {
+                            # :where(.a[x=y]) / :is(...) around one compound: the same as writing
+                            # it out (so its attributes and classes can pick the bucket)
+                            if tag == "" { bind tag = list_get(one, 0.0) }
+                            if id == "" { bind id = list_get(one, 1.0) }
+                            bind q = 0.0
+                            while q < len(list_get(one, 2.0)) {
+                                bind cls = list_push(cls, list_get(list_get(one, 2.0), q))
+                                bind q = q + 1.0
+                            }
+                            bind q = 0.0
+                            while q < len(list_get(one, 3.0)) {
+                                bind attrs = list_push(attrs, list_get(list_get(one, 3.0), q))
+                                bind q = q + 1.0
+                            }
+                            bind q = 0.0
+                            while q < len(list_get(one, 4.0)) {
+                                bind pseudo = list_push(pseudo, list_get(list_get(one, 4.0), q))
+                                bind q = q + 1.0
+                            }
+                        } else {
+                            bind pseudo = list_push(pseudo, p)
+                        }
+                    }
+                }
+            } else if ch == "*" {
+                bind k = k + 1.0
+            } else if ch == "&" || ch == "|" || ch == "(" || ch == ")" || ch == "," {
+                return []
+            } else {
+                bind name = c_read_name(s, k)
+                bind k = st_get("c_rn_end", n)
+                if name == "" { return [] }
+                bind tag = str_lower(name)
+                bind spec = spec + 1.0
+            }
+        }
+    }
+    if have {
+        bind steps = list_push(steps, [tag, id, cls, attrs, pseudo])
+    } else if comb != "" && comb != " " {
+        return []
+    }
+    if len(steps) < 1.0 { return [] }
+    # rightmost first; each compound carries its key (" #id ", " .cls ", " ttag " or "") for
+    # the quick test against a node's own keys
+    bind out = []
+    bind j = len(steps) - 1.0
+    bind st1 = []
+    while j >= 0.0 {
+        bind st1 = list_get(steps, j)
+        if j - floor(j / 2.0) * 2.0 == 0.0 {
+            bind ck = c_bucket_key(st1)
+            bind st1 = list_push(st1, sel(ck == "*", "", " " + ck + " "))
+        }
+        bind out = list_push(out, st1)
+        bind j = j - 1.0
+    }
+    st_set("cps_spec", spec)
+    st_set("cps_pe", pe)
+    return out
+}
+
+# an attribute some selector tests (its value then counts for style sharing)
+fn c_attr_used(name) {
+    if st_get("au:" + name, 0.0) < 0.5 {
+        st_set("au:" + name, 1.0)
+        st_lpush("au_keys", "au:" + name)
+    }
+    return 0.0
+}
+
+# [name op value] inside brackets -> [name, op, value]  (op "" exists, = ~= |= ^= $= *=)
+fn c_parse_attr(t_in) {
+    bind t = str_trim(t_in)
+    bind ops = ["~=", "|=", "^=", "$=", "*=", "="]
+    bind k = 0.0
+    bind p = 0.0
+    bind op = ""
+    bind best = 0.0 - 1.0
+    while k < len(ops) {
+        bind p = str_find(t, list_get(ops, k))
+        if p > 0.0 && (best < 0.0 || p < best) {
+            bind best = p
+            bind op = list_get(ops, k)
+        }
+        bind k = k + 1.0
+    }
+    if best < 0.0 {
+        if t == "" { return [] }
+        c_attr_used(str_lower(t))
+        return [str_lower(t), "", ""]
+    }
+    bind name = str_lower(str_trim(str_slice(t, 0.0, best)))
+    c_attr_used(name)
+    bind val = str_trim(str_slice(t, best + str_len(op), str_len(t)))
+    if str_ends_with(str_lower(val), " i") || str_ends_with(str_lower(val), " s") { bind val = str_trim(str_slice(val, 0.0, str_len(val) - 2.0)) }
+    if str_starts_with(val, "\"") || str_starts_with(val, "'") { bind val = str_slice(val, 1.0, str_len(val) - 2.0) }
+    return [name, op, str_lower(val)]
+}
+
+# a pseudo-class -> [name, a, b, selectors]; [] when it cannot match here
+fn c_parse_pseudo(name, arg) {
+    if str_find(name, "child") >= 0.0 || str_find(name, "of-type") >= 0.0 { st_set("c_struct", 1.0) }
+    if name == "first-child" || name == "last-child" || name == "only-child" || name == "first-of-type" || name == "last-of-type" || name == "only-of-type" || name == "root" || name == "empty" || name == "link" || name == "any-link" || name == "checked" || name == "disabled" || name == "enabled" || name == "required" || name == "optional" || name == "read-only" || name == "read-write" || name == "defined" || name == "scope" {
+        return [name, 0.0, 0.0, []]
+    }
+    if name == "nth-child" || name == "nth-last-child" || name == "nth-of-type" || name == "nth-last-of-type" {
+        bind t = str_replace(str_lower(str_trim(arg)), " ", "")
+        if str_find(t, "of") >= 0.0 { return [] }
+        if t == "odd" { return [name, 2.0, 1.0, []] }
+        if t == "even" { return [name, 2.0, 0.0, []] }
+        bind np = str_find(t, "n")
+        if np < 0.0 { return [name, 0.0, c_num(t), []] }
+        bind ap = str_slice(t, 0.0, np)
+        bind a = 1.0
+        if ap == "-" { bind a = 0.0 - 1.0 } else if ap != "" && ap != "+" { bind a = c_num(ap) }
+        bind bp = str_slice(t, np + 1.0, str_len(t))
+        bind b = 0.0
+        if bp != "" { bind b = c_num(bp) }
+        return [name, a, b, []]
+    }
+    if name == "has" { return c_parse_has(arg) }
+    if name == "not" || name == "is" || name == "where" || name == "matches" || name == "-webkit-any" || name == "-moz-any" || name == "any" {
+        bind list = c_split_top(arg, ",")
+        bind out = []
+        bind k = 0.0
+        bind st = []
+        bind unknown_has = false
+        while k < len(list) {
+            bind st = c_parse_sel(list_get(list, k))
+            if len(st) > 0.0 && st_get("cps_pe", 0.0) < 0.5 { bind out = list_push(out, st) } else if str_find(list_get(list, k), ":has(") >= 0.0 { bind unknown_has = true }
+            bind k = k + 1.0
+        }
+        # a :has() too involved to test is a condition on the content, not a state: the rule is left out
+        # (as "matches everything" it hid claude.ai's sign-in form: :not(:has(>:nth-child(3))))
+        if name == "not" && unknown_has { return [] }
+        # :not(:hover) matches everything Horizon shows; :is(:hover) nothing
+        if name == "not" {
+            if len(out) < len(list) && len(out) < 1.0 { return ["is", 0.0, 0.0, [[["", "", [], [], []]]]] }
+            return ["not", 0.0, 0.0, out]
+        }
+        if len(out) < 1.0 { return [] }
+        return ["is", 0.0, 0.0, out]
+    }
+    return []
+}
+
+# :has(<relative selectors>) -> ["has", 0, 0, [[how, steps] ...]]; how: 0 a descendant, 1 a child (> x),
+# 2 the next sibling (+ x), 3 a later sibling (~ x). [] when one of them can't be read.
+fn c_parse_has(arg) {
+    bind list = c_split_top(arg, ",")
+    bind out = []
+    bind k = 0.0
+    bind t = ""
+    bind how = 0.0
+    bind st = []
+    while k < len(list) {
+        bind t = str_trim(list_get(list, k))
+        bind how = 0.0
+        if str_starts_with(t, ">") { bind how = 1.0 } else if str_starts_with(t, "+") { bind how = 2.0 } else if str_starts_with(t, "~") { bind how = 3.0 }
+        if how > 0.5 { bind t = str_trim(str_slice(t, 1.0, str_len(t))) }
+        if t == "" || str_find(t, ":has(") >= 0.0 { return [] }
+        bind st = c_parse_sel(t)
+        if len(st) < 1.0 || st_get("cps_pe", 0.0) > 0.5 { return [] }
+        if how > 1.5 { st_set("c_sib", 1.0) }
+        bind out = list_push(out, [how, st])
+        bind k = k + 1.0
+    }
+    if len(out) < 1.0 { return [] }
+    return ["has", 0.0, 0.0, out]
+}
+
+# does an element below i (a child only, with `kids_only`) match steps? (at most `left` nodes looked at)
+fn c_has_below(i, steps, kids_only) {
+    bind c = n_first(i)
+    while c >= 0.0 {
+        if n_tag(c) != "#text" {
+            st_set("c_has_left", st_get("c_has_left", 0.0) - 1.0)
+            if st_get("c_has_left", 0.0) < 0.0 { return false }
+            if c_match_steps(steps, 0.0, c) { return true }
+            if !kids_only && n_first(c) >= 0.0 {
+                if c_has_below(c, steps, false) { return true }
+            }
+        }
+        bind c = n_next(c)
+    }
+    return false
+}
+
+fn c_match_has(p, i) {
+    bind list = list_get(p, 3.0)
+    bind keep_rule = st_get("c_rule", 0.0 - 1.0)
+    st_set("c_rule", 0.0 - 1.0)
+    bind found = false
+    bind k = 0.0
+    bind how = 0.0
+    bind steps = []
+    bind c = 0.0
+    while k < len(list) && !found {
+        bind how = list_get(list_get(list, k), 0.0)
+        bind steps = list_get(list_get(list, k), 1.0)
+        st_set("c_has_left", 4000.0)
+        if how < 1.5 {
+            bind found = c_has_below(i, steps, how > 0.5)
+        } else {
+            bind c = n_next(i)
+            while c >= 0.0 && !found {
+                if n_tag(c) != "#text" {
+                    if c_match_steps(steps, 0.0, c) { bind found = true }
+                    # (+: only the very next element)
+                    if how < 2.5 { bind c = 0.0 - 2.0 }
+                }
+                if c > 0.0 - 1.5 { bind c = n_next(c) }
+            }
+        }
+        bind k = k + 1.0
+    }
+    st_set("c_rule", keep_rule)
+    return found
+}
+
+# ── matching ──
+
+# n_cls " a b " and n_id, lowercased, made once per node
+fn c_node_info(i) {
+    if st_lget("n_ci", i) > 0.5 { return 0.0 }
+    bind attrs = n_attrs(i)
+    bind cls = ""
+    bind id = ""
+    if attrs != "" {
+        bind cls = str_replace(str_replace(str_replace(str_lower(h_attr_of(attrs, "class")), "\t", " "), "\n", " "), "\r", " ")
+        bind id = str_lower(h_attr_of(attrs, "id"))
+    }
+    st_lset("n_cls", i, " " + cls + " ")
+    st_lset("n_id", i, id)
+    st_lset("n_ci", i, 1.0)
+    return 0.0
+}
+
+fn c_has_attr(attrs, name) {
+    bind low = " " + str_replace(str_lower(attrs), "\n", " ") + " "
+    return str_find(low, " " + name + "=") >= 0.0 || str_find(low, " " + name + " ") >= 0.0 || str_find(low, " " + name + "/") >= 0.0
+}
+
+fn c_match_attr(a, i) {
+    bind attrs = n_attrs(i)
+    if attrs == "" { return false }
+    bind name = list_get(a, 0.0)
+    bind op = list_get(a, 1.0)
+    if !c_has_attr(attrs, name) { return false }
+    if op == "" { return true }
+    bind want = list_get(a, 2.0)
+    bind v = str_lower(h_attr_of(attrs, name))
+    if op == "=" { return v == want }
+    if op == "~=" { return str_find(" " + v + " ", " " + want + " ") >= 0.0 }
+    if op == "|=" { return v == want || str_starts_with(v, want + "-") }
+    if op == "^=" { return want != "" && str_starts_with(v, want) }
+    if op == "$=" { return want != "" && str_ends_with(v, want) }
+    if op == "*=" { return want != "" && str_find(v, want) >= 0.0 }
+    return false
+}
+
+# Every child of p numbered once (positions from the start and the end, among all element
+# siblings and among those of the same tag, and the element before each).
+fn c_sib_index(p) {
+    if st_lget("n_sibf", p) > 0.5 { return 0.0 }
+    bind c = n_first(p)
+    bind n = 0.0
+    bind prev = 0.0 - 1.0
+    bind tag = ""
+    bind tk = []
+    while c >= 0.0 {
+        bind tag = n_tag(c)
+        if tag != "#text" {
+            bind n = n + 1.0
+            st_lset("n_p1", c, n)
+            st_lset("n_prev", c, prev)
+            bind cnt = st_get("sibt:" + tag, 0.0) + 1.0
+            if cnt == 1.0 { bind tk = list_push(tk, tag) }
+            st_set("sibt:" + tag, cnt)
+            st_lset("n_p3", c, cnt)
+            bind prev = c
+        }
+        bind c = n_next(c)
+    }
+    bind c = n_first(p)
+    while c >= 0.0 {
+        bind tag = n_tag(c)
+        if tag != "#text" {
+            st_lset("n_p2", c, n - st_lget("n_p1", c) + 1.0)
+            st_lset("n_p4", c, st_get("sibt:" + tag, 0.0) - st_lget("n_p3", c) + 1.0)
+        }
+        bind c = n_next(c)
+    }
+    bind k = 0.0
+    while k < len(tk) {
+        st_del("sibt:" + list_get(tk, k))
+        bind k = k + 1.0
+    }
+    st_lset("n_sibf", p, 1.0)
+    st_lpush("sib_parents", p)
+    return 0.0
+}
+
+# position of element i among its element siblings (1-based); of_type: same tag only; from_end
+fn c_el_pos(i, of_type, from_end) {
+    bind p = n_par(i)
+    if p < 0.0 { return 1.0 }
+    c_sib_index(p)
+    if of_type {
+        if from_end { return st_lget("n_p4", i) }
+        return st_lget("n_p3", i)
+    }
+    if from_end { return st_lget("n_p2", i) }
+    return st_lget("n_p1", i)
+}
+
+fn c_nth(pos, a, b) {
+    if a == 0.0 { return pos == b }
+    bind m = (pos - b) / a
+    return m >= 0.0 && m == floor(m)
+}
+
+fn c_match_pseudo(p, i) {
+    bind name = list_get(p, 0.0)
+    if name == "first-child" { return c_el_pos(i, false, false) == 1.0 }
+    if name == "last-child" { return c_el_pos(i, false, true) == 1.0 }
+    if name == "only-child" { return c_el_pos(i, false, false) == 1.0 && c_el_pos(i, false, true) == 1.0 }
+    if name == "first-of-type" { return c_el_pos(i, true, false) == 1.0 }
+    if name == "last-of-type" { return c_el_pos(i, true, true) == 1.0 }
+    if name == "only-of-type" { return c_el_pos(i, true, false) == 1.0 && c_el_pos(i, true, true) == 1.0 }
+    if name == "nth-child" { return c_nth(c_el_pos(i, false, false), list_get(p, 1.0), list_get(p, 2.0)) }
+    if name == "nth-last-child" { return c_nth(c_el_pos(i, false, true), list_get(p, 1.0), list_get(p, 2.0)) }
+    if name == "nth-of-type" { return c_nth(c_el_pos(i, true, false), list_get(p, 1.0), list_get(p, 2.0)) }
+    if name == "nth-last-of-type" { return c_nth(c_el_pos(i, true, true), list_get(p, 1.0), list_get(p, 2.0)) }
+    if name == "root" { return n_tag(i) == "html" }
+    if name == "scope" { return n_tag(i) == "html" }
+    if name == "empty" { return n_first(i) < 0.0 }
+    if name == "link" || name == "any-link" { return (n_tag(i) == "a" || n_tag(i) == "area") && c_has_attr(n_attrs(i), "href") }
+    if name == "checked" { return h_has_flag(i, "checked") || h_has_flag(i, "selected") }
+    if name == "disabled" { return h_has_flag(i, "disabled") }
+    if name == "enabled" { return str_find(" input button select textarea ", " " + n_tag(i) + " ") >= 0.0 && !h_has_flag(i, "disabled") }
+    if name == "required" { return h_has_flag(i, "required") }
+    if name == "optional" { return !h_has_flag(i, "required") }
+    if name == "read-only" { return h_has_flag(i, "readonly") }
+    if name == "read-write" { return !h_has_flag(i, "readonly") }
+    # a custom element (a tag with a dash) is defined once the page's script defined it; when some
+    # of the page's scripts could not run, its server-drawn content shows instead of staying hidden
+    if name == "has" { return c_match_has(p, i) }
+    if name == "defined" { return str_find(n_tag(i), "-") < 0.0 || st_get("js_failed", 0.0) > 0.0 || st_get("js_errors", 0.0) > 0.0 || st_get("ce_def:" + num_str(st_get("lj_gen", 0.0)) + ":" + n_tag(i), 0.0) > 0.5 }
+    bind list = list_get(p, 3.0)
+    bind k = 0.0
+    # the argument selectors are not the rule: their walks are not remembered under its number
+    bind keep_rule = st_get("c_rule", 0.0 - 1.0)
+    st_set("c_rule", 0.0 - 1.0)
+    bind found = false
+    while k < len(list) && !found {
+        if c_match_steps(list_get(list, k), 0.0, i) { bind found = true }
+        bind k = k + 1.0
+    }
+    st_set("c_rule", keep_rule)
+    if name == "not" { return !found }
+    return found
+}
+
+fn c_match_comp(comp, i) {
+    bind tag = list_get(comp, 0.0)
+    if tag != "" && tag != n_tag(i) { return false }
+    if n_tag(i) == "#text" || n_tag(i) == "#root" { return false }
+    bind id = list_get(comp, 1.0)
+    bind cls = list_get(comp, 2.0)
+    if id != "" || len(cls) > 0.0 { c_node_info(i) }
+    if id != "" && id != st_lget("n_id", i) { return false }
+    bind k = 0.0
+    if len(cls) > 0.0 {
+        bind nc = st_lget("n_cls", i)
+        while k < len(cls) {
+            if str_find(nc, " " + list_get(cls, k) + " ") < 0.0 { return false }
+            bind k = k + 1.0
+        }
+    }
+    bind attrs = list_get(comp, 3.0)
+    bind k = 0.0
+    while k < len(attrs) {
+        if !c_match_attr(list_get(attrs, k), i) { return false }
+        bind k = k + 1.0
+    }
+    bind ps = list_get(comp, 4.0)
+    bind k = 0.0
+    while k < len(ps) {
+        if !c_match_pseudo(list_get(ps, k), i) { return false }
+        bind k = k + 1.0
+    }
+    return true
+}
+
+fn c_prev_el(i) {
+    bind p = n_par(i)
+    if p < 0.0 { return 0.0 - 1.0 }
+    c_sib_index(p)
+    return st_lget("n_prev", i)
+}
+
+# Does p, or an ancestor of p, match steps[sx ...]? Remembered per rule, step and node while
+# styles hold, so the descendants of one element share the walk up (c_rule: the rule being
+# matched; -1 inside :not() / :is(), which are not remembered).
+fn c_desc(steps, sx, p) {
+    bind r = st_get("c_rule", 0.0 - 1.0)
+    bind nxt = list_get(steps, sx)
+    if r < 0.0 {
+        bind q = p
+        while q > 0.0 {
+            if c_maybe(nxt, q) && c_match_steps(steps, sx, q) { return true }
+            bind q = n_par(q)
+        }
+        return false
+    }
+    bind key = "dm" + num_str(r) + ":" + num_str(sx) + ":" + num_str(p)
+    bind v = st_get(key, 0.0 - 1.0)
+    if v >= 0.0 { return v > 0.5 }
+    bind res = c_maybe(nxt, p) && c_match_steps(steps, sx, p)
+    if !res && n_par(p) > 0.0 { bind res = c_desc(steps, sx, n_par(p)) }
+    st_set(key, sel(res, 1.0, 0.0))
+    st_lpush("dm_keys", key)
+    return res
+}
+
+# do steps[sx ...] match node i (steps[sx] on i itself, the rest on its ancestors / siblings)?
+fn c_match_steps(steps, sx, i) {
+    if !c_match_comp(list_get(steps, sx), i) { return false }
+    if sx + 1.0 >= len(steps) { return true }
+    bind comb = list_get(steps, sx + 1.0)
+    bind p = 0.0
+    bind r = false
+    bind nxt = list_get(steps, sx + 2.0)
+    if comb == ">" {
+        bind p = n_par(i)
+        if p <= 0.0 { return false }
+        if !c_maybe(nxt, p) { return false }
+        bind r = c_match_steps(steps, sx + 2.0, p)
+        return r
+    }
+    if comb == " " {
+        bind p = n_par(i)
+        if p <= 0.0 { return false }
+        bind r = c_desc(steps, sx + 2.0, p)
+        return r
+    }
+    if comb == "+" {
+        bind p = c_prev_el(i)
+        if p < 0.0 { return false }
+        bind r = c_match_steps(steps, sx + 2.0, p)
+        return r
+    }
+    bind p = c_prev_el(i)
+    while p >= 0.0 {
+        if c_match_steps(steps, sx + 2.0, p) { return true }
+        bind p = c_prev_el(p)
+    }
+    return false
+}
+
+# old interface (jsdom's simple querySelector): one compound against tag / classes / id
+fn c_match(comp, tag, cls, id) {
+    if comp == "*" { return true }
+    bind p1 = str_find(comp, ".")
+    bind p2 = str_find(comp, "#")
+    bind p = p1
+    if p < 0.0 || (p2 >= 0.0 && p2 < p) { bind p = p2 }
+    bind t = comp
+    bind rest = ""
+    if p >= 0.0 {
+        bind t = str_slice(comp, 0.0, p)
+        bind rest = str_slice(comp, p, str_len(comp))
+    }
+    if t != "" && t != "*" && t != tag { return false }
+    bind kind = ""
+    bind q = 0.0
+    bind q1 = 0.0
+    bind q2 = 0.0
+    bind name = ""
+    bind tail = ""
+    while rest != "" {
+        bind kind = str_slice(rest, 0.0, 1.0)
+        bind tail = str_slice(rest, 1.0, str_len(rest))
+        bind q1 = str_find(tail, ".")
+        bind q2 = str_find(tail, "#")
+        bind q = q1
+        if q < 0.0 || (q2 >= 0.0 && q2 < q) { bind q = q2 }
+        if q < 0.0 {
+            bind name = tail
+            bind rest = ""
+        } else {
+            bind name = str_slice(tail, 0.0, q)
+            bind rest = str_slice(tail, q, str_len(tail))
+        }
+        if kind == "." {
+            if str_find(" " + cls + " ", " " + name + " ") < 0.0 { return false }
+        } else {
+            if name != id { return false }
+        }
+    }
+    return true
+}
+
+# ── custom properties ──
+# cv:<node>:<name> holds a node's own --name (cvw:... the weight that set it); n_hv marks
+# nodes that declare any. var() looks up the node, then its ancestors.
+
+fn c_var(name, i) {
+    bind n = i
+    bind v = ""
+    while n > 0.0 {
+        if st_lget("n_hv", n) > 0.5 {
+            bind v = st_get("cv:" + num_str(n) + ":" + name, "\t")
+            if v != "\t" { return v }
+        }
+        bind n = n_par(n)
+    }
+    return "\t"
+}
+
+fn c_subst(raw, i, depth) {
+    bind p = str_find(raw, "var(")
+    if p < 0.0 || depth > 12.0 { return raw }
+    bind inner = c_read_group(raw, p + 3.0)
+    bind e = st_get("c_rn_end", str_len(raw))
+    bind comma = str_find(inner, ",")
+    bind name = str_trim(inner)
+    bind fb = ""
+    if comma >= 0.0 {
+        bind name = str_trim(str_slice(inner, 0.0, comma))
+        bind fb = str_trim(str_slice(inner, comma + 1.0, str_len(inner)))
+    }
+    bind v = c_var(str_lower(name), i)
+    if v == "\t" || v == "" { bind v = fb }
+    bind out = str_slice(raw, 0.0, p) + v + str_slice(raw, e, str_len(raw))
+    bind r = c_subst(out, i, depth + 1.0)
+    return r
+}
+
+# ── the cascade ──
+# The style being built lives in the store ("cs", and "csp" the weight that set each field)
+# so setting a field does not copy the list.
+
+fn c_set(f, v, w) {
+    if w >= st_lget("csp", f) {
+        st_lset("cs", f, v)
+        st_lset("csp", f, w)
+    }
+    return 0.0
+}
+
+fn c_cur(f) { return st_lget("cs", f) }
+
+fn c_set_len(f, raw, w) {
+    bind n = c_len(raw)
+    if n != L_BAD() { c_set(f, n, w) }
+    return 0.0
+}
+
+# the base style: what the root's parent looks like
+fn c_base_style() {
+    bind s = [2.0, c_ink(), 0.0 - 1.0, 16.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, L_AUTO(), 0.0, 0.0, 0.0, 1.0, 0.0]
+    bind s = list_push(list_push(list_push(list_push(s, 0.0), 0.0), 0.0), 0.0)
+    bind s = list_push(list_push(list_push(list_push(s, 0.0), 0.0), 0.0), 0.0)
+    bind s = list_push(list_push(list_push(list_push(s, 0.0 - 2.0), 0.0 - 2.0), 0.0 - 2.0), 0.0 - 2.0)
+    # 32 radius, 33 pos, 34-37 offsets
+    bind s = list_push(list_push(s, 0.0), 0.0)
+    bind s = list_push(list_push(list_push(list_push(s, L_AUTO()), L_AUTO()), L_AUTO()), L_AUTO())
+    # 38 fdir 39 wrap 40 justify 41 align-items 42 align-self 43 44 gaps 45 grow 46 shrink 47 basis
+    bind s = list_push(list_push(list_push(list_push(list_push(s, 0.0), 0.0), 0.0), 0.0), 0.0 - 1.0)
+    bind s = list_push(list_push(list_push(list_push(list_push(s, 0.0), 0.0), 0.0), 1.0), L_AUTO())
+    # 48 height 49 min-w 50 max-w 51 min-h 52 max-h 53 box-sizing 54 lh 55 tt 56 float 57 overflow
+    bind s = list_push(list_push(list_push(list_push(list_push(s, L_AUTO()), 0.0), L_NONE()), 0.0), L_NONE())
+    bind s = list_push(list_push(list_push(list_push(list_push(s, 0.0), 0.0), 0.0), 0.0), 0.0)
+    # 58 bg image 59 bg size 60 grid cols 61 span 62 order 63 valign 64 hide 65 fit 66 ratio 67 justify-items 68 opacity
+    bind s = list_push(list_push(list_push(list_push(list_push(s, ""), 0.0), ""), 0.0), 0.0)
+    bind s = list_push(list_push(list_push(list_push(list_push(list_push(s, 0.0), 0.0), 0.0), 0.0), 0.0), 1.0)
+    # 69 grid-area 70 grid-column 71 grid-row 72 grid-template-areas 73 mask
+    bind s = list_push(list_push(list_push(list_push(list_push(s, ""), ""), ""), ""), "")
+    # 74 clear 75 background layers 76 clip text 77 letter-spacing 78 ring
+    bind s = list_push(s, 0.0)
+    bind s = list_push(list_push(list_push(list_push(s, []), 0.0), 0.0), [])
+    # 79 z-index 80 background tile 81 blur
+    bind s = list_push(list_push(list_push(s, 0.0), 0.0), 0.0)
+    # 82 width fits content 83 pointer-events none
+    bind s = list_push(list_push(s, 0.0), 0.0)
+    return s
+}
+
+fn c_default_style() { return c_base_style() }
+
+# what a child starts from: the inherited fields of `ps`, the rest at their initial values
+fn c_inherit(ps) {
+    bind s = st_get("c_base", [])
+    if len(s) < S_N() {
+        bind s = c_base_style()
+        st_set("c_base", s)
+    }
+    bind s = list_set(s, S_DISPLAY(), 1.0)
+    bind s = list_set(s, S_COLOR(), list_get(ps, S_COLOR()))
+    bind s = list_set(s, S_SIZE(), list_get(ps, S_SIZE()))
+    bind s = list_set(s, S_BOLD(), list_get(ps, S_BOLD()))
+    bind s = list_set(s, S_ALIGN(), list_get(ps, S_ALIGN()))
+    bind s = list_set(s, S_UNDER(), list_get(ps, S_UNDER()))
+    bind s = list_set(s, S_PRE(), list_get(ps, S_PRE()))
+    bind s = list_set(s, S_MONO(), list_get(ps, S_MONO()))
+    bind s = list_set(s, S_LIST(), list_get(ps, S_LIST()))
+    bind s = list_set(s, S_LH(), list_get(ps, S_LH()))
+    bind s = list_set(s, S_TT(), list_get(ps, S_TT()))
+    bind s = list_set(s, S_LSP(), list_get(ps, S_LSP()))
+    bind s = list_set(s, S_NOPTR(), list_get(ps, S_NOPTR()))
+    return s
+}
+
+fn c_spec0() {
+    bind s = st_get("c_spec0", [])
+    if len(s) < S_N() {
+        bind s = []
+        bind k = 0.0
+        while k < S_N() {
+            bind s = list_push(s, 0.0 - 1.0)
+            bind k = k + 1.0
+        }
+        st_set("c_spec0", s)
+    }
+    return s
+}
+
+fn c_display(v) {
+    if v == "none" { return D_NONE() }
+    if v == "block" || v == "flow-root" || v == "block flow" || v == "flow" || v == "-webkit-box" || v == "ruby" || v == "run-in" { return D_BLOCK() }
+    if v == "inline" || v == "inline flow" || v == "ruby-text" { return D_INLINE() }
+    if v == "inline-block" || v == "inline flow-root" || v == "-webkit-inline-box" { return D_IBLOCK() }
+    if v == "flex" || v == "-webkit-flex" || v == "-ms-flexbox" || v == "block flex" { return D_FLEX() }
+    if v == "inline-flex" || v == "-webkit-inline-flex" || v == "-ms-inline-flexbox" || v == "inline flex" { return D_IFLEX() }
+    if v == "grid" || v == "-ms-grid" || v == "block grid" { return D_GRID() }
+    if v == "inline-grid" || v == "inline grid" { return D_IGRID() }
+    if v == "list-item" || v == "block list-item" { return D_LIST() }
+    if v == "table" || v == "inline-table" { return D_TABLE() }
+    if v == "table-row" { return D_ROW() }
+    if v == "table-cell" { return D_CELL() }
+    if v == "table-row-group" || v == "table-header-group" || v == "table-footer-group" { return D_ROWS() }
+    if v == "table-caption" { return D_CAPTION() }
+    if v == "table-column" || v == "table-column-group" { return D_NONE() }
+    if v == "contents" { return D_CONTENTS() }
+    return 0.0 - 1.0
+}
+
+fn c_align_kw(v) {
+    if v == "center" || v == "safe center" { return 2.0 }
+    if v == "flex-start" || v == "start" || v == "self-start" || v == "left" { return 1.0 }
+    if v == "flex-end" || v == "end" || v == "self-end" || v == "right" { return 3.0 }
+    if v == "baseline" || v == "first baseline" || v == "last baseline" { return 4.0 }
+    if v == "stretch" || v == "normal" { return 0.0 }
+    return 0.0 - 1.0
+}
+
+fn c_justify_kw(v) {
+    if v == "center" || v == "safe center" { return 1.0 }
+    if v == "flex-end" || v == "end" || v == "right" { return 2.0 }
+    if v == "space-between" { return 3.0 }
+    if v == "space-around" { return 4.0 }
+    if v == "space-evenly" { return 5.0 }
+    if v == "flex-start" || v == "start" || v == "left" || v == "normal" || v == "stretch" { return 0.0 }
+    return 0.0 - 1.0
+}
+
+# a border side value "1px solid #ccc" -> [width, style present, colour] (any may be missing: -9)
+fn c_border_parts(v) {
+    bind t = c_tokens(v)
+    bind wd = 0.0 - 9.0
+    bind stp = 0.0 - 9.0
+    bind col = 0.0 - 9.0
+    bind k = 0.0
+    bind p = ""
+    bind n = 0.0
+    while k < len(t) {
+        bind p = list_get(t, k)
+        if p == "none" || p == "hidden" {
+            bind stp = 0.0
+        } else if str_find(" solid dashed dotted double groove ridge inset outset ", " " + p + " ") >= 0.0 {
+            bind stp = 1.0
+        } else if p == "thin" {
+            bind wd = 1.0
+        } else if p == "medium" {
+            bind wd = 3.0
+        } else if p == "thick" {
+            bind wd = 5.0
+        } else if c_is_numeric(p) {
+            bind n = c_len1(p)
+            if n != L_BAD() && !c_is_pct(n) { bind wd = max(0.0, n) }
+        } else {
+            bind n = c_col(p)
+            if n >= 0.0 - 2.0 { bind col = n }
+        }
+        bind k = k + 1.0
+    }
+    if v == "0" || v == "none" { return [0.0, 0.0, 0.0 - 9.0] }
+    return [wd, stp, col]
+}
+
+# a border side: side 0..3 (top right bottom left)
+fn c_border_side(side, v, w) {
+    bind b = c_border_parts(v)
+    # the shorthand resets what it does not name
+    bind wd = list_get(b, 0.0)
+    if wd < 0.0 { bind wd = 3.0 }
+    bind stp = list_get(b, 1.0)
+    if stp < 0.0 { bind stp = 0.0 }
+    bind col = list_get(b, 2.0)
+    if col < 0.0 - 2.5 { bind col = 0.0 - 2.0 }
+    c_set(S_BWT() + side, wd, w)
+    c_set(S_BST() + side, stp, w)
+    c_set(S_BCT() + side, col, w)
+    return 0.0
+}
+
+fn c_bg_layers(lv) {
+    bind layers = c_split_top(lv, ",")
+    bind out = []
+    bind k = 0.0
+    bind l = []
+    while k < len(layers) {
+        bind l = c_bg_layer(list_get(layers, k))
+        if len(l) > 0.0 { bind out = list_push(out, l) }
+        bind k = k + 1.0
+    }
+    return out
+}
+
+fn c_bg_layer_color(v) {
+    # gradients: the average of the first and last colour named in them
+    if str_find(v, "gradient(") >= 0.0 {
+        bind ob = str_find(v, "(")
+        bind inner = str_slice(v, ob + 1.0, str_len(v) - ob - 1.0)
+        if str_ends_with(inner, ")") { bind inner = str_slice(inner, 0.0, str_len(inner) - 1.0) }
+        bind parts = c_split_top(inner, ",")
+        bind first = 0.0 - 1.0
+        bind last = 0.0 - 1.0
+        bind k = 0.0
+        bind c = 0.0
+        while k < len(parts) {
+            bind c = c_col(list_get(c_tokens(str_trim(list_get(parts, k))), 0.0))
+            if c >= 0.0 {
+                if first < 0.0 { bind first = c }
+                bind last = c
+            }
+            bind k = k + 1.0
+        }
+        if first < 0.0 { return 0.0 - 1.0 }
+        bind a = (c_alpha(first) + c_alpha(last)) / 2.0
+        return c_with_alpha(c_mix(c_rgb24(first), c_rgb24(last), 0.5), a)
+    }
+    return 0.0 - 3.0
+}
+
+# a gradient's direction in degrees (180 = top to bottom)
+fn c_grad_angle(t) {
+    if str_ends_with(t, "deg") && c_is_numeric(t) { return c_num(t) }
+    if str_ends_with(t, "turn") && c_is_numeric(t) { return c_num(t) * 360.0 }
+    if t == "to bottom" { return 180.0 }
+    if t == "to top" { return 0.0 }
+    if t == "to right" { return 90.0 }
+    if t == "to left" { return 270.0 }
+    if str_starts_with(t, "to ") { return 135.0 }
+    return 0.0 - 1.0
+}
+
+# one background layer -> [1, angle, stops] or [2, angle, colour, period, line]; [] if not drawn
+fn c_bg_layer(layer) {
+    bind l = str_trim(layer)
+    bind ob = str_find(l, "(")
+    if ob < 0.0 { return [] }
+    bind fname = str_slice(l, 0.0, ob)
+    if fname != "linear-gradient" && fname != "repeating-linear-gradient" && fname != "-webkit-linear-gradient" && fname != "radial-gradient" { return [] }
+    bind inner = c_read_group(l, ob)
+    # a sized / placed layer (corner marks: ... left top/12px 2px no-repeat) is not a fill
+    bind after = str_trim(str_slice(l, st_get("c_rn_end", str_len(l)), str_len(l)))
+    if after != "" && after != "repeat" { return [] }
+    bind parts = c_split_top(inner, ",")
+    bind ang = 180.0
+    bind k = 0.0
+    if len(parts) > 0.0 && fname != "radial-gradient" {
+        bind a0 = c_grad_angle(str_trim(list_get(parts, 0.0)))
+        if a0 >= 0.0 {
+            bind ang = a0
+            bind k = 1.0
+        }
+    }
+    if fname == "radial-gradient" && len(parts) > 0.0 && c_col(list_get(c_tokens(str_trim(list_get(parts, 0.0))), 0.0)) < 0.0 - 2.5 {
+        bind k = 1.0
+        # a dot or a small spot (radial-gradient(2px 2px at 12% 30%, ...)): drawn as a wash over
+        # the whole box it would be wrong, so it is left out
+        bind shape = c_tokens(str_trim(list_get(parts, 0.0)))
+        bind sz = c_len(list_get(shape, 0.0))
+        if sz != L_BAD() && !c_is_pct(sz) && sz < 80.0 { return [] }
+    }
+    bind stops = []
+    bind t = []
+    bind c = 0.0
+    bind pos = 0.0
+    bind last_len = 0.0
+    bind first_len2 = 0.0 - 1.0
+    while k < len(parts) {
+        bind t = c_tokens(str_trim(list_get(parts, k)))
+        bind c = c_col(list_get(t, 0.0))
+        if c > 0.0 - 2.5 {
+            bind pos = 0.0 - 1.0
+            if len(t) >= 2.0 {
+                bind pv = c_len(list_get(t, 1.0))
+                if c_is_pct(pv) { bind pos = (0.0 - 10000000.0 - pv) / 100.0 } else if pv != L_BAD() { bind pos = 0.0 - 2.0 - pv }
+                if pv != L_BAD() && !c_is_pct(pv) { bind last_len = pv }
+            }
+            if len(t) >= 3.0 {
+                bind pv2 = c_len(list_get(t, 2.0))
+                if pv2 != L_BAD() && !c_is_pct(pv2) {
+                    bind last_len = pv2
+                    if first_len2 < 0.0 { bind first_len2 = pv2 }
+                }
+            }
+            bind stops = list_push(stops, [c, pos])
+        }
+        bind k = k + 1.0
+    }
+    if len(stops) < 1.0 { return [] }
+    if fname == "repeating-linear-gradient" {
+        # hairlines repeating every `period` px: drawn as hatching
+        bind lc = 0.0 - 1.0
+        bind q = 0.0
+        while q < len(stops) && lc < 0.0 {
+            if list_get(list_get(stops, q), 0.0) >= 0.0 { bind lc = list_get(list_get(stops, q), 0.0) }
+            bind q = q + 1.0
+        }
+        if lc < 0.0 || last_len < 2.0 { return [] }
+        return [2.0, ang, lc, last_len, max(1.0, first_len2)]
+    }
+    if fname == "radial-gradient" { return [1.0, 180.0, stops] }
+    return [1.0, ang, stops]
+}
+
+# background / background-image / background-color
+fn c_background(key, lv, raw, w) {
+    if key == "background-color" {
+        bind c = c_col(lv)
+        if c == 0.0 - 2.0 { bind c = c_cur(S_COLOR()) }
+        if c >= 0.0 - 1.0 { c_set(S_BG(), c, w) }
+        return 0.0
+    }
+    if key == "background-image" || key == "background" {
+        bind u = c_url_of(raw)
+        if key == "background" {
+            if lv == "none" || lv == "transparent" || lv == "0" || lv == "initial" || lv == "unset" {
+                c_set(S_BG(), 0.0 - 1.0, w)
+                c_set(S_BGIMG(), "", w)
+                return 0.0
+            }
+            bind layers = c_split_top(lv, ",")
+            bind lastl = str_trim(list_get(layers, len(layers) - 1.0))
+            bind c = 0.0 - 1.0
+            bind toks = c_tokens(lastl)
+            bind k = 0.0
+            bind t = ""
+            bind cc = 0.0
+            while k < len(toks) {
+                bind t = list_get(toks, k)
+                bind cc = c_col(t)
+                if cc >= 0.0 { bind c = cc }
+                if cc == 0.0 - 2.0 { bind c = c_cur(S_COLOR()) }
+                bind k = k + 1.0
+            }
+            if c < 0.0 - 1.5 { bind c = 0.0 - 1.0 }
+            c_set(S_BG(), c, w)
+            c_set(S_BGL(), c_bg_layers(lv), w)
+            if str_find(lv, "cover") >= 0.0 { c_set(S_BGSIZE(), 1.0, w) }
+            if str_find(lv, "contain") >= 0.0 { c_set(S_BGSIZE(), 2.0, w) }
+        } else {
+            c_set(S_BGL(), c_bg_layers(lv), w)
+        }
+        c_set(S_BGIMG(), u, w)
+        return 0.0
+    }
+    if key == "background-size" {
+        bind n = 0.0
+        if lv == "cover" { bind n = 1.0 }
+        if lv == "contain" { bind n = 2.0 }
+        if lv == "100% 100%" { bind n = 3.0 }
+        c_set(S_BGSIZE(), n, w)
+        bind tl = c_len(list_get(c_tokens(lv), 0.0))
+        c_set(S_TILE(), sel(tl != L_BAD() && !c_has_pct(tl) && tl > 1.0 && tl < 4000.0, tl, 0.0), w)
+    }
+    return 0.0
+}
+
+# one declaration; mode 1 the font properties only, mode 2 the rest
+fn c_prop(key, lv, raw, w) {
+    bind n = 0.0
+    bind b = []
+    bind k = 0.0
+    if key == "color" {
+        bind n = c_col(lv)
+        if lv == "inherit" || lv == "unset" || lv == "revert" || lv == "currentcolor" { bind n = list_get(st_get("c_ps", []), S_COLOR()) }
+        if lv == "initial" { bind n = c_ink() }
+        if n >= 0.0 { c_set(S_COLOR(), n, w) }
+        return 0.0
+    }
+    if key == "display" {
+        bind n = c_display(lv)
+        if n >= 0.0 { c_set(S_DISPLAY(), n, w) }
+        return 0.0
+    }
+    if str_starts_with(key, "margin") || str_starts_with(key, "padding") {
+        bind base = sel(str_starts_with(key, "margin"), S_MT(), S_PT())
+        bind side = sel(str_starts_with(key, "margin"), str_slice(key, 6.0, str_len(key)), str_slice(key, 7.0, str_len(key)))
+        if side == "" {
+            bind b = c_box4(lv)
+            while k < 4.0 {
+                if list_get(b, k) != L_BAD() && (base == S_MT() || list_get(b, k) != L_AUTO()) { c_set(base + k, list_get(b, k), w) }
+                bind k = k + 1.0
+            }
+            return 0.0
+        }
+        bind n = c_len(lv)
+        if n == L_BAD() || (base == S_PT() && (c_is_auto(n) || n < 0.0 && !c_has_pct(n))) { return 0.0 }
+        if side == "-top" || side == "-block-start" { c_set(base, n, w) }
+        if side == "-right" || side == "-inline-end" { c_set(base + 1.0, n, w) }
+        if side == "-bottom" || side == "-block-end" { c_set(base + 2.0, n, w) }
+        if side == "-left" || side == "-inline-start" { c_set(base + 3.0, n, w) }
+        if side == "-inline" || side == "-block" {
+            bind b = c_tokens(lv)
+            bind n2 = n
+            if len(b) >= 2.0 {
+                bind n = c_len(list_get(b, 0.0))
+                bind n2 = c_len(list_get(b, 1.0))
+            }
+            if n == L_BAD() || n2 == L_BAD() { return 0.0 }
+            if side == "-inline" {
+                c_set(base + 3.0, n, w)
+                c_set(base + 1.0, n2, w)
+            } else {
+                c_set(base, n, w)
+                c_set(base + 2.0, n2, w)
+            }
+        }
+        return 0.0
+    }
+    if key == "background" || key == "background-color" || key == "background-image" || key == "background-size" {
+        c_background(key, lv, raw, w)
+        return 0.0
+    }
+    if key == "width" {
+        c_set_len(S_WIDTH(), lv, w)
+        c_set(S_WFIT(), sel(lv == "max-content" || lv == "fit-content" || lv == "min-content" || str_starts_with(lv, "fit-content("), 1.0, 0.0), w)
+        return 0.0
+    }
+    if key == "height" {
+        c_set_len(S_HEIGHT(), lv, w)
+        return 0.0
+    }
+    if key == "max-width" {
+        c_set_len(S_MAXW(), lv, w)
+        return 0.0
+    }
+    if key == "min-width" {
+        bind n = c_len(lv)
+        if c_is_auto(n) { bind n = 0.0 }
+        if n != L_BAD() { c_set(S_MINW(), n, w) }
+        return 0.0
+    }
+    if key == "max-height" {
+        c_set_len(S_MAXH(), lv, w)
+        return 0.0
+    }
+    if key == "min-height" {
+        bind n = c_len(lv)
+        if c_is_auto(n) { bind n = 0.0 }
+        if n != L_BAD() { c_set(S_MINH(), n, w) }
+        return 0.0
+    }
+    if key == "inline-size" {
+        bind alias = c_prop("width", lv, raw, w)
+        return alias
+    }
+    if key == "block-size" {
+        bind alias = c_prop("height", lv, raw, w)
+        return alias
+    }
+    if key == "max-inline-size" {
+        bind alias = c_prop("max-width", lv, raw, w)
+        return alias
+    }
+    if key == "min-block-size" {
+        bind alias = c_prop("min-height", lv, raw, w)
+        return alias
+    }
+    if key == "font-weight" {
+        if lv == "bold" || lv == "bolder" || c_num(lv) >= 600.0 { c_set(S_BOLD(), 1.0, w) }
+        if lv == "normal" || lv == "lighter" || (c_is_numeric(lv) && c_num(lv) < 600.0) { c_set(S_BOLD(), 0.0, w) }
+        if lv == "inherit" { c_set(S_BOLD(), list_get(st_get("c_ps", []), S_BOLD()), w) }
+        return 0.0
+    }
+    if key == "font-family" {
+        c_set(S_MONO(), sel(str_find(lv, "mono") >= 0.0 || str_find(lv, "courier") >= 0.0 || str_find(lv, "consolas") >= 0.0 || str_find(lv, "menlo") >= 0.0, 1.0, 0.0), w)
+        return 0.0
+    }
+    if key == "line-height" {
+        c_line_height(lv, w)
+        return 0.0
+    }
+    if key == "text-align" {
+        bind n = 0.0 - 1.0
+        if lv == "left" || lv == "start" || lv == "justify" || lv == "-webkit-left" { bind n = 0.0 }
+        if lv == "center" || lv == "-webkit-center" || lv == "-moz-center" { bind n = 1.0 }
+        if lv == "right" || lv == "end" || lv == "-webkit-right" { bind n = 2.0 }
+        if n >= 0.0 { c_set(S_ALIGN(), n, w) }
+        return 0.0
+    }
+    if key == "text-decoration" || key == "text-decoration-line" {
+        c_set(S_UNDER(), sel(str_find(lv, "underline") >= 0.0, 1.0, 0.0), w)
+        return 0.0
+    }
+    if key == "text-transform" {
+        bind n = 0.0
+        if lv == "uppercase" { bind n = 1.0 }
+        if lv == "lowercase" { bind n = 2.0 }
+        if lv == "capitalize" { bind n = 3.0 }
+        c_set(S_TT(), n, w)
+        return 0.0
+    }
+    if key == "white-space" || key == "text-wrap" || key == "white-space-collapse" || key == "text-wrap-mode" {
+        bind n = 0.0 - 1.0
+        if lv == "normal" || lv == "wrap" || lv == "collapse" { bind n = 0.0 }
+        if lv == "pre" || lv == "preserve nowrap" { bind n = 1.0 }
+        if lv == "nowrap" { bind n = 2.0 }
+        if lv == "pre-wrap" || lv == "pre-line" || lv == "break-spaces" || lv == "preserve" { bind n = 3.0 }
+        if n >= 0.0 { c_set(S_PRE(), n, w) }
+        return 0.0
+    }
+    if key == "list-style" || key == "list-style-type" {
+        bind n = 0.0 - 1.0
+        if str_find(lv, "none") >= 0.0 { bind n = 0.0 }
+        if str_find(lv, "disc") >= 0.0 { bind n = 1.0 }
+        if str_find(lv, "decimal") >= 0.0 || str_find(lv, "roman") >= 0.0 || str_find(lv, "alpha") >= 0.0 || str_find(lv, "latin") >= 0.0 { bind n = 2.0 }
+        if str_find(lv, "circle") >= 0.0 || str_find(lv, "square") >= 0.0 { bind n = 3.0 }
+        if n >= 0.0 { c_set(S_LIST(), n, w) }
+        return 0.0
+    }
+    if str_starts_with(key, "border") && key != "border-spacing" && key != "border-collapse" {
+        c_border(key, lv, w)
+        return 0.0
+    }
+    if key == "position" {
+        bind n = 0.0 - 1.0
+        if lv == "static" { bind n = 0.0 }
+        if lv == "relative" { bind n = 1.0 }
+        if lv == "absolute" { bind n = 2.0 }
+        if lv == "fixed" { bind n = 3.0 }
+        if lv == "sticky" || lv == "-webkit-sticky" { bind n = 4.0 }
+        if n >= 0.0 { c_set(S_POS(), n, w) }
+        return 0.0
+    }
+    if key == "top" || key == "right" || key == "bottom" || key == "left" {
+        bind f = S_TOP()
+        if key == "right" { bind f = S_RIGHT() }
+        if key == "bottom" { bind f = S_BOTTOM() }
+        if key == "left" { bind f = S_LEFT() }
+        c_set_len(f, lv, w)
+        return 0.0
+    }
+    if key == "inset" {
+        bind b = c_box4(lv)
+        while k < 4.0 {
+            if list_get(b, k) != L_BAD() { c_set(S_TOP() + k, list_get(b, k), w) }
+            bind k = k + 1.0
+        }
+        return 0.0
+    }
+    if key == "flex-direction" {
+        bind n = 0.0
+        if lv == "column" { bind n = 1.0 }
+        if lv == "row-reverse" { bind n = 2.0 }
+        if lv == "column-reverse" { bind n = 3.0 }
+        c_set(S_FDIR(), n, w)
+        return 0.0
+    }
+    if key == "flex-wrap" {
+        c_set(S_FWRAP(), sel(lv == "wrap" || lv == "wrap-reverse", 1.0, 0.0), w)
+        return 0.0
+    }
+    if key == "flex-flow" {
+        bind b = c_tokens(lv)
+        while k < len(b) {
+            if list_get(b, k) == "wrap" || list_get(b, k) == "nowrap" || list_get(b, k) == "wrap-reverse" { c_prop("flex-wrap", list_get(b, k), "", w) } else { c_prop("flex-direction", list_get(b, k), "", w) }
+            bind k = k + 1.0
+        }
+        return 0.0
+    }
+    if key == "justify-content" {
+        bind n = c_justify_kw(lv)
+        if n >= 0.0 { c_set(S_JUSTIFY(), n, w) }
+        return 0.0
+    }
+    if key == "align-items" {
+        bind n = c_align_kw(lv)
+        if n >= 0.0 { c_set(S_ALIGNI(), n, w) }
+        return 0.0
+    }
+    if key == "align-self" {
+        bind n = c_align_kw(lv)
+        if lv == "auto" { bind n = 0.0 - 1.0 }
+        if n >= 0.0 || lv == "auto" { c_set(S_ALIGNS(), n, w) }
+        return 0.0
+    }
+    if key == "justify-items" {
+        bind n = c_align_kw(lv)
+        if n >= 0.0 { c_set(S_JITEMS(), n, w) }
+        return 0.0
+    }
+    if key == "place-items" {
+        bind b = c_tokens(lv)
+        bind n = c_align_kw(list_get(b, 0.0))
+        if n >= 0.0 {
+            c_set(S_ALIGNI(), n, w)
+            c_set(S_JITEMS(), n, w)
+        }
+        if len(b) >= 2.0 && c_align_kw(list_get(b, 1.0)) >= 0.0 { c_set(S_JITEMS(), c_align_kw(list_get(b, 1.0)), w) }
+        return 0.0
+    }
+    if key == "place-content" {
+        bind b = c_tokens(lv)
+        bind n = c_justify_kw(list_get(b, len(b) - 1.0))
+        if n >= 0.0 { c_set(S_JUSTIFY(), n, w) }
+        return 0.0
+    }
+    if key == "gap" || key == "grid-gap" {
+        bind b = c_tokens(lv)
+        bind n = c_len(list_get(b, 0.0))
+        if n == L_BAD() || c_is_auto(n) { return 0.0 }
+        c_set(S_GAPR(), n, w)
+        if len(b) >= 2.0 { bind n = c_len(list_get(b, 1.0)) }
+        if n != L_BAD() { c_set(S_GAPC(), n, w) }
+        return 0.0
+    }
+    if key == "row-gap" || key == "grid-row-gap" {
+        c_set_len(S_GAPR(), lv, w)
+        return 0.0
+    }
+    if key == "column-gap" || key == "grid-column-gap" {
+        c_set_len(S_GAPC(), lv, w)
+        return 0.0
+    }
+    if key == "flex" {
+        bind b = c_tokens(lv)
+        if lv == "none" {
+            c_set(S_GROW(), 0.0, w)
+            c_set(S_SHRINK(), 0.0, w)
+            c_set(S_BASIS(), L_AUTO(), w)
+            return 0.0
+        }
+        if lv == "auto" {
+            c_set(S_GROW(), 1.0, w)
+            c_set(S_SHRINK(), 1.0, w)
+            c_set(S_BASIS(), L_AUTO(), w)
+            return 0.0
+        }
+        bind grow = 0.0 - 1.0
+        bind shrink = 0.0 - 1.0
+        bind basis = L_BAD()
+        while k < len(b) {
+            bind t = list_get(b, k)
+            if c_is_numeric(t) && c_num_end(t) == str_len(t) {
+                if grow < 0.0 { bind grow = to_number(t) } else { bind shrink = to_number(t) }
+            } else {
+                bind basis = c_len(t)
+                if t == "content" { bind basis = L_AUTO() }
+            }
+            bind k = k + 1.0
+        }
+        if grow >= 0.0 {
+            c_set(S_GROW(), grow, w)
+            c_set(S_SHRINK(), sel(shrink >= 0.0, shrink, 1.0), w)
+            # "flex: 1" means a basis of 0
+            c_set(S_BASIS(), sel(basis == L_BAD(), 0.0, basis), w)
+        } else if basis != L_BAD() {
+            c_set(S_GROW(), 1.0, w)
+            c_set(S_SHRINK(), 1.0, w)
+            c_set(S_BASIS(), basis, w)
+        }
+        return 0.0
+    }
+    if key == "flex-grow" {
+        c_set(S_GROW(), max(0.0, c_num(lv)), w)
+        return 0.0
+    }
+    if key == "flex-shrink" {
+        c_set(S_SHRINK(), max(0.0, c_num(lv)), w)
+        return 0.0
+    }
+    if key == "flex-basis" {
+        bind n = c_len(lv)
+        if lv == "content" { bind n = L_AUTO() }
+        if n != L_BAD() { c_set(S_BASIS(), n, w) }
+        return 0.0
+    }
+    if key == "order" {
+        c_set(S_ORDER(), c_num(lv), w)
+        return 0.0
+    }
+    if key == "grid-template-columns" || key == "grid-template" || key == "grid" {
+        bind gt = raw
+        if key != "grid-template-columns" {
+            if str_find(gt, "/") < 0.0 { return 0.0 }
+            # "'a b' auto 'c d' 1fr / 200px 1fr": the areas are the quoted rows
+            if str_find(gt, "\"") >= 0.0 || str_find(gt, "'") >= 0.0 { c_set(S_GAREAS(), str_slice(gt, 0.0, str_find(gt, "/")), w) }
+            bind gt = str_slice(gt, str_find(gt, "/") + 1.0, str_len(gt))
+            if str_find(gt, "auto-flow") >= 0.0 { return 0.0 }
+        }
+        c_set(S_GCOLS(), str_trim(str_lower(gt)), w)
+        return 0.0
+    }
+    if key == "grid-template-areas" {
+        c_set(S_GAREAS(), sel(lv == "none", "", raw), w)
+        return 0.0
+    }
+    if key == "grid-area" {
+        c_set(S_GAREA(), str_trim(lv), w)
+        return 0.0
+    }
+    if key == "grid-column" || key == "grid-row" {
+        c_set(sel(key == "grid-column", S_GCOLV(), S_GROWV()), str_trim(lv), w)
+        if key == "grid-column" { c_grid_span(key, lv, w) }
+        return 0.0
+    }
+    if key == "grid-column-start" || key == "grid-row-start" {
+        bind f = sel(key == "grid-column-start", S_GCOLV(), S_GROWV())
+        bind cur = c_cur(f)
+        bind tail = ""
+        if cur != "" && str_find(cur, "/") >= 0.0 { bind tail = str_slice(cur, str_find(cur, "/"), str_len(cur)) }
+        c_set(f, str_trim(lv) + sel(tail == "", "", " " + tail), w)
+        return 0.0
+    }
+    if key == "grid-column-end" || key == "grid-row-end" {
+        bind f = sel(key == "grid-column-end", S_GCOLV(), S_GROWV())
+        bind cur = c_cur(f)
+        bind head = "auto"
+        if cur != "" { bind head = str_trim(list_get(str_split(cur, "/"), 0.0)) }
+        c_set(f, head + " / " + str_trim(lv), w)
+        return 0.0
+    }
+    if key == "mask-image" || key == "-webkit-mask-image" || key == "mask" || key == "-webkit-mask" {
+        bind u = c_url_of(raw)
+        if u != "" || lv == "none" { c_set(S_MASK(), u, w) }
+        return 0.0
+    }
+    if key == "clear" {
+        bind n = 0.0
+        if lv == "left" || lv == "inline-start" { bind n = 1.0 }
+        if lv == "right" || lv == "inline-end" { bind n = 2.0 }
+        if lv == "both" { bind n = 3.0 }
+        c_set(S_CLEAR(), n, w)
+        return 0.0
+    }
+    if key == "float" {
+        bind n = 0.0
+        if lv == "left" || lv == "inline-start" { bind n = 1.0 }
+        if lv == "right" || lv == "inline-end" { bind n = 2.0 }
+        c_set(S_FLOAT(), n, w)
+        return 0.0
+    }
+    if key == "overflow" || key == "overflow-y" {
+        c_set(S_OVER(), sel(lv == "visible", 0.0, 1.0), w)
+        return 0.0
+    }
+    if key == "border-spacing" {
+        bind n = c_len(list_get(c_tokens(lv), 0.0))
+        if n != L_BAD() && !c_has_pct(n) { c_set(S_GAPC(), max(0.0, n), w) }
+        return 0.0
+    }
+    if key == "border-collapse" {
+        if lv == "collapse" { c_set(S_GAPC(), 0.0, w) }
+        return 0.0
+    }
+    if key == "background-clip" || key == "-webkit-background-clip" {
+        c_set(S_CLIPTXT(), sel(lv == "text", 1.0, 0.0), w)
+        return 0.0
+    }
+    if key == "letter-spacing" {
+        bind n = c_len(lv)
+        if lv == "normal" { bind n = 0.0 }
+        if n != L_BAD() && !c_has_pct(n) && n > 0.0 - 9000000.0 { c_set(S_LSP(), n, w) }
+        return 0.0
+    }
+    if key == "box-shadow" {
+        # a ring (no blur, a spread) is drawn like a border; soft shadows are left out
+        if lv == "none" {
+            c_set(S_RING(), [], w)
+            return 0.0
+        }
+        bind first = list_get(c_split_top(lv, ","), 0.0)
+        bind t = c_tokens(first)
+        bind lens = []
+        bind col = 0.0 - 2.0
+        bind inset = 0.0
+        bind q = 0.0
+        bind tk = ""
+        while q < len(t) {
+            bind tk = list_get(t, q)
+            if tk == "inset" {
+                bind inset = 1.0
+            } else if c_is_numeric(tk) {
+                bind lens = list_push(lens, c_len1(tk))
+            } else if c_col(tk) > 0.0 - 2.5 {
+                bind col = c_col(tk)
+            }
+            bind q = q + 1.0
+        }
+        if len(lens) >= 4.0 && list_get(lens, 2.0) == 0.0 && list_get(lens, 3.0) > 0.0 && list_get(lens, 0.0) == 0.0 && list_get(lens, 1.0) == 0.0 {
+            c_set(S_RING(), [list_get(lens, 3.0), col, inset], w)
+        } else {
+            c_set(S_RING(), [], w)
+        }
+        return 0.0
+    }
+    if key == "pointer-events" {
+        c_set(S_NOPTR(), sel(lv == "none", 1.0, 0.0), w)
+        return 0.0
+    }
+    if key == "z-index" {
+        c_set(S_Z(), sel(lv == "auto", 0.0, max(0.0 - 1000000.0, min(1000000.0, c_num(lv)))), w)
+        return 0.0
+    }
+    if key == "filter" || key == "-webkit-filter" {
+        bind bp = str_find(lv, "blur(")
+        c_set(S_BLUR(), sel(bp >= 0.0, c_num(str_slice(lv, bp + 5.0, 12.0)), 0.0), w)
+        return 0.0
+    }
+    if key == "box-sizing" {
+        c_set(S_BOXS(), sel(lv == "border-box", 1.0, 0.0), w)
+        return 0.0
+    }
+    if key == "vertical-align" {
+        bind n = 0.0
+        if lv == "middle" { bind n = 1.0 }
+        if lv == "top" || lv == "text-top" { bind n = 2.0 }
+        if lv == "bottom" || lv == "text-bottom" { bind n = 3.0 }
+        c_set(S_VALIGN(), n, w)
+        return 0.0
+    }
+    if key == "visibility" {
+        if lv == "hidden" || lv == "collapse" { c_set(S_DISPLAY(), 0.0, w) }
+        return 0.0
+    }
+    if key == "transform" || key == "translate" {
+        bind off = str_find(lv, "translatex(-100%") >= 0.0 || str_find(lv, "translatex(100%") >= 0.0 || str_find(lv, "translate(-100%") >= 0.0 || str_find(lv, "translate(100%") >= 0.0 || str_find(lv, "translatey(-100%") >= 0.0 || str_find(lv, "translatey(100%") >= 0.0 || str_find(lv, "scale(0)") >= 0.0 || str_find(lv, "scaley(0)") >= 0.0 || str_find(lv, "scalex(0)") >= 0.0 || str_starts_with(lv, "-100%") || str_starts_with(lv, "100%")
+        if off { c_set(S_HIDE(), 1.0, w) } else if lv == "none" { c_set(S_HIDE(), 0.0, w) }
+        return 0.0
+    }
+    if key == "clip" || key == "clip-path" {
+        if str_find(lv, "rect(0") >= 0.0 || str_find(lv, "rect(1px") >= 0.0 || str_find(lv, "inset(50%") >= 0.0 || str_find(lv, "inset(100%") >= 0.0 || str_find(lv, "circle(0") >= 0.0 { c_set(S_HIDE(), 1.0, w) }
+        return 0.0
+    }
+    if key == "opacity" {
+        c_set(S_OPAC(), sel(str_ends_with(lv, "%"), c_num(lv) / 100.0, c_num(lv)), w)
+        return 0.0
+    }
+    if key == "object-fit" {
+        bind n = 0.0
+        if lv == "cover" { bind n = 1.0 }
+        if lv == "contain" || lv == "scale-down" { bind n = 2.0 }
+        c_set(S_FIT(), n, w)
+        return 0.0
+    }
+    if key == "aspect-ratio" {
+        bind t = str_replace(str_replace(lv, "auto", ""), " ", "")
+        bind sl = str_split(t, "/")
+        bind n = c_num(list_get(sl, 0.0))
+        if len(sl) >= 2.0 && c_num(list_get(sl, 1.0)) > 0.0 { bind n = n / c_num(list_get(sl, 1.0)) }
+        if n > 0.0 { c_set(S_RATIO(), n, w) }
+        return 0.0
+    }
+    return 0.0
+}
+
+fn c_line_height(lv, w) {
+    if lv == "normal" || lv == "initial" {
+        c_set(S_LH(), 0.0, w)
+        return 0.0
+    }
+    if lv == "inherit" {
+        c_set(S_LH(), list_get(st_get("c_ps", []), S_LH()), w)
+        return 0.0
+    }
+    if c_is_numeric(lv) && c_num_end(lv) == str_len(lv) {
+        bind f = to_number(lv)
+        if f > 0.0 { c_set(S_LH(), f, w) }
+        return 0.0
+    }
+    bind n = c_len(lv)
+    if c_is_pct(n) {
+        c_set(S_LH(), (0.0 - 10000000.0 - n) / 100.0, w)
+        return 0.0
+    }
+    if n != L_BAD() && n > 0.0 { c_set(S_LH(), 0.0 - n, w) }
+    return 0.0
+}
+
+fn c_border(key, lv, w) {
+    bind k = 0.0
+    bind b = []
+    if key == "border" {
+        while k < 4.0 {
+            c_border_side(k, lv, w)
+            bind k = k + 1.0
+        }
+        return 0.0
+    }
+    if key == "border-top" || key == "border-block-start" { return c_border_side(0.0, lv, w) }
+    if key == "border-right" || key == "border-inline-end" { return c_border_side(1.0, lv, w) }
+    if key == "border-bottom" || key == "border-block-end" { return c_border_side(2.0, lv, w) }
+    if key == "border-left" || key == "border-inline-start" { return c_border_side(3.0, lv, w) }
+    if key == "border-block" {
+        c_border_side(0.0, lv, w)
+        c_border_side(2.0, lv, w)
+        return 0.0
+    }
+    if key == "border-inline" {
+        c_border_side(1.0, lv, w)
+        c_border_side(3.0, lv, w)
+        return 0.0
+    }
+    if key == "border-radius" {
+        bind t = c_tokens(str_trim(list_get(str_split(lv, "/"), 0.0)))
+        if len(t) < 1.0 { return 0.0 }
+        bind n = c_len(list_get(t, 0.0))
+        if c_is_pct(n) { bind n = 0.0 - (0.0 - 10000000.0 - n) }
+        if n != L_BAD() { c_set(S_RADIUS(), n, w) }
+        return 0.0
+    }
+    if str_ends_with(key, "-radius") {
+        if str_find(key, "top-left") >= 0.0 || str_find(key, "start-start") >= 0.0 {
+            bind n = c_len(lv)
+            if n != L_BAD() && !c_has_pct(n) { c_set(S_RADIUS(), n, w) }
+        }
+        return 0.0
+    }
+    if key == "border-width" || key == "border-style" || key == "border-color" {
+        bind t = c_tokens(lv)
+        bind vals = []
+        while k < len(t) && k < 4.0 {
+            bind vals = list_push(vals, list_get(t, k))
+            bind k = k + 1.0
+        }
+        if len(vals) < 1.0 { return 0.0 }
+        bind four = c_four(vals)
+        bind k = 0.0
+        bind p = []
+        while k < 4.0 {
+            bind p = c_border_parts(list_get(four, k))
+            if key == "border-width" && list_get(p, 0.0) >= 0.0 { c_set(S_BWT() + k, list_get(p, 0.0), w) }
+            if key == "border-style" && list_get(p, 1.0) >= 0.0 { c_set(S_BST() + k, list_get(p, 1.0), w) }
+            if key == "border-color" && list_get(p, 2.0) > 0.0 - 2.5 { c_set(S_BCT() + k, list_get(p, 2.0), w) }
+            bind k = k + 1.0
+        }
+        return 0.0
+    }
+    # border-<side>-width / -style / -color
+    bind side = 0.0 - 1.0
+    if str_starts_with(key, "border-top-") || str_starts_with(key, "border-block-start-") { bind side = 0.0 }
+    if str_starts_with(key, "border-right-") || str_starts_with(key, "border-inline-end-") { bind side = 1.0 }
+    if str_starts_with(key, "border-bottom-") || str_starts_with(key, "border-block-end-") { bind side = 2.0 }
+    if str_starts_with(key, "border-left-") || str_starts_with(key, "border-inline-start-") { bind side = 3.0 }
+    if side < 0.0 { return 0.0 }
+    bind p = c_border_parts(lv)
+    if str_ends_with(key, "-width") && list_get(p, 0.0) >= 0.0 { c_set(S_BWT() + side, list_get(p, 0.0), w) }
+    if str_ends_with(key, "-style") && list_get(p, 1.0) >= 0.0 { c_set(S_BST() + side, list_get(p, 1.0), w) }
+    if str_ends_with(key, "-color") && list_get(p, 2.0) > 0.0 - 2.5 { c_set(S_BCT() + side, list_get(p, 2.0), w) }
+    return 0.0
+}
+
+fn c_four(vals) {
+    bind n = len(vals)
+    if n == 1.0 { return [list_get(vals, 0.0), list_get(vals, 0.0), list_get(vals, 0.0), list_get(vals, 0.0)] }
+    if n == 2.0 { return [list_get(vals, 0.0), list_get(vals, 1.0), list_get(vals, 0.0), list_get(vals, 1.0)] }
+    if n == 3.0 { return [list_get(vals, 0.0), list_get(vals, 1.0), list_get(vals, 2.0), list_get(vals, 1.0)] }
+    return vals
+}
+
+# grid-column: span 2 | 1 / -1 | 1 / 3 -> S_GSPAN
+fn c_grid_span(key, lv, w) {
+    bind t = lv
+    if key == "grid-area" {
+        bind parts = str_split(lv, "/")
+        if len(parts) < 4.0 { return 0.0 }
+        bind t = str_trim(list_get(parts, 1.0)) + " / " + str_trim(list_get(parts, 3.0))
+    }
+    if str_find(t, "span") >= 0.0 {
+        bind n = c_num(str_trim(str_slice(t, str_find(t, "span") + 4.0, str_len(t))))
+        if n >= 1.0 { c_set(S_GSPAN(), n, w) }
+        return 0.0
+    }
+    bind parts = str_split(t, "/")
+    if len(parts) >= 2.0 {
+        bind a = c_num(str_trim(list_get(parts, 0.0)))
+        bind b = c_num(str_trim(list_get(parts, 1.0)))
+        if b < 0.0 || str_trim(list_get(parts, 1.0)) == "-1" {
+            c_set(S_GSPAN(), 0.0 - 1.0, w)
+        } else if b > a && a >= 1.0 {
+            c_set(S_GSPAN(), b - a, w)
+        }
+    }
+    return 0.0
+}
+
+fn c_font(lv, w) {
+    # "italic bold 14px/1.5 Georgia, serif": the size, then line-height after "/"
+    bind toks = c_tokens(lv)
+    bind k = 0.0
+    bind t = ""
+    bind n = 0.0
+    while k < len(toks) {
+        bind t = list_get(toks, k)
+        if t == "bold" || t == "bolder" || (c_is_numeric(t) && c_num_end(t) == str_len(t) && c_num(t) >= 600.0) { c_set(S_BOLD(), 1.0, w) }
+        if c_is_numeric(t) && c_num_end(t) < str_len(t) || t == "small" || t == "medium" || t == "large" || t == "x-large" || t == "smaller" || t == "larger" {
+            bind sl = str_split(t, "/")
+            bind n = c_size(list_get(sl, 0.0), st_get("c_psize", 16.0))
+            if n > 0.0 { c_set(S_SIZE(), n, w) }
+            if len(sl) >= 2.0 { c_line_height(list_get(sl, 1.0), w) }
+            if str_find(lv, "mono") >= 0.0 || str_find(lv, "courier") >= 0.0 { c_set(S_MONO(), 1.0, w) }
+            return 0.0
+        }
+        bind k = k + 1.0
+    }
+    return 0.0
+}
+
+# Apply a rule's declarations at weight w (important ones beat every normal one).
+# mode 0: custom properties, 1: font-size / font, 2: the rest.
+fn c_apply(decls, w, mode, node) {
+    bind k = 0.0
+    bind n = len(decls)
+    bind key = ""
+    bind lv = ""
+    bind raw = ""
+    bind wd = 0.0
+    bind tier = floor(w / 1000000000000.0)
+    while k < n {
+        if list_get(decls, k + 4.0) == mode {
+        bind key = list_get(decls, k)
+        bind wd = w
+        if list_get(decls, k + 3.0) > 0.5 && tier >= 1.0 { bind wd = w + 2000000000000.0 }
+        if mode == 0.0 {
+            if true {
+                bind ckey = "cv:" + num_str(node) + ":" + key
+                bind wkey = "cw:" + num_str(node) + ":" + key
+                if wd >= st_get(wkey, 0.0 - 1.0) {
+                    if st_has(ckey) < 0.5 {
+                        st_lpush("cv_keys", ckey)
+                        st_lpush("cv_keys", wkey)
+                    }
+                    st_set(ckey, list_get(decls, k + 2.0))
+                    st_set(wkey, wd)
+                    st_lset("n_hv", node, 1.0)
+                }
+            }
+        } else {
+            bind lv = list_get(decls, k + 1.0)
+            bind raw = list_get(decls, k + 2.0)
+            if str_find(raw, "var(") >= 0.0 {
+                bind raw = c_subst(raw, node, 0.0)
+                bind lv = str_lower(raw)
+            }
+            if mode == 1.0 {
+                if key == "font-size" {
+                    bind fs = c_size(lv, st_get("c_psize", 16.0))
+                    if fs > 0.0 { c_set(S_SIZE(), fs, wd) }
+                } else {
+                    c_font(lv, wd)
+                }
+            } else {
+                c_prop(key, lv, raw, wd)
+            }
+        }
+        }
+        bind k = k + 5.0
+    }
+    return 0.0
+}
+
+# What decides an element's style besides the rules: its parent, tag and attributes, and
+# where it stands among its siblings when the sheets look at that. Elements with the same
+# key get the same style (style sharing: list items, table cells ... are matched once).
+fn c_share_key(i, tag) {
+    # only the attributes that can change a style: class, style, an id that rules name, the
+    # presentational ones, and those the sheets' selectors test
+    bind attrs = n_attrs(i)
+    bind key = num_str(n_par(i)) + "|" + tag + "|" + sel(n_first(i) >= 0.0, "c", "e")
+    if attrs != "" {
+        c_node_info(i)
+        bind key = key + "|" + st_lget("n_cls", i) + "|" + h_attr_of(attrs, "style")
+        bind id = st_lget("n_id", i)
+        if id != "" && st_llen("rb:#" + id) > 0.0 { bind key = key + "|#" + id }
+        bind an = c_attr_names(attrs)
+        bind k = 0.0
+        bind nm = ""
+        while k < len(an) {
+            bind nm = list_get(an, k)
+            if st_get("au:" + nm, 0.0) > 0.5 {
+                bind key = key + "|" + nm + "=" + h_attr_of(attrs, nm)
+            } else if str_find(" href checked selected disabled required readonly open hidden nowrap ", " " + nm + " ") >= 0.0 {
+                bind key = key + "|" + nm
+            }
+            bind k = k + 1.0
+        }
+    }
+    if st_get("c_struct", 0.0) > 0.5 {
+        bind p1 = c_el_pos(i, false, false)
+        bind p2 = c_el_pos(i, false, true)
+        bind t1 = c_el_pos(i, true, false)
+        bind t2 = c_el_pos(i, true, true)
+        # the first places and the last few count one by one; further on, odd / even / thirds
+        bind q1 = sel(p1 <= 8.0, p1, 8.0 + p1 - floor(p1 / 6.0) * 6.0)
+        bind q2 = min(p2, 5.0)
+        bind r1 = sel(t1 <= 8.0, t1, 8.0 + t1 - floor(t1 / 6.0) * 6.0)
+        bind r2 = min(t2, 5.0)
+        bind key = key + "|" + num_str(q1) + ":" + num_str(q2) + ":" + num_str(r1) + ":" + num_str(r2)
+    }
+    if st_get("c_sib", 0.0) > 0.5 {
+        bind pv = c_prev_el(i)
+        if pv >= 0.0 { bind key = key + "|" + n_tag(pv) + "." + h_attr(pv, "class") } else { bind key = key + "|-" }
+    }
+    return key
+}
+
+# The computed style of element `i` under parent style `ps` (cached per node until c_invalidate).
+fn c_style(i, ps) {
+    if st_lget("n_sf", i) > 0.5 { return st_lget("n_sty", i) }
+    bind tag = n_tag(i)
+    if tag == "#text" {
+        bind ts = list_set(c_inherit(ps), S_DISPLAY(), 1.0)
+        st_lset("n_sty", i, ts)
+        st_lset("n_sf", i, 1.0)
+        return ts
+    }
+    # a sibling with the same key already has it
+    p_busy()
+    bind skey = "ss:" + c_share_key(i, tag)
+    bind src = st_get(skey, 0.0 - 1.0)
+    if src >= 0.0 && st_lget("n_hv", src) < 0.5 {
+        bind shared = st_lget("n_sty", src)
+        st_lset("n_sty", i, shared)
+        st_lset("n_sf", i, 1.0)
+        st_lset("n_pb", i, st_lget("n_pb", src))
+        st_lset("n_pa", i, st_lget("n_pa", src))
+        return shared
+    }
+    st_set("cs", c_inherit(ps))
+    st_set("csp", c_spec0())
+    st_set("c_ps", ps)
+    st_set("c_psize", list_get(ps, S_SIZE()))
+    st_set("c_size", list_get(ps, S_SIZE()))
+    # the rules that match, from the buckets of this node's id, classes and tag
+    st_lclear("c_m")
+    st_lclear("c_pe")
+    c_node_info(i)
+    bind id = st_lget("n_id", i)
+    if id != "" { c_try_bucket("#" + id, i) }
+    bind cl = str_split(str_trim(st_lget("n_cls", i)), " ")
+    bind k = 0.0
+    bind cn = ""
+    while k < len(cl) {
+        bind cn = list_get(cl, k)
+        if cn != "" { c_try_bucket("." + cn, i) }
+        bind k = k + 1.0
+    }
+    c_try_bucket("t" + tag, i)
+    c_try_bucket("*", i)
+    bind an = c_attr_names(n_attrs(i))
+    bind k = 0.0
+    bind av = ""
+    while k < len(an) {
+        if list_get(an, k) != "class" && list_get(an, k) != "id" {
+            c_try_bucket("[" + list_get(an, k), i)
+            bind av = str_lower(h_attr_of(n_attrs(i), list_get(an, k)))
+            if av != "" { c_try_bucket("[" + list_get(an, k) + "=" + av, i) }
+        }
+        bind k = k + 1.0
+    }
+    bind attrs = n_attrs(i)
+    bind inline = []
+    if attrs != "" {
+        bind st_attr = h_attr_of(attrs, "style")
+        if st_attr != "" {
+            if str_find(st_attr, "&") >= 0.0 { bind st_attr = h_decode(st_attr) }
+            bind inline = c_decls(st_attr)
+        }
+    }
+    bind nm = st_llen("c_m")
+    bind iw = 2000000000000.0
+    # custom properties first (others' var() reads them), then the font size (em units), then the rest
+    bind mode = 0.0
+    bind r = 0.0
+    while mode < 3.0 {
+        bind k = 0.0
+        while k < nm {
+            bind r = st_lget("c_m", k)
+            c_apply(st_lget("r_decl", r), st_lget("r_w", r), mode, i)
+            bind k = k + 1.0
+        }
+        if len(inline) > 0.0 { c_apply(inline, iw, mode, i) }
+        if mode == 1.0 {
+            bind size = c_cur(S_SIZE())
+            st_set("c_size", size)
+            if tag == "html" { st_set("c_rsize", size) }
+            c_hints(i, tag, attrs)
+        }
+        bind mode = mode + 1.0
+    }
+    c_post(i, tag, attrs)
+    bind s = st_get("cs", [])
+    st_lset("n_sty", i, s)
+    st_lset("n_sf", i, 1.0)
+    st_set(skey, i)
+    st_lpush("ss_keys", skey)
+    # ::before / ::after text
+    bind np = st_llen("c_pe")
+    if np > 0.0 { c_pseudo_boxes(i, np, s) }
+    return s
+}
+
+fn c_try_bucket(key, i) {
+    bind bk = "rb:" + key
+    bind n = st_llen(bk)
+    if n < 0.5 { return 0.0 }
+    bind anc = c_anc(i)
+    bind k = 0.0
+    bind r = 0.0
+    bind req = []
+    bind j = 0.0
+    bind ok = true
+    while k < n {
+        bind r = st_lget(bk, k)
+        bind req = st_lget("r_req", r)
+        bind ok = true
+        bind j = 0.0
+        while ok && j < len(req) {
+            if str_find(anc, list_get(req, j)) < 0.0 { bind ok = false }
+            bind j = j + 1.0
+        }
+        st_set("c_rule", r)
+        if ok && c_match_steps(st_lget("r_steps", r), 0.0, i) {
+            if st_lget("r_pe", r) > 0.5 { st_lpush("c_pe", r) } else { st_lpush("c_m", r) }
+        }
+        bind k = k + 1.0
+    }
+    return 0.0
+}
+
+# ::before / ::after as boxes of their own: a node outside the tree (layout finds it through
+# n_pb / n_pa, scripts never see it) with the pseudo-element's style and its content as text.
+# The node is made once per element and page, and reused when styles are worked out again.
+fn c_pseudo_boxes(i, np, s) {
+    bind which = 1.0
+    while which <= 2.0 {
+        bind best = 0.0 - 1.0
+        bind txt = "\t"
+        bind k = 0.0
+        bind r = 0.0
+        bind decls = []
+        bind j = 0.0
+        while k < np {
+            bind r = st_lget("c_pe", k)
+            if st_lget("r_pe", r) == which {
+                bind decls = st_lget("r_decl", r)
+                bind j = 0.0
+                while j < len(decls) {
+                    if list_get(decls, j) == "content" && st_lget("r_w", r) >= best {
+                        bind best = st_lget("r_w", r)
+                        bind cv = list_get(decls, j + 1.0)
+                        bind txt = sel(cv == "none" || cv == "normal", "\t", c_content_text(list_get(decls, j + 2.0), i))
+                    }
+                    bind j = j + 5.0
+                }
+            }
+            bind k = k + 1.0
+        }
+        if txt != "\t" {
+            # its style: the element's inherited values, then its own rules
+            st_set("cs", c_inherit(s))
+            st_set("csp", c_spec0())
+            st_set("c_ps", s)
+            st_set("c_psize", list_get(s, S_SIZE()))
+            st_set("c_size", list_get(s, S_SIZE()))
+            bind mode = 1.0
+            while mode < 3.0 {
+                bind k = 0.0
+                while k < np {
+                    bind r = st_lget("c_pe", k)
+                    if st_lget("r_pe", r) == which { c_apply(st_lget("r_decl", r), st_lget("r_w", r), mode, i) }
+                    bind k = k + 1.0
+                }
+                if mode == 1.0 { st_set("c_size", c_cur(S_SIZE())) }
+                bind mode = mode + 1.0
+            }
+            bind pst = st_get("cs", [])
+            bind key = "pbn:" + num_str(st_get("h_gen", 0.0)) + ":" + num_str(i) + ":" + num_str(which)
+            bind pn = st_get(key, 0.0 - 1.0)
+            if pn < 0.0 {
+                bind pn = h_add(0.0 - 1.0, sel(which == 1.0, "::before", "::after"), "", "")
+                st_lset("n_par", pn, i)
+                h_add(pn, "#text", txt, "")
+                st_set(key, pn)
+            } else {
+                bind tn = n_first(pn)
+                if tn >= 0.0 { st_lset("n_txt", tn, txt) }
+            }
+            st_lset("n_sty", pn, pst)
+            st_lset("n_sf", pn, 1.0)
+            st_lset("n_sf", n_first(pn), 0.0)
+            if which == 1.0 { st_lset("n_pb", i, pn + 1.0) } else { st_lset("n_pa", i, pn + 1.0) }
+        }
+        bind which = which + 1.0
+    }
+    return 0.0
+}
+
+# The text a ::before / ::after rule puts in: quoted strings and attr(); icon-font escapes
+# ("\f101") and counters are left out.
+fn c_pseudo_content(i, np) {
+    bind k = 0.0
+    bind r = 0.0
+    bind decls = []
+    bind j = 0.0
+    bind bw = 0.0 - 1.0
+    bind aw = 0.0 - 1.0
+    bind bt = ""
+    bind at = ""
+    bind w = 0.0
+    bind txt = ""
+    bind hidden = false
+    while k < np {
+        bind r = st_lget("c_pe", k)
+        bind decls = st_lget("r_decl", r)
+        bind w = st_lget("r_w", r)
+        bind j = 0.0
+        bind txt = "\t"
+        bind hidden = false
+        while j < len(decls) {
+            if list_get(decls, j) == "content" { bind txt = c_content_text(list_get(decls, j + 2.0), i) }
+            if list_get(decls, j) == "display" && list_get(decls, j + 1.0) == "none" { bind hidden = true }
+            # text kept only to reserve room (GitHub's bold-width trick): not shown
+            if list_get(decls, j) == "visibility" && list_get(decls, j + 1.0) == "hidden" { bind hidden = true }
+            if (list_get(decls, j) == "height" || list_get(decls, j) == "max-height") && (list_get(decls, j + 1.0) == "0" || list_get(decls, j + 1.0) == "0px") { bind hidden = true }
+            bind j = j + 5.0
+        }
+        if hidden { bind txt = "" }
+        if txt != "\t" {
+            if st_lget("r_pe", r) == 1.0 && w >= bw {
+                bind bt = txt
+                bind bw = w
+            }
+            if st_lget("r_pe", r) == 2.0 && w >= aw {
+                bind at = txt
+                bind aw = w
+            }
+        }
+        bind k = k + 1.0
+    }
+    st_lset("n_bef", i, bt)
+    st_lset("n_aft", i, at)
+    return 0.0
+}
+
+fn c_content_text(raw, i) {
+    if str_find(raw, "\\") >= 0.0 || str_find(raw, "counter") >= 0.0 || str_find(raw, "url(") >= 0.0 { return "" }
+    bind toks = c_tokens(raw)
+    bind out = ""
+    bind k = 0.0
+    bind t = ""
+    while k < len(toks) {
+        bind t = list_get(toks, k)
+        if (str_starts_with(t, "\"") || str_starts_with(t, "'")) && str_len(t) >= 2.0 {
+            bind out = out + str_slice(t, 1.0, str_len(t) - 2.0)
+        } else if str_starts_with(str_lower(t), "attr(") {
+            bind out = out + h_attr(i, str_lower(str_trim(str_slice(t, 5.0, str_len(t) - 6.0))))
+        }
+        bind k = k + 1.0
+    }
+    return out
+}
+
+# presentational attributes (align, bgcolor, width ...): above the browser's sheet, below the page's
+fn c_hints(i, tag, attrs) {
+    if attrs == "" { return 0.0 }
+    bind w = 900000000000.0
+    bind al = str_lower(h_attr_of(attrs, "align"))
+    if al != "" && tag != "img" && tag != "table" && tag != "iframe" {
+        if al == "center" || al == "middle" { c_set(S_ALIGN(), 1.0, w) }
+        if al == "right" { c_set(S_ALIGN(), 2.0, w) }
+        if al == "left" { c_set(S_ALIGN(), 0.0, w) }
+    }
+    if tag == "table" && al == "center" {
+        c_set(S_ML(), L_AUTO(), w)
+        c_set(S_MR(), L_AUTO(), w)
+    }
+    if (tag == "img" || tag == "table") && (al == "left" || al == "right") { c_set(S_FLOAT(), sel(al == "left", 1.0, 2.0), w) }
+    bind bg = h_attr_of(attrs, "bgcolor")
+    if bg != "" {
+        bind c = c_col(str_lower(bg))
+        if c < 0.0 - 2.5 && !str_starts_with(bg, "#") { bind c = c_col("#" + str_lower(bg)) }
+        if c >= 0.0 { c_set(S_BG(), c, w) }
+    }
+    bind bimg = h_attr_of(attrs, "background")
+    if bimg != "" && str_find(" body table td th tr ", " " + tag + " ") >= 0.0 { c_set(S_BGIMG(), bimg, w) }
+    if str_find(" table td th col img iframe video canvas embed object input hr pre ", " " + tag + " ") >= 0.0 {
+        bind wv = str_trim(h_attr_of(attrs, "width"))
+        if wv != "" && tag != "input" {
+            if str_ends_with(wv, "%") { c_set(S_WIDTH(), L_PCT(c_num(wv)), w) } else if c_num(wv) > 0.0 { c_set(S_WIDTH(), c_num(wv), w) }
+        }
+        bind hv = str_trim(h_attr_of(attrs, "height"))
+        if hv != "" && !str_ends_with(hv, "%") && c_num(hv) > 0.0 && tag != "table" { c_set(S_HEIGHT(), c_num(hv), w) }
+    }
+    if tag == "font" {
+        bind fc = h_attr_of(attrs, "color")
+        if fc != "" {
+            bind c = c_col(str_lower(fc))
+            if c < 0.0 - 2.5 { bind c = c_col("#" + str_lower(fc)) }
+            if c >= 0.0 { c_set(S_COLOR(), c, w) }
+        }
+        bind fz = str_trim(h_attr_of(attrs, "size"))
+        if fz != "" {
+            bind sizes = [10.0, 13.0, 16.0, 18.0, 24.0, 32.0, 48.0]
+            bind n = c_num(fz)
+            if str_starts_with(fz, "+") || str_starts_with(fz, "-") { bind n = 3.0 + n }
+            bind n = max(1.0, min(7.0, floor(n)))
+            c_set(S_SIZE(), list_get(sizes, n - 1.0), w)
+            st_set("c_size", list_get(sizes, n - 1.0))
+        }
+        if str_find(str_lower(h_attr_of(attrs, "face")), "mono") >= 0.0 || str_find(str_lower(h_attr_of(attrs, "face")), "courier") >= 0.0 { c_set(S_MONO(), 1.0, w) }
+    }
+    if tag == "table" {
+        bind bd = h_attr_of(attrs, "border")
+        if bd != "" && c_num(bd) > 0.0 {
+            bind k = 0.0
+            while k < 4.0 {
+                c_set(S_BWT() + k, c_num(bd), w)
+                c_set(S_BST() + k, 1.0, w)
+                c_set(S_BCT() + k, 8421504.0, w)
+                bind k = k + 1.0
+            }
+        }
+    }
+    if tag == "td" || tag == "th" {
+        bind va = str_lower(h_attr_of(attrs, "valign"))
+        if va == "top" { c_set(S_VALIGN(), 2.0, w) }
+        if va == "bottom" { c_set(S_VALIGN(), 3.0, w) }
+        if va == "middle" || va == "center" { c_set(S_VALIGN(), 1.0, w) }
+        if h_has_flag(i, "nowrap") { c_set(S_PRE(), 2.0, w) }
+    }
+    if tag == "body" {
+        bind tc = h_attr_of(attrs, "text")
+        if tc != "" && c_col(str_lower(tc)) >= 0.0 { c_set(S_COLOR(), c_col(str_lower(tc)), w) }
+    }
+    return 0.0
+}
+
+fn c_post(i, tag, attrs) {
+    if attrs != "" && h_has_flag(i, "hidden") && st_lget("csp", S_DISPLAY()) < 1000000000000.0 { st_lset("cs", S_DISPLAY(), 0.0) }
+    # <noscript> is what a page says to a browser without scripts: shown unless every script ran
+    if tag == "noscript" && !(st_get("js_scripts", 0.0) > 0.0 && st_get("js_failed", 0.0) < 0.5) && c_cur(S_DISPLAY()) == 0.0 && h_attr_of(attrs, "style") == "" {
+        st_lset("cs", S_DISPLAY(), 2.0)
+    }
+    # <ol> items number, <ul> items have bullets (the list's own list-style decides)
+    return 0.0
+}
+
+# Pre-scan of the page's CSS: does it say it has a dark look (then Horizon picks it)?
+fn c_page_is_dark(css) {
+    bind low = str_lower(css)
+    if str_find(low, "prefers-color-scheme: dark") >= 0.0 || str_find(low, "prefers-color-scheme:dark") >= 0.0 { return true }
+    if str_find(low, "color-scheme: dark") >= 0.0 || str_find(low, "color-scheme:dark") >= 0.0 || str_find(low, "color-scheme: light dark") >= 0.0 || str_find(low, "color-scheme:light dark") >= 0.0 { return true }
+    if str_find(low, "light-dark(") >= 0.0 { return true }
+    return false
+}

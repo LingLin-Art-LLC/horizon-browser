@@ -1,0 +1,436 @@
+# HTML: a tolerant tokenizer and tree builder, written for the Ling string
+# builtins we have (no character codes, no per-character scanning of the
+# whole page): the source is split at "<", each piece is one tag plus the
+# text after it, comments / script / style swallow pieces until their end.
+#
+# The tree lives in named lists (st_l*), one entry per node:
+#   n_tag   "p", "a", ... or "#text"       n_par   parent index (-1 for the root)
+#   n_txt   text of a #text node           n_attr  the tag's attribute string
+#   n_first / n_next / n_last  child links in document order
+# Node 0 is the root.
+
+fn n_tag(i) { return st_lget("n_tag", i) }
+fn n_par(i) { return st_lget("n_par", i) }
+fn n_txt(i) { return st_lget("n_txt", i) }
+fn n_attrs(i) { return st_lget("n_attr", i) }
+fn n_first(i) { return st_lget("n_first", i) }
+fn n_next(i) { return st_lget("n_next", i) }
+fn n_count() { return st_get("n_count", 0.0) }
+
+fn h_reset() {
+    st_set("h_gen", st_get("h_gen", 0.0) + 1.0)
+    st_lclear("n_tag")
+    st_lclear("n_par")
+    st_lclear("n_txt")
+    st_lclear("n_attr")
+    st_lclear("n_first")
+    st_lclear("n_next")
+    st_lclear("n_last")
+    st_lclear("n_sty")
+    st_set("n_count", 0.0)
+    st_set("h_title", "")
+    st_set("h_css", "")
+    st_set("h_links", [])
+    st_lclear("h_script")
+    st_lclear("h_script_node")
+    h_add(0.0 - 1.0, "#root", "", "")
+    return 0.0
+}
+
+fn h_add(par, tag, txt, attr) {
+    bind i = st_get("n_count", 0.0)
+    st_lpush("n_tag", tag)
+    st_lpush("n_par", par)
+    st_lpush("n_txt", txt)
+    st_lpush("n_attr", attr)
+    st_lpush("n_first", 0.0 - 1.0)
+    st_lpush("n_next", 0.0 - 1.0)
+    st_lpush("n_last", 0.0 - 1.0)
+    st_lpush("n_sty", 0.0)
+    if par >= 0.0 {
+        bind l = st_lget("n_last", par)
+        if l < 0.0 { st_lset("n_first", par, i) } else { st_lset("n_next", l, i) }
+        st_lset("n_last", par, i)
+    }
+    st_set("n_count", i + 1.0)
+    return i
+}
+
+# Elements that never have content.
+fn h_is_void(name) {
+    return str_find(" area base br col embed hr img input link meta param source track wbr ", " " + name + " ") >= 0.0
+}
+
+# Block-level elements (also what an open <p> closes on).
+fn h_is_block(name) {
+    return str_find(" address article aside blockquote body center dd details dialog div dl dt fieldset figcaption figure footer form h1 h2 h3 h4 h5 h6 header hr html li main nav ol p pre section summary table tbody thead tfoot tr td th ul caption ", " " + name + " ") >= 0.0
+}
+
+# The nearest ancestor (from cur) with tag `t`, stopping at a `stop` tag; -1 if none.
+fn h_find_up(cur, t, stop) {
+    bind n = cur
+    bind top = st_get("h_root", 0.0)
+    while n > 0.0 && n != top {
+        bind tag = n_tag(n)
+        if tag == t { return n }
+        if stop != "" && str_find(" " + stop + " ", " " + tag + " ") >= 0.0 { return 0.0 - 1.0 }
+        bind n = n_par(n)
+    }
+    return 0.0 - 1.0
+}
+
+# What an opening tag closes by itself (p before a block, li before li ...).
+fn h_implicit_close(cur, name) {
+    bind c = cur
+    if name == "li" {
+        bind f = h_find_up(c, "li", "ul ol menu")
+        if f >= 0.0 { bind c = n_par(f) }
+    } else if name == "dt" || name == "dd" {
+        bind f = h_find_up(c, "dt", "dl")
+        if f < 0.0 { bind f = h_find_up(c, "dd", "dl") }
+        if f >= 0.0 { bind c = n_par(f) }
+    } else if name == "tr" {
+        bind f = h_find_up(c, "tr", "table")
+        if f >= 0.0 { bind c = n_par(f) }
+    } else if name == "td" || name == "th" {
+        bind f = h_find_up(c, "td", "tr table")
+        if f < 0.0 { bind f = h_find_up(c, "th", "tr table") }
+        if f >= 0.0 { bind c = n_par(f) }
+    } else if name == "option" {
+        bind f = h_find_up(c, "option", "select")
+        if f >= 0.0 { bind c = n_par(f) }
+    }
+    if h_is_block(name) || name == "p" {
+        bind f = h_find_up(c, "p", "div section article main body td li blockquote")
+        if f >= 0.0 { bind c = n_par(f) }
+    }
+    return c
+}
+
+# A closing tag: back to the parent of the nearest matching open element.
+fn h_close(cur, name) {
+    bind f = h_find_up(cur, name, "")
+    if f > 0.0 { return n_par(f) }
+    return cur
+}
+
+# &amp; &lt; ... &#NN; &#xHH; -> text (the few named ones pages really use).
+# Named character references Horizon knows, as code points.
+fn H_NAMED() { return " amp:38 lt:60 gt:62 quot:34 apos:39 nbsp:32 ensp:32 emsp:32 thinsp:32 lsquo:8216 rsquo:8217 sbquo:8218 ldquo:8220 rdquo:8221 bdquo:8222 ndash:8211 mdash:8212 minus:8722 hellip:8230 copy:169 reg:174 trade:8482 middot:183 bull:8226 times:215 divide:247 laquo:171 raquo:187 lsaquo:8249 rsaquo:8250 larr:8592 uarr:8593 rarr:8594 darr:8595 harr:8596 lArr:8656 rArr:8658 hearts:9829 spades:9824 clubs:9827 diams:9830 deg:176 plusmn:177 micro:181 para:182 sect:167 cent:162 pound:163 yen:165 euro:8364 curren:164 iexcl:161 iquest:191 frac12:189 frac14:188 frac34:190 sup1:185 sup2:178 sup3:179 ordf:170 ordm:186 not:172 shy:173 macr:175 acute:180 cedil:184 uml:168 dagger:8224 Dagger:8225 permil:8240 prime:8242 Prime:8243 infin:8734 ne:8800 le:8804 ge:8805 asymp:8776 check:10003 star:9734 starf:9733 hyphen:8208 zwj:8205 zwnj:8204 zwsp:8203 Agrave:192 Aacute:193 Acirc:194 Atilde:195 Auml:196 Aring:197 AElig:198 Ccedil:199 Egrave:200 Eacute:201 Ecirc:202 Euml:203 Igrave:204 Iacute:205 Icirc:206 Iuml:207 ETH:208 Ntilde:209 Ograve:210 Oacute:211 Ocirc:212 Otilde:213 Ouml:214 Oslash:216 Ugrave:217 Uacute:218 Ucirc:219 Uuml:220 Yacute:221 THORN:222 szlig:223 agrave:224 aacute:225 acirc:226 atilde:227 auml:228 aring:229 aelig:230 ccedil:231 egrave:232 eacute:233 ecirc:234 euml:235 igrave:236 iacute:237 icirc:238 iuml:239 eth:240 ntilde:241 ograve:242 oacute:243 ocirc:244 otilde:245 ouml:246 oslash:248 ugrave:249 uacute:250 ucirc:251 uuml:252 yacute:253 thorn:254 yuml:255 OElig:338 oelig:339 Scaron:352 scaron:353 Yuml:376 fnof:402 circ:710 tilde:732 alpha:945 beta:946 gamma:947 delta:948 epsilon:949 lambda:955 mu:956 pi:960 sigma:963 omega:969 Delta:916 Omega:937 Sigma:931 Pi:928 " }
+
+fn h_hex2(b) {
+    bind h = "0123456789ABCDEF"
+    bind hi = floor(b / 16.0)
+    return str_slice(h, hi, 1.0) + str_slice(h, b - hi * 16.0, 1.0)
+}
+
+# the character with code point `code` (UTF-8 put together, url_decode makes it a string)
+fn h_chr(code) {
+    if code < 32.0 || code > 1114111.0 || (code >= 55296.0 && code < 57344.0) { return "" }
+    if code < 128.0 {
+        bind ascii = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~"
+        if code == 127.0 { return "" }
+        return str_slice(ascii, code - 32.0, 1.0)
+    }
+    if code < 2048.0 { return url_decode("%" + h_hex2(192.0 + floor(code / 64.0)) + "%" + h_hex2(128.0 + code - floor(code / 64.0) * 64.0)) }
+    if code < 65536.0 {
+        bind a = floor(code / 4096.0)
+        bind b = floor((code - a * 4096.0) / 64.0)
+        bind c = code - a * 4096.0 - b * 64.0
+        return url_decode("%" + h_hex2(224.0 + a) + "%" + h_hex2(128.0 + b) + "%" + h_hex2(128.0 + c))
+    }
+    bind a = floor(code / 262144.0)
+    bind b = floor((code - a * 262144.0) / 4096.0)
+    bind c = floor((code - a * 262144.0 - b * 4096.0) / 64.0)
+    bind d = code - a * 262144.0 - b * 4096.0 - c * 64.0
+    return url_decode("%" + h_hex2(240.0 + a) + "%" + h_hex2(128.0 + b) + "%" + h_hex2(128.0 + c) + "%" + h_hex2(128.0 + d))
+}
+
+fn h_entity(name) {
+    if name == "amp" { return "&" }
+    if name == "lt" { return "<" }
+    if name == "gt" { return ">" }
+    if name == "quot" { return "\"" }
+    if name == "nbsp" || name == "#160" { return " " }
+    if !str_starts_with(name, "#") {
+        bind names = H_NAMED()
+        bind p = str_find(names, " " + name + ":")
+        if p >= 0.0 {
+            bind rest = str_slice(names, p + str_len(name) + 2.0, 8.0)
+            bind r = h_chr(to_number(str_slice(rest, 0.0, str_find(rest, " "))))
+            return r
+        }
+    }
+    if str_starts_with(name, "#") {
+        bind code = 0.0
+        if str_starts_with(name, "#x") || str_starts_with(name, "#X") {
+            bind hx = str_lower(str_slice(name, 2.0, str_len(name)))
+            bind k = 0.0
+            while k < str_len(hx) {
+                bind d = str_find("0123456789abcdef", str_slice(hx, k, 1.0))
+                if d >= 0.0 { bind code = code * 16.0 + d }
+                bind k = k + 1.0
+            }
+        } else {
+            bind code = to_number(str_slice(name, 1.0, str_len(name)))
+        }
+        if code == 160.0 { return " " }
+        bind r = h_chr(code)
+        return r
+    }
+    return "&" + name + ";"
+}
+
+fn h_decode(t) {
+    if str_find(t, "&") < 0.0 { return t }
+    bind parts = str_split(t, "&")
+    bind out = list_get(parts, 0.0)
+    bind k = 1.0
+    while k < len(parts) {
+        bind p = list_get(parts, k)
+        bind semi = str_find(p, ";")
+        if semi > 0.0 && semi <= 10.0 {
+            bind out = out + h_entity(str_slice(p, 0.0, semi)) + str_slice(p, semi + 1.0, str_len(p))
+        } else {
+            bind out = out + "&" + p
+        }
+        bind k = k + 1.0
+    }
+    return out
+}
+
+# Text under `par` (whitespace folded unless inside <pre>); <title> text is kept aside.
+fn h_text(par, raw, pre) {
+    if raw == "" { return 0.0 }
+    bind t = h_decode(raw)
+    if pre < 0.5 {
+        bind t = str_replace(str_replace(str_replace(t, "\r", " "), "\n", " "), "\t", " ")
+        if str_trim(t) == "" { bind t = " " }
+    }
+    if n_tag(par) == "title" {
+        st_set("h_title", str_trim(st_get("h_title", "") + t))
+        return 0.0
+    }
+    if n_tag(par) == "textarea" {
+        # a textarea's text is its starting value, not page text
+        st_lset("n_txt", par, n_txt(par) + h_decode(raw))
+        return 0.0
+    }
+    h_add(par, "#text", t, "")
+    return 0.0
+}
+
+# Parse `src` into the node lists; CSS from <style> blocks collects in h_css,
+# scripts in h_script (their source) / h_script_node (their <script> node).
+fn h_parse(src) {
+    h_reset()
+    h_parse_into(0.0, src)
+    return 0.0
+}
+
+# a script's raw text, kept for js.ling (never run as JavaScript)
+fn h_keep_script(node, text) {
+    st_lpush("h_script", text)
+    st_lpush("h_script_node", node)
+    return 0.0
+}
+
+# Parse markup under node `root` (the whole page, or an element's innerHTML).
+fn h_parse_into(root, src) {
+    st_set("h_root", root)
+    bind cur = root
+    bind raw = ""
+    bind rawbuf = ""
+    bind comment = false
+    bind pre = 0.0
+    bind chunks = str_split(src, "<")
+    bind n = len(chunks)
+    h_text(cur, list_get(chunks, 0.0), pre)
+    bind k = 1.0
+    bind c = ""
+    bind lc = ""
+    bind gt = 0.0
+    bind e = 0.0
+    bind tagsrc = ""
+    bind rest = ""
+    bind name = ""
+    bind attrs = ""
+    bind sp = 0.0
+    bind selfclose = false
+    bind node = 0.0
+    while k < n {
+        # a big page splits into tens of thousands of pieces: let the system breathe
+        if k % 256.0 < 0.5 { p_busy() }
+        bind c = list_get(chunks, k)
+        if comment {
+            bind e = str_find(c, "-->")
+            if e >= 0.0 {
+                bind comment = false
+                h_text(cur, str_slice(c, e + 3.0, str_len(c)), pre)
+            }
+        } else if raw != "" {
+            bind lc = str_lower(c)
+            if str_starts_with(lc, "/" + raw) {
+                bind gt = str_find(c, ">")
+                if raw == "style" { st_set("h_css", st_get("h_css", "") + "\n" + rawbuf) }
+                if raw == "script" { h_keep_script(cur, rawbuf) }
+                bind raw = ""
+                bind rawbuf = ""
+                if cur > root { bind cur = n_par(cur) }
+                if gt >= 0.0 { h_text(cur, str_slice(c, gt + 1.0, str_len(c)), pre) }
+            } else {
+                bind rawbuf = rawbuf + "<" + c
+            }
+        } else if str_starts_with(c, "!--") {
+            bind e = str_find(c, "-->")
+            if e >= 0.0 { h_text(cur, str_slice(c, e + 3.0, str_len(c)), pre) } else { bind comment = true }
+        } else if str_starts_with(c, "!") || str_starts_with(c, "?") {
+            bind gt = str_find(c, ">")
+            if gt >= 0.0 { h_text(cur, str_slice(c, gt + 1.0, str_len(c)), pre) }
+        } else {
+            # the tag ends at the first ">" outside quotes; a quoted value may hold "<" too
+            # (Wikipedia's data-mw JSON), so pieces are joined until the quotes close
+            bind gt = h_tag_end(c)
+            bind joins = 0.0
+            while gt < 0.0 - 1.5 && k + 1.0 < n && joins < 400.0 {
+                bind k = k + 1.0
+                bind c = c + "<" + list_get(chunks, k)
+                bind gt = h_tag_end(c)
+                bind joins = joins + 1.0
+            }
+            if gt < 0.0 - 1.5 { bind gt = str_find(c, ">") }
+            if gt < 0.0 {
+                h_text(cur, "<" + c, pre)
+            } else {
+                bind tagsrc = str_slice(c, 0.0, gt)
+                bind rest = str_slice(c, gt + 1.0, str_len(c))
+                if str_starts_with(tagsrc, "/") {
+                    bind name = str_lower(str_trim(str_slice(tagsrc, 1.0, str_len(tagsrc))))
+                    bind cur = h_close(cur, name)
+                    if name == "pre" && pre > 0.5 { bind pre = pre - 1.0 }
+                    h_text(cur, rest, pre)
+                } else {
+                    bind tagsrc = str_replace(str_replace(str_replace(tagsrc, "\n", " "), "\t", " "), "\r", " ")
+                    bind sp = str_find(tagsrc, " ")
+                    bind name = tagsrc
+                    bind attrs = ""
+                    if sp >= 0.0 {
+                        bind name = str_slice(tagsrc, 0.0, sp)
+                        bind attrs = str_trim(str_slice(tagsrc, sp + 1.0, str_len(tagsrc)))
+                    }
+                    bind selfclose = str_ends_with(name, "/") || str_ends_with(attrs, "/")
+                    if str_ends_with(name, "/") { bind name = str_slice(name, 0.0, str_len(name) - 1.0) }
+                    if str_ends_with(attrs, "/") { bind attrs = str_trim(str_slice(attrs, 0.0, str_len(attrs) - 1.0)) }
+                    bind name = str_lower(name)
+                    if name != "" {
+                        bind cur = h_implicit_close(cur, name)
+                        bind node = h_add(cur, name, "", attrs)
+                        if name == "link" { h_link_sheet(attrs) }
+                        if !selfclose && !h_is_void(name) {
+                            bind cur = node
+                            if name == "script" || name == "style" { bind raw = name }
+                            if name == "pre" { bind pre = pre + 1.0 }
+                        }
+                    }
+                    if raw == "" { h_text(cur, rest, pre) } else { bind rawbuf = rest }
+                }
+            }
+        }
+        bind k = k + 1.0
+    }
+    if raw == "style" { st_set("h_css", st_get("h_css", "") + "\n" + rawbuf) }
+    if raw == "script" { h_keep_script(cur, rawbuf) }
+    st_set("h_root", 0.0)
+    return 0.0
+}
+
+# <link rel=stylesheet href=...> (and the rel=preload as=style that scripts would switch on):
+# an @import at this point of the page's CSS, so sheets keep their order with <style> blocks.
+fn h_link_sheet(attrs) {
+    bind rel = str_lower(h_attr_of(attrs, "rel"))
+    bind is_css = str_find(rel, "stylesheet") >= 0.0 && str_find(rel, "alternate") < 0.0
+    if str_find(rel, "preload") >= 0.0 && str_lower(h_attr_of(attrs, "as")) == "style" { bind is_css = true }
+    if !is_css { return 0.0 }
+    bind href = h_decode(h_attr_of(attrs, "href"))
+    if href == "" { return 0.0 }
+    bind media = str_lower(h_attr_of(attrs, "media"))
+    if media == "print" || media == "speech" { return 0.0 }
+    if media == "all" || media == "screen" { bind media = "" }
+    if len(st_get("h_links", [])) < 40.0 { st_set("h_links", list_push(st_get("h_links", []), href)) }
+    st_set("h_css", st_get("h_css", "") + "
+@import url(\"" + href + "\") " + media + ";
+")
+    return 0.0
+}
+
+# where a tag piece's ">" is: -1 none, -2 a quote is still open (the tag goes on)
+fn h_tag_end(c) {
+    bind gt = str_find(c, ">")
+    if gt < 0.0 {
+        if str_find(c, "\"") >= 0.0 || str_find(c, "'") >= 0.0 { return 0.0 - 2.0 }
+        return 0.0 - 1.0
+    }
+    bind head = str_slice(c, 0.0, gt)
+    # the usual tag: no quotes before its ">"
+    if str_find(head, "\"") < 0.0 && str_find(head, "'") < 0.0 { return gt }
+    # read it quote by quote: a value starts after = and runs to its closing quote
+    bind k = 0.0
+    bind n = str_len(c)
+    bind ch = ""
+    bind q = ""
+    bind e = 0.0
+    while k < n {
+        bind ch = str_slice(c, k, 1.0)
+        if ch == ">" { return k }
+        if (ch == "\"" || ch == "'") && k > 0.0 && str_slice(c, k - 1.0, 1.0) == "=" {
+            bind e = str_find(str_slice(c, k + 1.0, n - k - 1.0), ch)
+            if e < 0.0 { return 0.0 - 2.0 }
+            bind k = k + e + 2.0
+        } else {
+            bind k = k + 1.0
+        }
+    }
+    return 0.0 - 2.0
+}
+
+# attribute value by name ("" when absent); quotes or bare words.
+fn h_attr_of(attrs, name) {
+    if attrs == "" { return "" }
+    bind low = str_lower(attrs)
+    bind key = name + "="
+    bind p = str_find(low, key)
+    bind rest = ""
+    bind q = 0.0
+    bind e = 0.0
+    while p >= 0.0 {
+        if p == 0.0 || str_slice(low, p - 1.0, 1.0) == " " {
+            bind rest = str_slice(attrs, p + str_len(key), str_len(attrs))
+            if str_starts_with(rest, "\"") {
+                bind rest = str_slice(rest, 1.0, str_len(rest))
+                bind e = str_find(rest, "\"")
+                if e >= 0.0 { return str_slice(rest, 0.0, e) }
+                return rest
+            }
+            if str_starts_with(rest, "'") {
+                bind rest = str_slice(rest, 1.0, str_len(rest))
+                bind e = str_find(rest, "'")
+                if e >= 0.0 { return str_slice(rest, 0.0, e) }
+                return rest
+            }
+            bind e = str_find(rest, " ")
+            if e >= 0.0 { return str_slice(rest, 0.0, e) }
+            return rest
+        }
+        bind q = str_find(str_slice(low, p + 1.0, str_len(low)), key)
+        if q < 0.0 { bind p = 0.0 - 1.0 } else { bind p = p + 1.0 + q }
+    }
+    return ""
+}
+
+fn h_attr(i, name) { return h_attr_of(n_attrs(i), name) }
+
+# Does the attribute string carry a bare boolean attribute (hidden, disabled)?
+fn h_has_flag(i, name) {
+    bind low = " " + str_lower(n_attrs(i)) + " "
+    return str_find(low, " " + name + " ") >= 0.0 || str_find(low, " " + name + "=") >= 0.0
+}

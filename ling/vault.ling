@@ -1,0 +1,973 @@
+# ── the vault: saved logins, addresses and 2FA keys ──
+#
+# On LingOS the vault is one encrypted file per account (the kernel's vault.rs: Argon2id of the
+# account password + the session keyring key, XChaCha20-Poly1305 under the DICE-42 Möbius-Helix
+# cascade, signed with ML-DSA-87). Nothing is read or written without the account password typed
+# into Horizon's own prompt for that one fill or save; the text is dropped as soon as the fill is
+# done. Nothing fills by itself: a fill is always the user's click (the chip under a field, the key
+# in the address field, the right-click menu). Browsing never needs the vault.
+#
+# The text, one entry a line, tab-separated, each field url-encoded:
+#   L  site  user  password  totp-secret      a login
+#   A  label  k=v&k=v...                       an address / contact card
+# with the card keys name given family email tel org street line2 city region postal country.
+
+fn vault_on() { return p_vault_status() != "unsupported" }
+
+# ── the entries ──
+
+fn vt_parse(text) {
+    bind out = []
+    bind lines = str_split(text, "\n")
+    bind k = 0.0
+    while k < len(lines) {
+        bind ln = list_get(lines, k)
+        if str_len(ln) > 2.0 {
+            bind parts = str_split(ln, "\t")
+            bind ent = []
+            bind j = 0.0
+            while j < len(parts) {
+                bind ent = list_push(ent, url_decode(list_get(parts, j)))
+                bind j = j + 1.0
+            }
+            while len(ent) < 5.0 { bind ent = list_push(ent, "") }
+            bind out = list_push(out, ent)
+        }
+        bind k = k + 1.0
+    }
+    return out
+}
+
+fn vt_join(ents) {
+    bind out = ""
+    bind k = 0.0
+    while k < len(ents) {
+        bind ent = list_get(ents, k)
+        bind ln = ""
+        bind j = 0.0
+        while j < len(ent) {
+            bind ln = ln + sel(j > 0.0, "\t", "") + url_encode(list_get(ent, j))
+            bind j = j + 1.0
+        }
+        bind out = out + ln + "\n"
+        bind k = k + 1.0
+    }
+    return out
+}
+
+fn v_site_of(u) {
+    if str_starts_with(u, "file:") { return "local-file" }
+    bind h = str_lower(url_host(u))
+    bind c = str_find(h, ":")
+    if c >= 0.0 { bind h = str_slice(h, 0.0, c) }
+    if str_starts_with(h, "www.") { bind h = str_slice(h, 4.0, str_len(h) - 4.0) }
+    return h
+}
+
+# does a login saved for `site` belong on the page at `host`? (the same site or one of its subdomains)
+fn v_site_match(site, host) {
+    if site == "" || host == "" { return false }
+    if site == host { return true }
+    return str_ends_with(host, "." + site) || str_ends_with(site, "." + host)
+}
+
+fn v_logins_for(ents, host) {
+    bind out = []
+    bind k = 0.0
+    while k < len(ents) {
+        bind e = list_get(ents, k)
+        if list_get(e, 0.0) == "L" && v_site_match(list_get(e, 1.0), host) { bind out = list_push(out, e) }
+        bind k = k + 1.0
+    }
+    return out
+}
+
+fn v_cards(ents) {
+    bind out = []
+    bind k = 0.0
+    while k < len(ents) {
+        if list_get(list_get(ents, k), 0.0) == "A" { bind out = list_push(out, list_get(ents, k)) }
+        bind k = k + 1.0
+    }
+    return out
+}
+
+fn qs_get(qs, key) {
+    bind parts = str_split(qs, "&")
+    bind k = 0.0
+    while k < len(parts) {
+        bind p = list_get(parts, k)
+        bind eq = str_find(p, "=")
+        if eq > 0.0 && str_slice(p, 0.0, eq) == key { return url_decode(str_slice(p, eq + 1.0, str_len(p) - eq - 1.0)) }
+        bind k = k + 1.0
+    }
+    return ""
+}
+
+# ── the page's fields ──
+
+fn vf_hay(node) {
+    return str_lower(h_attr(node, "name") + " " + h_attr(node, "id") + " " + h_attr(node, "placeholder") + " " + h_attr(node, "aria-label") + " " + h_attr(node, "autocomplete"))
+}
+
+fn vf_usable(node) {
+    if h_has_flag(node, "disabled") || h_has_flag(node, "readonly") { return false }
+    return len(vf_rect(node)) == 4.0
+}
+
+# a field's box in the window [x, y, w, h], or [] when it is not on the page (hidden fields are never filled)
+fn vf_rect(node) {
+    bind n = st_get("d_count", 0.0)
+    bind k = 0.0
+    bind best = 0.0 - 1.0
+    while k < n {
+        if st_lget("d_n", k) == node && st_lget("d_k", k) == 6.0 && st_lget("d_w", k) > 2.0 && st_lget("d_h", k) > 2.0 {
+            bind best = k
+            bind k = n
+        }
+        bind k = k + 1.0
+    }
+    if best < 0.0 { return [] }
+    bind y = st_lget("d_y", best) - sel(st_lget("d_f", best) > 0.5, 0.0, st_get("scroll", 0.0)) + page_top()
+    return [st_lget("d_x", best) + PAD(), y, st_lget("d_w", best), st_lget("d_h", best)]
+}
+
+fn vf_is_input(node) {
+    bind tag = n_tag(node)
+    if tag == "select" || tag == "textarea" { return true }
+    if tag != "input" { return false }
+    bind t = f_type(node)
+    return t == "text" || t == "email" || t == "tel" || t == "password" || t == "number" || t == "search" || t == ""
+}
+
+# the controls of `form` (or of the whole page when form < 0), in document order
+fn vf_fields(form) {
+    bind out = []
+    bind n = n_count()
+    bind k = sel(form >= 0.0, form + 1.0, 0.0)
+    while k < n {
+        if vf_is_input(k) && (form < 0.0 || f_form_of(k) == form) { bind out = list_push(out, k) }
+        bind k = k + 1.0
+    }
+    return out
+}
+
+fn vf_password(fields) {
+    bind k = 0.0
+    while k < len(fields) {
+        if f_type(list_get(fields, k)) == "password" && vf_usable(list_get(fields, k)) { return list_get(fields, k) }
+        bind k = k + 1.0
+    }
+    return 0.0 - 1.0
+}
+
+fn vf_is_username(node) {
+    bind t = f_type(node)
+    if t != "text" && t != "email" && t != "tel" { return false }
+    bind hay = vf_hay(node)
+    if str_find(hay, "username") >= 0.0 || str_find(hay, "webauthn") >= 0.0 { return true }
+    if t == "email" { return true }
+    return str_find(hay, "user") >= 0.0 || str_find(hay, "login") >= 0.0 || str_find(hay, "email") >= 0.0 || str_find(hay, "account") >= 0.0 || str_find(hay, "identifier") >= 0.0
+}
+
+# the username field of a login: the one marked as such, else the last text field before the password
+fn vf_username(fields, pw) {
+    bind best = 0.0 - 1.0
+    bind k = 0.0
+    while k < len(fields) {
+        bind f = list_get(fields, k)
+        if (pw < 0.0 || f < pw) && vf_usable(f) {
+            bind t = f_type(f)
+            if vf_is_username(f) { bind best = f }
+            if best < 0.0 && pw >= 0.0 && (t == "text" || t == "email" || t == "tel") { bind best = f }
+        }
+        bind k = k + 1.0
+    }
+    return best
+}
+
+fn vf_is_otp(node) {
+    if n_tag(node) != "input" { return false }
+    bind hay = vf_hay(node)
+    if str_find(hay, "one-time-code") >= 0.0 { return true }
+    return str_find(hay, "otp") >= 0.0 || str_find(hay, "totp") >= 0.0 || str_find(hay, "2fa") >= 0.0 || str_find(hay, "mfa") >= 0.0 || str_find(hay, "twofactor") >= 0.0 || str_find(hay, "verification") >= 0.0 || (str_find(hay, "code") >= 0.0 && str_find(hay, "zip") < 0.0 && str_find(hay, "postal") < 0.0 && str_find(hay, "promo") < 0.0)
+}
+
+# what an address-form field holds: a card key, or ""
+fn vf_class(node) {
+    bind t = f_type(node)
+    if t == "password" || t == "search" { return "" }
+    bind ac = str_lower(h_attr(node, "autocomplete"))
+    if str_find(ac, "given-name") >= 0.0 { return "given" }
+    if str_find(ac, "family-name") >= 0.0 { return "family" }
+    if str_find(ac, "address-line1") >= 0.0 || str_find(ac, "street-address") >= 0.0 { return "street" }
+    if str_find(ac, "address-line2") >= 0.0 { return "line2" }
+    if str_find(ac, "address-level2") >= 0.0 { return "city" }
+    if str_find(ac, "address-level1") >= 0.0 { return "region" }
+    if str_find(ac, "postal-code") >= 0.0 { return "postal" }
+    if str_find(ac, "country") >= 0.0 { return "country" }
+    if str_find(ac, "organization") >= 0.0 { return "org" }
+    if str_find(ac, "email") >= 0.0 { return "email" }
+    if str_find(ac, "tel") >= 0.0 { return "tel" }
+    if ac == "name" || str_find(ac, " name") >= 0.0 { return "name" }
+    if str_find(ac, "username") >= 0.0 || str_find(ac, "one-time-code") >= 0.0 || str_find(ac, "cc-") >= 0.0 { return "" }
+    bind hay = vf_hay(node)
+    if t == "email" || str_find(hay, "email") >= 0.0 || str_find(hay, "e-mail") >= 0.0 { return "email" }
+    if t == "tel" || str_find(hay, "phone") >= 0.0 || str_find(hay, "mobile") >= 0.0 || str_find(hay, "tel") >= 0.0 { return "tel" }
+    if str_find(hay, "zip") >= 0.0 || str_find(hay, "postal") >= 0.0 || str_find(hay, "postcode") >= 0.0 { return "postal" }
+    if str_find(hay, "city") >= 0.0 || str_find(hay, "town") >= 0.0 || str_find(hay, "locality") >= 0.0 { return "city" }
+    if str_find(hay, "state") >= 0.0 || str_find(hay, "province") >= 0.0 || str_find(hay, "region") >= 0.0 || str_find(hay, "county") >= 0.0 { return "region" }
+    if str_find(hay, "country") >= 0.0 { return "country" }
+    if str_find(hay, "address2") >= 0.0 || str_find(hay, "line2") >= 0.0 || str_find(hay, "apt") >= 0.0 || str_find(hay, "suite") >= 0.0 { return "line2" }
+    if str_find(hay, "address") >= 0.0 || str_find(hay, "street") >= 0.0 || str_find(hay, "addr") >= 0.0 { return "street" }
+    if str_find(hay, "first") >= 0.0 || str_find(hay, "given") >= 0.0 || str_find(hay, "fname") >= 0.0 { return "given" }
+    if str_find(hay, "last") >= 0.0 || str_find(hay, "family") >= 0.0 || str_find(hay, "surname") >= 0.0 || str_find(hay, "lname") >= 0.0 { return "family" }
+    if str_find(hay, "company") >= 0.0 || str_find(hay, "organization") >= 0.0 || str_find(hay, "organisation") >= 0.0 { return "org" }
+    if str_find(hay, "name") >= 0.0 && str_find(hay, "user") < 0.0 { return "name" }
+    return ""
+}
+
+# what the field at `node` can be filled with: "login", "otp", "card" or ""
+fn vf_kind(node) {
+    if node < 0.0 || !vf_is_input(node) { return "" }
+    if f_type(node) == "password" { return "login" }
+    if vf_is_otp(node) { return "otp" }
+    bind fields = vf_fields(f_form_of(node))
+    bind pw = vf_password(fields)
+    if pw >= 0.0 && vf_username(fields, pw) == node { return "login" }
+    if pw < 0.0 && str_find(str_lower(h_attr(node, "autocomplete")), "username") >= 0.0 { return "login" }
+    if vf_class(node) != "" { return "card" }
+    return ""
+}
+
+# what the page as a whole offers to fill (for the key in the address field)
+fn vf_page_kinds() {
+    bind out = []
+    bind fields = vf_fields(0.0 - 1.0)
+    bind k = 0.0
+    bind cards = 0.0
+    bind haspw = false
+    bind hasotp = false
+    while k < len(fields) {
+        bind f = list_get(fields, k)
+        if vf_usable(f) {
+            if f_type(f) == "password" { bind haspw = true }
+            if vf_is_otp(f) { bind hasotp = true }
+            if vf_class(f) != "" { bind cards = cards + 1.0 }
+        }
+        bind k = k + 1.0
+    }
+    if haspw { bind out = list_push(out, "login") }
+    if hasotp { bind out = list_push(out, "otp") }
+    if cards >= 2.0 { bind out = list_push(out, "card") }
+    return out
+}
+
+fn vf_put(node, v) {
+    if node < 0.0 { return 0.0 }
+    if n_tag(node) == "select" {
+        bind opts = f_options(node)
+        bind lv = str_lower(v)
+        bind k = 0.0
+        while k < len(opts) {
+            bind o = list_get(opts, k)
+            if str_lower(h_decode(h_attr(o, "value"))) == lv || str_lower(f_option_text(o)) == lv {
+                st_set("fs:" + num_str(node), k)
+                bind k = len(opts)
+            }
+            bind k = k + 1.0
+        }
+    } else {
+        f_set_value(node, v)
+    }
+    js_dispatch(node, "input")
+    js_dispatch(node, "change")
+    if st_get("ffocus", 0.0 - 1.0) == node { p_text_set(v) }
+    return 0.0
+}
+
+# ── filling ──
+
+fn v_page_secure() {
+    bind u = st_get("url", "")
+    if str_starts_with(u, "https://") { return true }
+    bind h = v_site_of(u)
+    return h == "localhost" || h == "127.0.0.1" || str_starts_with(u, "file:") || str_starts_with(u, "about:")
+}
+
+fn v_fill_login(e) {
+    bind node = st_get("v_target", 0.0 - 1.0)
+    bind form = sel(node >= 0.0, f_form_of(node), 0.0 - 1.0)
+    bind fields = vf_fields(form)
+    bind pw = vf_password(fields)
+    if pw < 0.0 && form >= 0.0 {
+        bind fields = vf_fields(0.0 - 1.0)
+        bind pw = vf_password(fields)
+    }
+    bind un = vf_username(fields, pw)
+    if un >= 0.0 && list_get(e, 2.0) != "" { vf_put(un, list_get(e, 2.0)) }
+    if pw >= 0.0 && list_get(e, 3.0) != "" { vf_put(pw, list_get(e, 3.0)) }
+    set_status("filled the login for " + list_get(e, 2.0) + " from your vault")
+    return 0.0
+}
+
+fn v_fill_card(e) {
+    bind node = st_get("v_target", 0.0 - 1.0)
+    bind form = sel(node >= 0.0, f_form_of(node), 0.0 - 1.0)
+    bind fields = vf_fields(form)
+    bind qs = list_get(e, 2.0)
+    bind k = 0.0
+    bind filled = 0.0
+    while k < len(fields) {
+        bind f = list_get(fields, k)
+        bind c = vf_class(f)
+        if c != "" && vf_usable(f) {
+            bind v = qs_get(qs, c)
+            if v == "" && c == "name" { bind v = str_trim(qs_get(qs, "given") + " " + qs_get(qs, "family")) }
+            if v == "" && c == "given" { bind v = list_get(str_split(qs_get(qs, "name"), " "), 0.0) }
+            if v != "" {
+                vf_put(f, v)
+                bind filled = filled + 1.0
+            }
+        }
+        bind k = k + 1.0
+    }
+    set_status("filled " + num_str(filled) + " fields from \"" + list_get(e, 1.0) + "\"")
+    return 0.0
+}
+
+fn v_fill_otp(e) {
+    bind code = p_totp(list_get(e, 4.0))
+    if code == "" {
+        set_status("could not make a 2FA code from that key")
+        return 0.0
+    }
+    bind node = st_get("v_target", 0.0 - 1.0)
+    if node < 0.0 || !vf_is_otp(node) {
+        bind fields = vf_fields(0.0 - 1.0)
+        bind k = 0.0
+        while k < len(fields) {
+            if vf_is_otp(list_get(fields, k)) && vf_usable(list_get(fields, k)) {
+                bind node = list_get(fields, k)
+                bind k = len(fields)
+            }
+            bind k = k + 1.0
+        }
+    }
+    if node >= 0.0 { vf_put(node, code) }
+    clip_copy(code)
+    set_status("2FA code " + code + " filled (and copied) for " + list_get(e, 1.0))
+    return 0.0
+}
+
+# ── asking: what to do once the password is in ──
+
+# `act`: fill / card / otp / save_login / save_card / add_totp / manage / del; `arg` its data
+fn vault_request(act, arg, node) {
+    if !vault_on() { return 0.0 }
+    bind vstat = p_vault_status()
+    if vstat == "locked" {
+        set_status("sign in to LingOS to use the vault")
+        return 0.0
+    }
+    if (act == "fill" || act == "otp") && !v_page_secure() {
+        set_status("this page is not encrypted (http): Horizon does not fill logins here")
+        return 0.0
+    }
+    # the PC keychain is unlocked for this whole session: no prompt, straight to the action
+    if p_vault_session() {
+        st_set("v_target", node)
+        st_set("cm_on", 0.0)
+        vault_do(act, arg, kc_vault_text(), "")
+        return 0.0
+    }
+    st_set("v_target", node)
+    st_set("vd_act", act)
+    st_set("vd_arg", arg)
+    st_set("vd_err", sel(str_starts_with(vstat, "wait:"), "too many wrong passwords: wait " + str_slice(vstat, 5.0, str_len(vstat) - 5.0) + " s", ""))
+    st_set("vd_on", 1.0)
+    st_set("vd_t0", p_now())
+    st_set("cm_on", 0.0)
+    p_text_set("")
+    return 0.0
+}
+
+fn vd_on() { return st_get("vd_on", 0.0) > 0.5 }
+fn vc_on() { return st_get("vc_on", 0.0) > 0.5 }
+
+fn vd_purpose() {
+    bind act = st_get("vd_act", "")
+    bind host = v_site_of(st_get("url", ""))
+    if act == "fill" { return "Fill your login on " + host }
+    if act == "card" { return "Fill an address on " + host }
+    if act == "otp" { return "Fill a 2FA code on " + host }
+    if act == "save_login" { return "Save this login for " + list_get(str_split(st_get("vd_arg", ""), "\t"), 0.0) }
+    if act == "save_card" { return "Save this address" }
+    if act == "add_totp" { return "Add a 2FA key for " + list_get(str_split(st_get("vd_arg", ""), "\t"), 0.0) }
+    if act == "del" { return "Delete a vault entry" }
+    return "Open your vault"
+}
+
+fn vd_close() {
+    st_set("vd_on", 0.0)
+    st_set("vd_err", "")
+    p_text_set("")
+    bind ff = st_get("ffocus", 0.0 - 1.0)
+    if ff >= 0.0 { p_text_set(f_value(ff)) }
+    if st_get("bar_focus", 0.0) > 0.5 { p_text_set(st_get("bar_text", "")) }
+    return 0.0
+}
+
+# the prompt's keys: everything typed goes to it (never to the page)
+fn vd_keys() {
+    bind typed = p_text_poll()
+    if key_pressed("escape") {
+        vd_close()
+        return 0.0
+    }
+    if key_pressed("enter") || str_find(typed, "\n") >= 0.0 {
+        bind pw = str_replace(typed, "\n", "")
+        p_text_set("")
+        if pw == "" { return 0.0 }
+        bind r = p_vault_open(pw)
+        if str_starts_with(r, "err:") {
+            st_set("vd_err", str_slice(r, 4.0, str_len(r) - 4.0))
+            return 0.0
+        }
+        bind act = st_get("vd_act", "")
+        bind arg = st_get("vd_arg", "")
+        vd_close()
+        vault_do(act, arg, str_slice(r, 3.0, str_len(r) - 3.0), pw)
+    }
+    return 0.0
+}
+
+fn v_save(pw, ents, what) {
+    if p_vault_save(pw, vt_join(ents)) {
+        set_status(what + " in your vault")
+        return true
+    }
+    set_status("could not save the vault: " + p_vault_error())
+    return false
+}
+
+fn vault_do(act, arg, text, pw) {
+    bind ents = vt_parse(text)
+    bind host = v_site_of(st_get("url", ""))
+    if act == "fill" || act == "otp" {
+        bind ls = v_logins_for(ents, host)
+        if act == "otp" {
+            bind ws = []
+            bind k = 0.0
+            while k < len(ls) {
+                if list_get(list_get(ls, k), 4.0) != "" { bind ws = list_push(ws, list_get(ls, k)) }
+                bind k = k + 1.0
+            }
+            bind ls = ws
+        }
+        if len(ls) == 0.0 {
+            set_status(sel(act == "otp", "no 2FA key saved for " + host, "no login saved for " + host))
+            return 0.0
+        }
+        if len(ls) == 1.0 { return v_pick(act, list_get(ls, 0.0)) }
+        return vc_open(act, ls)
+    }
+    if act == "card" {
+        bind cs = v_cards(ents)
+        if len(cs) == 0.0 {
+            set_status("no addresses saved yet (fill a form and Horizon offers to save it)")
+            return 0.0
+        }
+        if len(cs) == 1.0 { return v_pick(act, list_get(cs, 0.0)) }
+        return vc_open(act, cs)
+    }
+    if act == "save_login" {
+        bind p = str_split(arg, "\t")
+        bind site = list_get(p, 0.0)
+        bind user = list_get(p, 1.0)
+        bind out = []
+        bind totp = ""
+        bind k = 0.0
+        while k < len(ents) {
+            bind e = list_get(ents, k)
+            if list_get(e, 0.0) == "L" && list_get(e, 1.0) == site && (list_get(e, 2.0) == user || list_get(e, 2.0) == "") {
+                if list_get(e, 4.0) != "" { bind totp = list_get(e, 4.0) }
+            } else {
+                bind out = list_push(out, e)
+            }
+            bind k = k + 1.0
+        }
+        bind out = list_push(out, ["L", site, user, list_get(p, 2.0), totp])
+        v_save(pw, out, "saved the login for " + user + " on " + site)
+        st_set("vbar_kind", "")
+        return 0.0
+    }
+    if act == "save_card" {
+        bind label = qs_get(arg, "name")
+        if label == "" { bind label = str_trim(qs_get(arg, "given") + " " + qs_get(arg, "family")) }
+        if label == "" { bind label = qs_get(arg, "street") }
+        if label == "" { bind label = qs_get(arg, "email") }
+        bind out = []
+        bind k = 0.0
+        while k < len(ents) {
+            if list_get(list_get(ents, k), 2.0) != arg { bind out = list_push(out, list_get(ents, k)) }
+            bind k = k + 1.0
+        }
+        bind out = list_push(out, ["A", label, arg, "", ""])
+        v_save(pw, out, "saved the address \"" + label + "\"")
+        st_set("vbar_kind", "")
+        return 0.0
+    }
+    if act == "add_totp" {
+        bind p = str_split(arg, "\t")
+        bind site = list_get(p, 0.0)
+        bind done = false
+        bind k = 0.0
+        bind out = []
+        while k < len(ents) {
+            bind e = list_get(ents, k)
+            if list_get(e, 0.0) == "L" && v_site_match(list_get(e, 1.0), site) {
+                bind e = [list_get(e, 0.0), list_get(e, 1.0), list_get(e, 2.0), list_get(e, 3.0), list_get(p, 1.0)]
+                bind done = true
+            }
+            bind out = list_push(out, e)
+            bind k = k + 1.0
+        }
+        if !done { bind out = list_push(out, ["L", site, "", "", list_get(p, 1.0)]) }
+        v_save(pw, out, "added the 2FA key for " + site)
+        return 0.0
+    }
+    if act == "del" {
+        bind idx = to_number(arg)
+        bind out = []
+        bind k = 0.0
+        while k < len(ents) {
+            if k != idx { bind out = list_push(out, list_get(ents, k)) }
+            bind k = k + 1.0
+        }
+        if v_save(pw, out, "deleted the entry") { bind ents = out }
+    }
+    if act == "manage" || act == "del" {
+        st_set("vault_html", vault_html(ents))
+        load("about:vault", true)
+    }
+    return 0.0
+}
+
+fn v_pick(act, e) {
+    if act == "fill" { return v_fill_login(e) }
+    if act == "card" { return v_fill_card(e) }
+    if act == "otp" { return v_fill_otp(e) }
+    return 0.0
+}
+
+# ── the chooser (more than one login / card) ──
+
+fn vc_open(act, ents) {
+    st_set("vc_act", act)
+    st_set("vc_items", ents)
+    st_set("vc_sel", 0.0)
+    st_set("vc_on", 1.0)
+    st_set("vd_t0", p_now())
+    return 0.0
+}
+
+fn vc_close() {
+    st_set("vc_on", 0.0)
+    st_set("vc_items", [])
+    return 0.0
+}
+
+fn vc_label(act, e) {
+    if act == "card" {
+        bind qs = list_get(e, 2.0)
+        return list_get(e, 1.0) + "  ·  " + str_trim(qs_get(qs, "street") + " " + qs_get(qs, "city"))
+    }
+    bind u = list_get(e, 2.0)
+    return sel(u == "", "(no username)", u) + "  ·  " + list_get(e, 1.0)
+}
+
+fn vc_keys() {
+    bind n = len(st_get("vc_items", []))
+    if key_pressed("escape") { return vc_close() }
+    if key_pressed("down") { st_set("vc_sel", min(n - 1.0, st_get("vc_sel", 0.0) + 1.0)) }
+    if key_pressed("up") { st_set("vc_sel", max(0.0, st_get("vc_sel", 0.0) - 1.0)) }
+    if key_pressed("enter") { vc_choose(st_get("vc_sel", 0.0)) }
+    p_text_poll()
+    return 0.0
+}
+
+fn vc_choose(k) {
+    bind items = st_get("vc_items", [])
+    if k >= 0.0 && k < len(items) { v_pick(st_get("vc_act", ""), list_get(items, k)) }
+    return vc_close()
+}
+
+# ── drawing: the prompt and the chooser hang from the toolbar (pages can not draw there) ──
+
+fn V_W() { return 440.0 }
+fn v_box_x(w) { return max(8.0, tb_field_x() + 40.0) }
+
+fn draw_vault(w, h, mx, my) {
+    if vd_on() { draw_vd(w, mx, my) }
+    if vc_on() { draw_vc(w, mx, my) }
+    return 0.0
+}
+
+fn v_frame(x, y, bw, bh, title) {
+    bind col = ds_col("mod")
+    px_rect(x + 4.0, y + 4.0, bw, bh, 0.0, 0.4)
+    px_rect(x, y, bw, bh, C_BG())
+    ds_hatch(x, y, bw, 30.0, col, 45.0, 6.0, 0.12)
+    px_outline(x, y, bw, bh, col, 0.95)
+    ds_brackets(x, y, bw, bh, 6.0, col)
+    # the tab joining the box to the toolbar: Horizon's own prompt, not the page's
+    px_rect(x + 18.0, TOOL_H() - 6.0, 2.0, y - TOOL_H() + 6.0, col)
+    icon_draw("lock", x + 18.0, y + 15.0, 13.0, col)
+    ui_text(x + 32.0, y + 7.0, 14.0, C_STRONG(), title)
+    return 0.0
+}
+
+fn draw_vd(w, mx, my) {
+    bind x = v_box_x(w)
+    bind y = TOOL_H() + 6.0
+    bind bw = V_W()
+    bind bh = 150.0
+    v_frame(x, y, bw, bh, "Horizon vault")
+    ui_text(x + 16.0, y + 40.0, 13.0, C_TEXT(), vd_purpose())
+    ui_text(x + 16.0, y + 60.0, 12.0, C_DIM(), "Type the LingOS password for " + p_os_user() + ":")
+    # the field: dots only
+    bind fy = y + 80.0
+    px_rect(x + 16.0, fy, bw - 32.0, 28.0, c_mix(C_BG(), 0.0, 0.35))
+    px_outline(x + 16.0, fy, bw - 32.0, 28.0, ds_col("call"), 0.9)
+    bind n = str_len(str_replace(p_text_poll(), "\n", ""))
+    bind dots = ""
+    bind k = 0.0
+    while k < min(n, 40.0) {
+        bind dots = dots + "•"
+        bind k = k + 1.0
+    }
+    ui_text(x + 26.0, fy + 6.0, 14.0, C_STRONG(), dots)
+    if floor(p_now() * 2.0) - floor(p_now()) * 2.0 < 0.5 { px_rect(x + 27.0 + ui_text_w(14.0, dots), fy + 6.0, 1.0, 16.0, C_STRONG()) }
+    bind err = st_get("vd_err", "")
+    if err != "" {
+        ui_text(x + 16.0, y + 118.0, 12.0, ds_col("asm"), err)
+    } else {
+        ui_text(x + 16.0, y + 118.0, 12.0, C_DIM(), "Enter unlocks for this one fill · Esc cancels")
+    }
+    return 0.0
+}
+
+fn VC_ROW() { return 30.0 }
+
+fn draw_vc(w, mx, my) {
+    bind items = st_get("vc_items", [])
+    bind act = st_get("vc_act", "")
+    bind x = v_box_x(w)
+    bind y = TOOL_H() + 6.0
+    bind bw = V_W()
+    bind bh = 46.0 + len(items) * VC_ROW() + 22.0
+    v_frame(x, y, bw, bh, sel(act == "card", "Choose an address", "Choose a login"))
+    bind k = 0.0
+    bind ry = 0.0
+    while k < len(items) {
+        bind ry = y + 40.0 + k * VC_ROW()
+        bind hot = inside(mx, my, x + 8.0, ry, bw - 16.0, VC_ROW() - 2.0)
+        if hot { st_set("vc_sel", k) }
+        if st_get("vc_sel", 0.0) == k { px_rect(x + 8.0, ry, bw - 16.0, VC_ROW() - 2.0, c_mix(C_BG(), ds_col("call"), 0.25)) }
+        ui_text(x + 18.0, ry + 7.0, 13.0, C_STRONG(), vc_label(act, list_get(items, k)))
+        bind k = k + 1.0
+    }
+    ui_text(x + 16.0, y + bh - 20.0, 12.0, C_DIM(), "click or Enter fills · Esc cancels")
+    return 0.0
+}
+
+# a click while the prompt or the chooser is up: true when it took the click
+fn vault_click(mx, my, w) {
+    if vc_on() {
+        bind items = st_get("vc_items", [])
+        bind x = v_box_x(w)
+        bind y = TOOL_H() + 6.0
+        bind k = 0.0
+        while k < len(items) {
+            if inside(mx, my, x + 8.0, y + 40.0 + k * VC_ROW(), V_W() - 16.0, VC_ROW() - 2.0) {
+                vc_choose(k)
+                return true
+            }
+            bind k = k + 1.0
+        }
+        if !inside(mx, my, x, y, V_W(), 46.0 + len(items) * VC_ROW() + 22.0) && p_now() - st_get("vd_t0", 0.0) > 0.25 { vc_close() }
+        return true
+    }
+    if vd_on() {
+        if !inside(mx, my, v_box_x(w), TOOL_H() + 6.0, V_W(), 150.0) && p_now() - st_get("vd_t0", 0.0) > 0.25 {
+            vd_close()
+        }
+        return true
+    }
+    # the chip under a focused field
+    bind ch = vchip_rect()
+    if len(ch) == 4.0 && inside(mx, my, list_get(ch, 0.0), list_get(ch, 1.0), list_get(ch, 2.0), list_get(ch, 3.0)) {
+        bind ff = st_get("ffocus", 0.0 - 1.0)
+        bind kind = vf_kind(ff)
+        vault_request(sel(kind == "login", "fill", kind), "", ff)
+        return true
+    }
+    return false
+}
+
+# vault keys: true when the prompt or chooser took the keyboard this frame
+fn vault_keys() {
+    if vd_on() {
+        vd_keys()
+        return true
+    }
+    if vc_on() {
+        vc_keys()
+        return true
+    }
+    return false
+}
+
+# ── the chip under a focused login / address / code field ──
+
+fn vchip_rect() {
+    if !vault_on() || vd_on() || vc_on() { return [] }
+    bind ff = st_get("ffocus", 0.0 - 1.0)
+    if ff < 0.0 || vf_kind(ff) == "" { return [] }
+    bind r = vf_rect(ff)
+    if len(r) < 4.0 { return [] }
+    bind label = vchip_label(vf_kind(ff))
+    return [list_get(r, 0.0), list_get(r, 1.0) + list_get(r, 3.0) + 2.0, ui_text_w(12.0, label) + 34.0, 24.0]
+}
+
+fn vchip_label(kind) {
+    if kind == "otp" { return "Fill 2FA code from vault" }
+    if kind == "card" { return "Fill address from vault" }
+    return "Fill login from vault"
+}
+
+fn draw_vchip(mx, my) {
+    bind r = vchip_rect()
+    if len(r) < 4.0 { return 0.0 }
+    bind x = list_get(r, 0.0)
+    bind y = list_get(r, 1.0)
+    bind cw = list_get(r, 2.0)
+    bind col = ds_col("mod")
+    bind hot = inside(mx, my, x, y, cw, 24.0)
+    px_rect(x + 2.0, y + 2.0, cw, 24.0, 0.0, 0.3)
+    px_rect(x, y, cw, 24.0, C_BG())
+    ds_hatch(x + 1.0, y + 1.0, cw - 2.0, 22.0, col, 45.0, sel(hot, 4.0, 6.0), sel(hot, 0.3, 0.14))
+    px_outline(x, y, cw, 24.0, col, 0.95)
+    icon_draw("lock", x + 13.0, y + 12.0, 11.0, col)
+    ui_text(x + 24.0, y + 5.0, 12.0, C_STRONG(), vchip_label(vf_kind(st_get("ffocus", 0.0 - 1.0))))
+    return 0.0
+}
+
+# ── offering to save, after a form is sent ──
+
+fn vbar_on() { return st_get("vbar_kind", "") != "" }
+
+# called by f_submit before the form goes: a login (password filled in) or an address (3+ fields)
+fn vault_offer(form) {
+    if !vault_on() || form < 0.0 { return 0.0 }
+    bind host = v_site_of(st_get("url", ""))
+    if host == "" || st_get("vnever:" + host, 0.0) > 0.5 { return 0.0 }
+    bind fields = vf_fields(form)
+    bind pw = vf_password(fields)
+    if pw >= 0.0 && f_value(pw) != "" {
+        # a sign-up / change form has two passwords: keep the last (the new one)
+        bind k = 0.0
+        while k < len(fields) {
+            if f_type(list_get(fields, k)) == "password" && f_value(list_get(fields, k)) != "" { bind pw = list_get(fields, k) }
+            bind k = k + 1.0
+        }
+        bind un = vf_username(fields, pw)
+        bind user = sel(un >= 0.0, f_value(un), "")
+        st_set("vbar_kind", "login")
+        st_set("vbar_host", host)
+        st_set("vbar_data", host + "\t" + user + "\t" + f_value(pw))
+        st_set("vbar_user", user)
+        return 0.0
+    }
+    bind qs = ""
+    bind n = 0.0
+    bind k = 0.0
+    while k < len(fields) {
+        bind f = list_get(fields, k)
+        bind c = vf_class(f)
+        bind v = str_trim(f_value(f))
+        if c != "" && v != "" && qs_get(qs, c) == "" {
+            bind qs = qs + sel(qs == "", "", "&") + c + "=" + url_encode(v)
+            bind n = n + 1.0
+        }
+        bind k = k + 1.0
+    }
+    if n >= 3.0 {
+        st_set("vbar_kind", "card")
+        st_set("vbar_host", host)
+        st_set("vbar_data", qs)
+    }
+    return 0.0
+}
+
+fn vbar_text() {
+    if st_get("vbar_kind", "") == "card" { return "Save this address in your vault?" }
+    bind u = st_get("vbar_user", "")
+    return "Save the login" + sel(u == "", "", " for " + u) + " on " + st_get("vbar_host", "") + " in your vault?"
+}
+
+fn vbar_save_x(w) { return 36.0 + ui_text_w(14.0, vbar_text()) + 24.0 }
+
+fn draw_vbar(w, mx, my) {
+    bind y = perm_y()
+    bind h = PERM_H()
+    bind col = ds_col("mod")
+    px_rect(0.0, y, w, h, C_BG())
+    ds_hatch(0.0, y, w, h, col, 45.0, 8.0, 0.08)
+    px_rect(0.0, y, 4.0, h, col)
+    px_rect(0.0, y + h - 1.0, w, 1.0, C_LINE())
+    icon_draw("lock", 22.0, y + h / 2.0, 14.0, col)
+    ui_text(36.0, y + 8.0, 14.0, C_TEXT(), vbar_text())
+    bind bx = vbar_save_x(w)
+    perm_btn(bx, y + 5.0, 76.0, h - 10.0, "Save", ds_col("call"), mx, my)
+    perm_btn(bx + 84.0, y + 5.0, 76.0, h - 10.0, "Not now", ds_col("mod"), mx, my)
+    perm_btn(bx + 168.0, y + 5.0, 96.0, h - 10.0, "Never here", ds_col("asm"), mx, my)
+    ui_text(bx + 276.0, y + 10.0, 12.0, C_DIM(), p_vault_words())
+    return 0.0
+}
+
+fn vbar_click(mx, my, w) {
+    bind y = perm_y() + 5.0
+    bind bh = PERM_H() - 10.0
+    bind bx = vbar_save_x(w)
+    if inside(mx, my, bx, y, 76.0, bh) {
+        bind kind = st_get("vbar_kind", "")
+        vault_request(sel(kind == "card", "save_card", "save_login"), st_get("vbar_data", ""), 0.0 - 1.0)
+    } else if inside(mx, my, bx + 84.0, y, 76.0, bh) {
+        st_set("vbar_kind", "")
+        st_set("vbar_data", "")
+    } else if inside(mx, my, bx + 168.0, y, 96.0, bh) {
+        st_set("vnever:" + st_get("vbar_host", ""), 1.0)
+        st_set("vbar_kind", "")
+        st_set("vbar_data", "")
+    }
+    return 0.0
+}
+
+# ── 2FA keys from the page: an otpauth:// link, or the "enter this key" text ──
+
+fn v_totp_secret(t) {
+    bind s = str_trim(t)
+    if str_starts_with(str_lower(s), "otpauth://") {
+        bind q = str_find(s, "secret=")
+        if q < 0.0 { return "" }
+        bind rest = str_slice(s, q + 7.0, str_len(s) - q - 7.0)
+        bind amp = str_find(rest, "&")
+        if amp >= 0.0 { bind rest = str_slice(rest, 0.0, amp) }
+        return url_decode(rest)
+    }
+    bind s = str_replace(str_replace(s, " ", ""), "-", "")
+    if str_len(s) < 16.0 || str_len(s) > 128.0 { return "" }
+    bind k = 0.0
+    bind ok = true
+    bind abc = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz234567="
+    while k < str_len(s) && ok {
+        if str_find(abc, str_slice(s, k, 1.0)) < 0.0 { bind ok = false }
+        bind k = k + 1.0
+    }
+    return sel(ok, s, "")
+}
+
+# ── the right-click menu's vault rows ──
+
+fn vault_cm_items(items, it, lk) {
+    if !vault_on() { return items }
+    bind out = items
+    bind node = sel(it >= 0.0, st_lget("d_n", it), 0.0 - 1.0)
+    bind kind = sel(it >= 0.0 && st_lget("d_k", it) == 6.0, vf_kind(node), "")
+    if kind == "login" { bind out = cm_add(out, "Fill login from vault", "vault_fill", num_str(node)) }
+    if kind == "otp" { bind out = cm_add(out, "Fill 2FA code from vault", "vault_otp", num_str(node)) }
+    if kind == "card" { bind out = cm_add(out, "Fill address from vault", "vault_card", num_str(node)) }
+    bind host = v_site_of(st_get("url", ""))
+    if lk >= 0.0 && v_totp_secret(st_lget("l_href", lk)) != "" { bind out = cm_add(out, "Add 2FA key for " + host + " to vault", "vault_totp", v_totp_secret(st_lget("l_href", lk))) }
+    if st_get("sel_on", 0.0) > 0.5 && v_totp_secret(sel_text()) != "" { bind out = cm_add(out, "Add as 2FA key for " + host, "vault_totp", v_totp_secret(sel_text())) }
+    if kind != "" || len(out) > len(items) { bind out = cm_add(out, "-", "", "") }
+    return out
+}
+
+fn vault_cm_act(act, arg) {
+    if act == "vault_fill" { vault_request("fill", "", to_number(arg)) }
+    if act == "vault_otp" { vault_request("otp", "", to_number(arg)) }
+    if act == "vault_card" { vault_request("card", "", to_number(arg)) }
+    if act == "vault_totp" { vault_request("add_totp", v_site_of(st_get("url", "")) + "\t" + arg, 0.0 - 1.0) }
+    if act == "vault_manage" { vault_request("manage", "", 0.0 - 1.0) }
+    return 0.0
+}
+
+# ── about:vault: what is saved (passwords never shown), with delete links ──
+
+fn vault_html(ents) {
+    bind out = "<!DOCTYPE html><html><head><title>Vault</title><style>td,th{padding:4px 14px 4px 0;text-align:left}</style></head><body><h1>Your vault</h1>"
+    bind out = out + "<p>Encrypted on this disk with your LingOS password and keyring: Argon2id, XChaCha20-Poly1305 inside the DICE-42 Möbius-Helix cascade, signed with ML-DSA-87. Every fill and change asks for the password. This page is dropped when you leave it.</p>"
+    bind out = out + "<h2>Logins</h2><table><tr><th>Site</th><th>Username</th><th>Password</th><th>2FA</th><th></th></tr>"
+    bind k = 0.0
+    bind nl = 0.0
+    while k < len(ents) {
+        bind e = list_get(ents, k)
+        if list_get(e, 0.0) == "L" {
+            bind out = out + "<tr><td>" + html_text(list_get(e, 1.0)) + "</td><td>" + html_text(list_get(e, 2.0)) + "</td><td>" + sel(list_get(e, 3.0) == "", "-", "••••••••") + "</td><td>" + sel(list_get(e, 4.0) == "", "-", "yes") + "</td><td><a href=\"about:vault?del=" + num_str(k) + "\">delete</a></td></tr>"
+            bind nl = nl + 1.0
+        }
+        bind k = k + 1.0
+    }
+    if nl == 0.0 { bind out = out + "<tr><td colspan=\"5\">none yet: sign in somewhere and Horizon offers to save it</td></tr>" }
+    bind out = out + "</table><h2>Addresses and contacts</h2><table><tr><th>Name</th><th>Details</th><th></th></tr>"
+    bind k = 0.0
+    bind na = 0.0
+    while k < len(ents) {
+        bind e = list_get(ents, k)
+        if list_get(e, 0.0) == "A" {
+            bind qs = list_get(e, 2.0)
+            bind det = str_trim(qs_get(qs, "street") + " " + qs_get(qs, "city") + " " + qs_get(qs, "postal") + " " + qs_get(qs, "email") + " " + qs_get(qs, "tel"))
+            bind out = out + "<tr><td>" + html_text(list_get(e, 1.0)) + "</td><td>" + html_text(det) + "</td><td><a href=\"about:vault?del=" + num_str(k) + "\">delete</a></td></tr>"
+            bind na = na + 1.0
+        }
+        bind k = k + 1.0
+    }
+    if na == 0.0 { bind out = out + "<tr><td colspan=\"3\">none yet: fill an address form and Horizon offers to save it</td></tr>" }
+    return out + "</table></body></html>"
+}
+
+fn vault_page() {
+    bind html = st_get("vault_html", "")
+    st_set("vault_html", "")
+    if html != "" { return html }
+    if !vault_on() { return "<!DOCTYPE html><html><head><title>Vault</title></head><body><h1>Vault</h1><p>Your logins are kept in your keychain: <a href=\"about:keychain\">unlock or create it</a>.</p></body></html>" }
+    return "<!DOCTYPE html><html><head><title>Vault</title></head><body><h1>Your vault</h1><p>Logins, addresses and 2FA keys, encrypted with your LingOS password.</p><p><a href=\"about:vault?unlock\">Unlock to see what is saved</a></p></body></html>"
+}
+
+# about:vault?unlock / ?del=N: an action, not a page
+fn vault_nav(u) {
+    bind del = str_find(u, "?del=")
+    bind arg = ""
+    bind act = "manage"
+    if del >= 0.0 {
+        bind act = "del"
+        bind arg = str_slice(u, del + 5.0, str_len(u) - del - 5.0)
+    }
+    vault_request(act, arg, 0.0 - 1.0)
+    return 0.0
+}
+
+# --vault-do: focus the first field the vault can fill, then ask (tests)
+fn vault_test_do(act) {
+    bind vfs = vf_fields(0.0 - 1.0)
+    bind vk = 0.0
+    while vk < len(vfs) {
+        if vf_kind(list_get(vfs, vk)) == sel(act == "fill", "login", act) && st_get("ffocus", 0.0 - 1.0) < 0.0 { f_focus(list_get(vfs, vk)) }
+        bind vk = vk + 1.0
+    }
+    vault_request(act, "", st_get("ffocus", 0.0 - 1.0))
+    return 0.0
+}

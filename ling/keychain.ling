@@ -1,0 +1,492 @@
+# ── the keychain: Horizon's profile on the PC ──
+#
+# One file, <profile>/keychain.hzk, holds everything a signed-in Horizon remembers: the vault's
+# logins, addresses and 2FA keys, the cookie jar (the sites' sessions: stay signed in to Gmail ...)
+# and the apps' sessions (Discord). It is sealed with a password only you know:
+#
+#   key  = Argon2id(password, salt; 64 MiB, 3 passes)                     (lw_password_key)
+#   file = "HZKC1" | salt (16 B) | nonce (24 B) | XChaCha20-Poly1305(key, nonce, aad = header, text)
+#
+# Horizon asks for the password once, when it opens; then the logins fill on a click without
+# asking again, and the cookies are put back so the sites still know you. Esc at the prompt
+# browses without the keychain (a private session: cookies kept in memory only, gone on close).
+# The key stays in memory while Horizon runs (to re-seal the file when a cookie changes) and is
+# wiped on "Lock" and on close. Nothing is ever written unencrypted.
+#
+# On LingOS the kernel's vault and cookie jar do this job (keychain_os.ling).
+#
+# The sealed text: a line "HZK1", then sections
+#   [vault]    the vault's lines (vault.ling's format)
+#   [cookies]  the cookie jar's export (one cookie a line)
+#   [apps]     key <tab> url-encoded value
+
+fn KC_MAGIC() { return "HZKC1" }
+fn KC_M_KIB() { return 65536.0 }
+fn KC_T() { return 3.0 }
+
+fn kc_path() { return p_profile_dir() + "/keychain.hzk" }
+fn kc_skip_path() { return p_profile_dir() + "/no-keychain" }
+fn kc_exists() { return file_exists(kc_path()) }
+fn kc_on() { return st_get("kc_key", "") != "" }
+
+fn kc_vault_text() { return st_get("kc_vault", "") }
+fn kc_vault_set(text) {
+    st_set("kc_vault", text)
+    return kc_save()
+}
+
+fn kc_app_get(k) { return st_get("kc_app:" + k, "") }
+fn kc_app_set(k, v) {
+    if !kc_on() { return false }
+    if st_get("kc_app:" + k, "") == v { return true }
+    st_set("kc_app:" + k, v)
+    bind keys = st_get("kc_app_keys", [])
+    if !list_contains(keys, k) { st_set("kc_app_keys", list_push(keys, k)) }
+    return kc_save()
+}
+
+fn list_contains(l, v) {
+    bind k = 0.0
+    while k < len(l) {
+        if list_get(l, k) == v { return true }
+        bind k = k + 1.0
+    }
+    return false
+}
+
+# ── sealing ──
+
+fn kc_key_for(pw, salt) {
+    return match lw_password_key(pw, salt, KC_M_KIB(), KC_T(), 1.0) {
+        ok(k) => k,
+        bad(e) => "",
+    }
+}
+
+fn kc_plain() {
+    bind out = "HZK1\n[vault]\n" + st_get("kc_vault", "")
+    if !str_ends_with(out, "\n") { bind out = out + "\n" }
+    bind out = out + "[cookies]\n" + cookie_jar_export()
+    bind out = out + "[apps]\n"
+    bind keys = st_get("kc_app_keys", [])
+    bind k = 0.0
+    while k < len(keys) {
+        bind v = st_get("kc_app:" + list_get(keys, k), "")
+        if v != "" { bind out = out + list_get(keys, k) + "\t" + url_encode(v) + "\n" }
+        bind k = k + 1.0
+    }
+    return out
+}
+
+# seal and write (the file is replaced only once the new one is fully on disk)
+fn kc_save() {
+    if !kc_on() { return false }
+    bind header = hex_concat([text_hex(KC_MAGIC()), st_get("kc_salt", ""), lw_random(24.0)])
+    bind ct = lw_aead_seal(st_get("kc_key", ""), hex_slice(header, 21.0, 24.0), header, text_hex(kc_plain()))
+    bind tmp = kc_path() + ".new"
+    bind wrote = match file_write_hex(tmp, hex_concat([header, ct])) {
+        ok(v) => true,
+        bad(e) => false,
+    }
+    if !wrote { return false }
+    if file_exists(kc_path()) { remove_file(kc_path()) }
+    rename_file(tmp, kc_path())
+    st_set("kc_saved_gen", cookie_jar_changed())
+    st_set("kc_saved_at", p_now())
+    return true
+}
+
+# the sealed text for `pw`, or "" (wrong password / damaged file)
+fn kc_open_file(pw) {
+    if !kc_exists() { return "" }
+    bind data = match file_read_hex(kc_path()) {
+        ok(h) => h,
+        bad(e) => "",
+    }
+    bind mlen = hex_len(text_hex(KC_MAGIC()))
+    if hex_len(data) < mlen + 40.0 + 16.0 { return "" }
+    if hex_slice(data, 0.0, mlen) != text_hex(KC_MAGIC()) { return "" }
+    bind salt = hex_slice(data, mlen, 16.0)
+    bind key = kc_key_for(pw, salt)
+    if key == "" { return "" }
+    bind header = hex_slice(data, 0.0, mlen + 40.0)
+    bind plain = match lw_aead_open(key, hex_slice(data, mlen + 16.0, 24.0), header, hex_slice(data, mlen + 40.0, hex_len(data) - mlen - 40.0)) {
+        ok(h) => h,
+        bad(e) => "",
+    }
+    bind plain = match hex_text(plain) {
+        ok(t) => t,
+        bad(e) => "",
+    }
+    if plain == "" || !str_starts_with(plain, "HZK1\n") {
+        wipe(key)
+        return ""
+    }
+    st_set("kc_key", key)
+    st_set("kc_salt", salt)
+    return plain
+}
+
+fn kc_load(plain) {
+    bind lines = str_split(plain, "\n")
+    bind sect = ""
+    bind vault = ""
+    bind cookies = ""
+    bind keys = []
+    bind k = 1.0
+    while k < len(lines) {
+        bind ln = list_get(lines, k)
+        if ln == "[vault]" || ln == "[cookies]" || ln == "[apps]" {
+            bind sect = ln
+        } else if ln != "" {
+            if sect == "[vault]" { bind vault = vault + ln + "\n" }
+            if sect == "[cookies]" { bind cookies = cookies + ln + "\n" }
+            if sect == "[apps]" {
+                bind t = str_find(ln, "\t")
+                if t > 0.0 {
+                    bind ak = str_slice(ln, 0.0, t)
+                    st_set("kc_app:" + ak, url_decode(str_slice(ln, t + 1.0, str_len(ln) - t - 1.0)))
+                    bind keys = list_push(keys, ak)
+                }
+            }
+        }
+        bind k = k + 1.0
+    }
+    st_set("kc_vault", vault)
+    st_set("kc_app_keys", keys)
+    cookie_jar_import(cookies)
+    st_set("kc_saved_gen", cookie_jar_changed())
+    return 0.0
+}
+
+fn kc_create(pw) {
+    bind salt = lw_random(16.0)
+    bind key = kc_key_for(pw, salt)
+    if key == "" { return false }
+    st_set("kc_key", key)
+    st_set("kc_salt", salt)
+    st_set("kc_vault", "")
+    st_set("kc_app_keys", [])
+    if file_exists(kc_skip_path()) { remove_file(kc_skip_path()) }
+    return kc_save()
+}
+
+# Lock: save, then forget the key, the vault text and every cookie (the sites forget you until unlock)
+fn kc_lock() {
+    if !kc_on() { return 0.0 }
+    kc_save()
+    wipe(st_get("kc_key", ""))
+    st_set("kc_key", "")
+    st_set("kc_vault", "")
+    bind keys = st_get("kc_app_keys", [])
+    bind k = 0.0
+    while k < len(keys) {
+        st_set("kc_app:" + list_get(keys, k), "")
+        bind k = k + 1.0
+    }
+    st_set("kc_app_keys", [])
+    cookie_jar_clear()
+    return 0.0
+}
+
+# ── each frame / on close ──
+
+# a changed cookie is sealed into the file within a few seconds
+fn kc_tick() {
+    if !kc_on() { return 0.0 }
+    if cookie_jar_changed() != st_get("kc_saved_gen", 0.0 - 1.0) && p_now() - st_get("kc_saved_at", 0.0) > 3.0 { kc_save() }
+    return 0.0
+}
+
+fn kc_shutdown() {
+    if !kc_on() { return 0.0 }
+    kc_save()
+    wipe(st_get("kc_key", ""))
+    st_set("kc_key", "")
+    return 0.0
+}
+
+# ── the prompt when Horizon opens ──
+
+# "unlock" (a keychain exists), "create" (first run), "" (asked not to)
+fn kc_gate_mode() {
+    if kc_exists() { return "unlock" }
+    if file_exists(kc_skip_path()) { return "" }
+    return "create"
+}
+
+# --keychain-pw PW: answer the prompt (tests); --no-keychain: skip it
+fn kc_gate() {
+    cookie_jar_on(true)
+    if p_arg("no-keychain", "") != "" { return 0.0 }
+    bind mode = kc_gate_mode()
+    if mode == "" { return 0.0 }
+    st_set("kcg_mode", mode)
+    st_set("kcg_err", "")
+    st_set("kcg_first", "")
+    p_text_set("")
+    bind auto = p_arg("keychain-pw", "")
+    if auto != "" {
+        kcg_submit(auto)
+        if mode == "create" && st_get("kcg_first", "") != "" { kcg_submit(auto) }
+        if !kc_on() { println("keychain: ", st_get("kcg_err", "not unlocked")) }
+        return 0.0
+    }
+    bind done = false
+    while window_is_open() && !done {
+        bind typed = p_text_poll()
+        if key_pressed("escape") {
+            if st_get("kcg_mode", "") == "create" && st_get("kcg_first", "") != "" {
+                st_set("kcg_first", "")
+                st_set("kcg_err", "")
+                p_text_set("")
+            } else {
+                bind done = true
+            }
+        } else if key_pressed("enter") || str_find(typed, "\n") >= 0.0 {
+            bind pw = str_replace(typed, "\n", "")
+            p_text_set("")
+            if pw != "" {
+                kcg_draw(true)
+                kcg_submit(pw)
+                bind done = kc_on()
+            }
+        }
+        # "never ask": a click on the link under the box (first run only)
+        if mouse_down() && st_get("kcg_mode", "") == "create" {
+            bind r = kcg_never_rect()
+            if inside(mouse_x(), mouse_y(), list_get(r, 0.0), list_get(r, 1.0), list_get(r, 2.0), list_get(r, 3.0)) {
+                write_file(kc_skip_path(), "Horizon will not offer a keychain; delete this file to be asked again\n")
+                bind done = true
+            }
+        }
+        if !done {
+            kcg_draw(false)
+            sleep(0.016)
+            # --gate-shot: a picture of the prompt, then on without the keychain (tests)
+            if p_arg("gate-shot", "") != "" {
+                screenshot("horizon_keychain")
+                bind done = true
+            }
+        }
+    }
+    p_text_set("")
+    return 0.0
+}
+
+fn kcg_submit(pw) {
+    bind mode = st_get("kcg_mode", "")
+    if mode == "unlock" {
+        bind plain = kc_open_file(pw)
+        if plain == "" {
+            st_set("kcg_err", "That is not the keychain password.")
+            return false
+        }
+        kc_load(plain)
+        set_status("keychain unlocked: " + num_str(cookie_jar_count()) + " cookies, " + num_str(len(vt_parse(kc_vault_text()))) + " vault entries")
+        return true
+    }
+    # create: type it, then once more
+    if st_get("kcg_first", "") == "" {
+        if str_len(pw) < 8.0 {
+            st_set("kcg_err", "Use at least 8 characters.")
+            return false
+        }
+        st_set("kcg_first", pw)
+        st_set("kcg_err", "")
+        return false
+    }
+    if pw != st_get("kcg_first", "") {
+        st_set("kcg_first", "")
+        st_set("kcg_err", "The two did not match. Choose it again.")
+        return false
+    }
+    st_set("kcg_first", "")
+    if !kc_create(pw) {
+        st_set("kcg_err", "Could not write " + kc_path())
+        return false
+    }
+    set_status("keychain created: " + kc_path())
+    return true
+}
+
+fn kcg_box() {
+    bind w = get_width()
+    bind h = get_height()
+    bind bw = min(520.0, w - 32.0)
+    bind bh = 236.0
+    return [(w - bw) / 2.0, max(24.0, (h - bh) / 2.0 - 40.0), bw, bh]
+}
+
+fn kcg_never_rect() {
+    bind b = kcg_box()
+    return [list_get(b, 0.0) + 16.0, list_get(b, 1.0) + list_get(b, 3.0) + 14.0, 330.0, 20.0]
+}
+
+fn kcg_draw(busy) {
+    bind w = get_width()
+    bind h = get_height()
+    px_rect(0.0, 0.0, w, h, C_BG())
+    ds_hatch(0.0, 0.0, w, h, ds_col("mod"), 45.0, 14.0, 0.05)
+    bind b = kcg_box()
+    bind x = list_get(b, 0.0)
+    bind y = list_get(b, 1.0)
+    bind bw = list_get(b, 2.0)
+    bind bh = list_get(b, 3.0)
+    bind mode = st_get("kcg_mode", "")
+    bind col = ds_col("mod")
+    px_rect(x + 5.0, y + 5.0, bw, bh, 0.0, 0.4)
+    px_rect(x, y, bw, bh, C_BG())
+    ds_hatch(x, y, bw, 34.0, col, 45.0, 6.0, 0.12)
+    px_outline(x, y, bw, bh, col, 0.95)
+    ds_brackets(x, y, bw, bh, 6.0, col)
+    icon_draw("lock", x + 20.0, y + 17.0, 14.0, col)
+    ui_text(x + 36.0, y + 8.0, 15.0, C_STRONG(), sel(mode == "unlock", "Unlock Horizon", "Create your Horizon keychain"))
+    bind second = st_get("kcg_first", "") != ""
+    if mode == "unlock" {
+        ui_text(x + 18.0, y + 48.0, 13.0, C_TEXT(), "Your logins, passwords and signed-in sessions are sealed")
+        ui_text(x + 18.0, y + 66.0, 13.0, C_TEXT(), "in your keychain. Type its password to open them.")
+    } else {
+        ui_text(x + 18.0, y + 48.0, 13.0, C_TEXT(), "Horizon can keep your logins and stay signed in to sites,")
+        ui_text(x + 18.0, y + 66.0, 13.0, C_TEXT(), "sealed with a password only you know (Argon2id + XChaCha20).")
+    }
+    ui_text(x + 18.0, y + 94.0, 12.0, C_DIM(), sel(mode == "unlock", "Keychain password:", sel(second, "Type the same password again:", "Choose a keychain password (8+ characters):")))
+    bind fy = y + 114.0
+    px_rect(x + 18.0, fy, bw - 36.0, 30.0, c_mix(C_BG(), 0.0, 0.35))
+    px_outline(x + 18.0, fy, bw - 36.0, 30.0, ds_col("call"), 0.9)
+    bind n = str_len(str_replace(p_text_poll(), "\n", ""))
+    bind dots = ""
+    bind k = 0.0
+    while k < min(n, 44.0) {
+        bind dots = dots + "•"
+        bind k = k + 1.0
+    }
+    ui_text(x + 28.0, fy + 7.0, 14.0, C_STRONG(), dots)
+    if !busy && floor(p_now() * 2.0) - floor(p_now()) * 2.0 < 0.5 { px_rect(x + 29.0 + ui_text_w(14.0, dots), fy + 7.0, 1.0, 16.0, C_STRONG()) }
+    bind err = st_get("kcg_err", "")
+    if busy {
+        ui_text(x + 18.0, y + 156.0, 12.0, ds_col("call"), sel(mode == "unlock", "Unlocking ...", "Sealing your keychain ..."))
+    } else if err != "" {
+        ui_text(x + 18.0, y + 156.0, 12.0, ds_col("asm"), err)
+    }
+    ui_text(x + 18.0, y + 184.0, 12.0, C_DIM(), "Enter " + sel(mode == "unlock", "unlocks", "continues") + " · Esc browses privately (nothing kept)")
+    bind kp = kc_path()
+    while str_len(kp) > 12.0 && ui_text_w(11.0, kp) > bw - 36.0 {
+        bind kp = "..." + str_slice(kp, 8.0, str_len(kp) - 8.0)
+    }
+    ui_text(x + 18.0, y + 204.0, 11.0, C_DIM(), kp)
+    if mode == "create" {
+        bind r = kcg_never_rect()
+        ui_text(list_get(r, 0.0), list_get(r, 1.0), 12.0, C_DIM(), "Never ask me: always browse privately")
+    }
+    present()
+    return 0.0
+}
+
+# ── about:keychain ──
+
+fn kc_owns(url) { return str_starts_with(url, "about:keychain") }
+
+fn kc_route(url) {
+    if url == "about:keychain?lock" {
+        kc_lock()
+        set_status("keychain locked: logins and sessions are sealed until the next unlock")
+    }
+    if url == "about:keychain?forget" {
+        cookie_jar_clear()
+        kc_save()
+        set_status("signed out of every site (all cookies forgotten)")
+    }
+    if str_starts_with(url, "about:keychain?forget=") {
+        bind site = url_decode(str_slice(url, 22.0, str_len(url) - 22.0))
+        cookie_jar_clear_site(site)
+        kc_save()
+        set_status("signed out of " + site)
+    }
+    if url == "about:keychain?unlock" && !kc_on() {
+        kc_gate_again()
+    }
+    return kc_page()
+}
+
+# unlock / create again from about:keychain (after a Lock, or after Esc at start)
+fn kc_gate_again() {
+    if file_exists(kc_skip_path()) { remove_file(kc_skip_path()) }
+    bind before = cookie_jar_export()
+    kc_gate()
+    # cookies from the private session stay on top of what was restored
+    if kc_on() {
+        cookie_jar_import(before)
+        kc_save()
+    }
+    return 0.0
+}
+
+fn kc_page() {
+    bind out = "<!DOCTYPE html><html><head><title>Keychain</title><style>td,th{padding:4px 14px 4px 0;text-align:left}</style></head><body><h1>Your keychain</h1>"
+    if !kc_on() {
+        bind out = out + "<p>" + sel(kc_exists(), "Locked. Your logins and sessions are sealed in <code>" + html_text(kc_path()) + "</code>.", "You have no keychain yet: this is a private session, and its cookies go when Horizon closes.") + "</p>"
+        bind out = out + "<p><a href=\"about:keychain?unlock\">" + sel(kc_exists(), "Unlock", "Create a keychain") + "</a></p>"
+        return out + "<p>Cookies this session: " + num_str(cookie_jar_count()) + " (first-party only, trackers refused).</p></body></html>"
+    }
+    bind ents = vt_parse(kc_vault_text())
+    bind out = out + "<p>Unlocked. Sealed in <code>" + html_text(kc_path()) + "</code> with Argon2id (64 MiB) and XChaCha20-Poly1305. <a href=\"about:keychain?lock\">Lock now</a></p>"
+    bind out = out + "<p>" + num_str(len(v_logins_for_all(ents))) + " logins and " + num_str(len(v_cards(ents))) + " addresses: <a href=\"about:vault?unlock\">see the vault</a></p>"
+    bind out = out + "<h2>Signed-in sites</h2><p>Each site's cookies (first-party only; analytics and ad cookies are never kept). Sign out of one site, or <a href=\"about:keychain?forget\">all of them</a>.</p><table><tr><th>Site</th><th>Cookies</th><th></th></tr>"
+    bind rows = str_split(cookie_jar_list(), "\n")
+    bind sites = []
+    bind counts = []
+    bind k = 0.0
+    while k < len(rows) {
+        bind r = list_get(rows, k)
+        if r != "" {
+            bind s = list_get(str_split(r, "\t"), 0.0)
+            bind i = list_index(sites, s)
+            if i < 0.0 {
+                bind sites = list_push(sites, s)
+                bind counts = list_push(counts, 1.0)
+            } else {
+                bind counts = list_set(counts, i, list_get(counts, i) + 1.0)
+            }
+        }
+        bind k = k + 1.0
+    }
+    bind k = 0.0
+    while k < len(sites) {
+        bind s = list_get(sites, k)
+        bind out = out + "<tr><td>" + html_text(s) + "</td><td>" + num_str(list_get(counts, k)) + "</td><td><a href=\"about:keychain?forget=" + url_encode(s) + "\">sign out</a></td></tr>"
+        bind k = k + 1.0
+    }
+    if len(sites) == 0.0 { bind out = out + "<tr><td colspan=\"3\">none yet</td></tr>" }
+    bind out = out + "</table>"
+    bind keys = st_get("kc_app_keys", [])
+    if len(keys) > 0.0 {
+        bind out = out + "<h2>App sessions</h2><ul>"
+        bind k = 0.0
+        while k < len(keys) {
+            if kc_app_get(list_get(keys, k)) != "" { bind out = out + "<li>" + html_text(list_get(keys, k)) + "</li>" }
+            bind k = k + 1.0
+        }
+        bind out = out + "</ul>"
+    }
+    return out + "</body></html>"
+}
+
+fn list_index(l, v) {
+    bind k = 0.0
+    while k < len(l) {
+        if list_get(l, k) == v { return k }
+        bind k = k + 1.0
+    }
+    return 0.0 - 1.0
+}
+
+fn v_logins_for_all(ents) {
+    bind out = []
+    bind k = 0.0
+    while k < len(ents) {
+        if list_get(list_get(ents, k), 0.0) == "L" { bind out = list_push(out, list_get(ents, k)) }
+        bind k = k + 1.0
+    }
+    return out
+}

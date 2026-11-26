@@ -1,0 +1,1251 @@
+# spotify.ling - Horizon's Spotify app (about:spotify), one of the apps in apps.ling.
+# Search, your playlists, liked songs, albums and artists, a now-playing bar (play / pause, next,
+# previous, seek, volume) and a device picker: Horizon itself, or your phone or desktop app, which
+# it then remote-controls. All drawn by Horizon; nothing of Spotify's web player is run.
+#
+# The account side is done by the ling-spotify helper (../ling-spotify, cargo install --path
+# ../ling-spotify), built on librespot and started like ling-discord: on a random 127.0.0.1 port
+# with a random key, talked to over one WebSocket. It is the Spotify Connect device "Horizon":
+# signing in is picking Horizon in the Spotify app on a phone on the same network (zeroconf; no
+# password, no web login), and it plays to this computer's speakers (Spotify Premium). The Web API
+# calls (search, library, other devices) are made by the helper on the session's own token, so no
+# token ever reaches this window. What comes back lives in this window's memory only. The reusable
+# sign-in Spotify gives the device is kept in the keychain (sealed) unless Sign out on close is on.
+#
+# Pages:   about:spotify  /search?q=  /playlists  /liked  /albums  /artists  /devices
+#          /playlist/<id>  /album/<id>  /artist/<id>  /track/<id>
+# Actions (each answers with the page shown before):  /toggle /next /prev /seek/<ms> /vol/<pct>
+#          /shuffle /play?u=<track>&c=<context> /device/<id> /logout /retry /refresh
+# Tests:   --sp-fixture assets/test/spotify_fixture.json        (no helper, no account; --dump works)
+#          --sp-helper-fixture assets/test/spotify_fixture.json (the real helper, in its offline mode)
+
+fn SP_HELPER() { return sel(p_call_helper() == "", "", "ling-spotify") }
+fn sp_state() { return st_get("sp_state", "") }
+fn sp_ready() { return st_get("sp_state", "") == "ready" }
+fn sp_fx() { return st_get("sp_fx", 0.0 - 1.0) >= 0.0 }
+fn sp_showing() { return str_starts_with(st_get("url", ""), "about:spotify") }
+fn sp_dirty() { st_set("sp_dirty", 1.0) }
+
+# ── the helper ──
+
+fn sp_start() {
+    if sp_fx() { return 0.0 }
+    if SP_HELPER() == "" {
+        st_set("sp_state", "error")
+        st_set("sp_why", "Spotify needs Horizon's PC build for now.")
+        return 0.0
+    }
+    bind port = 20000.0 + floor(rand() * 30000.0)
+    bind key = p_call_key()
+    st_set("sp_port", port)
+    st_set("sp_key", key)
+    bind argv = ["--port", num_str(port), "--key", key, "--name", "Horizon"]
+    if p_arg("sp-helper-fixture", "") != "" { bind argv = list_push(list_push(argv, "--fixture"), p_arg("sp-helper-fixture", "")) }
+    st_set("sp_proc", p_proc_start(SP_HELPER(), argv, ""))
+    st_set("sp_ws", 0.0 - 1.0)
+    st_set("sp_ws_at", p_now() + 0.4)
+    st_set("sp_tries", 0.0)
+    st_set("sp_sent", 0.0)
+    st_set("sp_why", "")
+    st_set("sp_state", "starting")
+    if st_get("sp_proc", 0.0 - 1.0) < 0.0 {
+        st_set("sp_state", "missing")
+        st_set("sp_why", "ling-spotify is not installed: run  cargo install --path ling-spotify  (the folder next to horizon-browser)")
+    }
+    sp_dirty()
+    return 0.0
+}
+
+# the helper ends by itself when its connection closes (playback stops, the session closes)
+fn sp_stop() {
+    bind ws = st_get("sp_ws", 0.0 - 1.0)
+    if ws >= 0.0 { p_ws_close(ws) }
+    st_set("sp_ws", 0.0 - 1.0)
+    bind pr = st_get("sp_proc", 0.0 - 1.0)
+    if pr >= 0.0 { st_lpush("sp_old_procs", pr) }
+    st_set("sp_proc", 0.0 - 1.0)
+    st_set("sp_stop_at", p_now() + 3.0)
+    return 0.0
+}
+
+fn sp_send(t) {
+    bind ws = st_get("sp_ws", 0.0 - 1.0)
+    if ws >= 0.0 { p_ws_send(ws, t) }
+    return 0.0
+}
+
+# forget everything; `forget`: the sign-in kept in the keychain goes too
+fn sp_sign_out(forget) {
+    if forget { kc_app_set("spotify", "") }
+    sp_send("{\"op\":\"logout\"}")
+    sp_stop()
+    st_set("sp_state", "")
+    st_set("sp_user", "")
+    st_set("sp_dev", "")
+    sp_cache_clear()
+    sp_np_clear()
+    sp_dirty()
+    return 0.0
+}
+
+# Horizon is closing: no helper outlives it; with Sign out on close the kept sign-in goes too
+fn sp_shutdown(notrace) {
+    if notrace { kc_app_set("spotify", "") }
+    if st_get("sp_proc", 0.0 - 1.0) >= 0.0 {
+        sp_send("{\"op\":\"logout\"}")
+        bind t0 = p_now()
+        while p_now() - t0 < 0.3 { sleep(0.05) }
+    }
+    sp_stop()
+    bind k = 0.0
+    while k < st_llen("sp_old_procs") {
+        p_proc_kill(st_lget("sp_old_procs", k))
+        bind k = k + 1.0
+    }
+    st_lclear("sp_old_procs")
+    return 0.0
+}
+
+# every frame (apps_tick)
+fn sp_tick() {
+    if st_llen("sp_old_procs") > 0.0 && p_now() > st_get("sp_stop_at", 0.0) {
+        bind k = 0.0
+        while k < st_llen("sp_old_procs") {
+            p_proc_kill(st_lget("sp_old_procs", k))
+            bind k = k + 1.0
+        }
+        st_lclear("sp_old_procs")
+    }
+    if !sp_fx() { sp_helper_tick() }
+    sp_cool_tick()
+    if sp_ready() && sp_showing() && p_now() >= st_get("sp_poll_at", 0.0) && p_now() >= st_get("sp_cool_until", 0.0) {
+        # while Spotify Connect is up the engine answers this from the account's cluster (no request): often
+        st_set("sp_poll_at", p_now() + sel(sp_fx(), 100000.0, sel(st_get("sp_conn_on", 0.0) > 0.5, 1.0, 3.0)))
+        sp_api("player", "GET", "/v1/me/player", "", "")
+    }
+    # the page again when something it shows changed (and each second while a song plays, for the clock)
+    if sp_showing() && st_get("sel_down", 0.0) < 0.5 && st_get("cm_on", 0.0) < 0.5 {
+        bind since = p_now() - st_get("sp_drawn_at", 0.0)
+        if (st_get("sp_dirty", 0.0) > 0.5 && since > 0.3) || (sp_ready() && st_get("np_playing", 0.0) > 0.5 && since > 1.0) {
+            st_set("sp_dirty", 0.0)
+            sp_rerender()
+        }
+    } else if !sp_showing() {
+        st_set("sp_dirty", 0.0)
+    }
+    if st_get("sp_note_until", 0.0) > 0.0 && p_now() > st_get("sp_note_until", 0.0) {
+        st_set("sp_note_until", 0.0)
+        st_set("sp_note", "")
+        sp_dirty()
+    }
+    return 0.0
+}
+
+fn sp_helper_tick() {
+    bind pr = st_get("sp_proc", 0.0 - 1.0)
+    if pr < 0.0 { return 0.0 }
+    bind ws = st_get("sp_ws", 0.0 - 1.0)
+    bind code = p_proc_poll(pr)
+    if code != 0.0 - 2.0 {
+        # it stopped: a port someone else has (3) gets another try before Horizon got in
+        if code == 3.0 && ws < 0.0 && st_get("sp_tries", 0.0) < 6.0 {
+            bind tries = st_get("sp_tries", 0.0) + 1.0
+            sp_start()
+            st_set("sp_tries", tries)
+            return 0.0
+        }
+        if ws >= 0.0 { p_ws_close(ws) }
+        st_set("sp_ws", 0.0 - 1.0)
+        st_set("sp_proc", 0.0 - 1.0)
+        st_set("sp_state", "error")
+        st_set("sp_why", "the Spotify helper (ling-spotify) stopped (" + num_str(code) + ")")
+        sp_dirty()
+        return 0.0
+    }
+    if ws < 0.0 {
+        if p_now() >= st_get("sp_ws_at", 0.0) {
+            st_set("sp_ws", p_ws_open("ws://127.0.0.1:" + num_str(st_get("sp_port", 0.0)) + "/" + st_get("sp_key", ""), ""))
+        }
+        return 0.0
+    }
+    bind state = p_ws_state(ws)
+    if str_starts_with(state, "error") || str_starts_with(state, "closed") {
+        p_ws_close(ws)
+        st_set("sp_ws", 0.0 - 1.0)
+        st_set("sp_ws_at", p_now() + 0.4)
+        st_set("sp_tries", st_get("sp_tries", 0.0) + 1.0)
+        if st_get("sp_tries", 0.0) > 20.0 || st_get("sp_sent", 0.0) > 0.5 {
+            sp_stop()
+            st_set("sp_state", "error")
+            st_set("sp_why", "Horizon lost the Spotify helper")
+            sp_dirty()
+        }
+        return 0.0
+    }
+    if state != "open" { return 0.0 }
+    if st_get("sp_sent", 0.0) < 0.5 {
+        st_set("sp_sent", 1.0)
+        bind creds = kc_app_get("spotify")
+        if creds != "" && p_arg("sp-helper-fixture", "") == "" {
+            p_ws_send(ws, "{\"op\":\"login\",\"creds\":" + dc_q(creds) + "}")
+        } else {
+            p_ws_send(ws, "{\"op\":\"discover\"}")
+        }
+    }
+    bind m = p_ws_recv(ws)
+    bind guard = 0.0
+    while m != "" && guard < 60.0 {
+        sp_msg(m)
+        bind m = p_ws_recv(ws)
+        bind guard = guard + 1.0
+    }
+    return 0.0
+}
+
+fn sp_msg(m) {
+    bind h = p_json_open(m)
+    if h < 0.0 { return 0.0 }
+    bind op = p_json_get(h, "op")
+    if op == "status" {
+        sp_status(h)
+    } else if op == "creds" {
+        # the reusable sign-in: sealed in the keychain (when one is unlocked) unless Sign out on close is on
+        bind c = p_json_get(h, "creds")
+        if c != "fixture" && c != "" && !app_on("notrace") { kc_app_set("spotify", c) }
+    } else if op == "api" {
+        bind id = p_json_get(h, "id")
+        bind kind = st_get("spj_kind:" + id, "")
+        if kind != "" {
+            bind arg = st_get("spj_arg:" + id, "")
+            st_set("spj_kind:" + id, "")
+            st_set("spj_arg:" + id, "")
+            sp_reply(kind, arg, p_json_num(h, "code"), p_json_get(h, "body"))
+        }
+    }
+    p_json_close(h)
+    return 0.0
+}
+
+fn sp_status(h) {
+    bind s = p_json_get(h, "state")
+    bind was = sp_state()
+    if s == "lost" && st_get("sp_lost_tries", 0.0) < 3.0 && kc_app_get("spotify") != "" {
+        # the session ended under us: sign in again with what the keychain kept
+        st_set("sp_lost_tries", st_get("sp_lost_tries", 0.0) + 1.0)
+        sp_stop()
+        sp_start()
+        return 0.0
+    }
+    if s == "idle" || s == "" { return 0.0 }
+    st_set("sp_state", s)
+    st_set("sp_why", p_json_get(h, "why"))
+    st_set("sp_user", p_json_get(h, "user"))
+    st_set("sp_dev", p_json_get(h, "device_id"))
+    # Spotify Connect (the engine's connect.rs): on = this device is in the phone's device list
+    bind conn_on = sel(p_json_get(h, "connect.registered") == "true", 1.0, 0.0)
+    if conn_on != st_get("sp_conn_on", 0.0) || p_json_get(h, "connect.active_name") != st_get("sp_conn_active", "") {
+        st_set("sp_conn_on", conn_on)
+        st_set("sp_conn_active", p_json_get(h, "connect.active_name"))
+        sp_dirty()
+    }
+    st_set("sp_conn_state", p_json_get(h, "connect.state"))
+    if s != was {
+        sp_dirty()
+        if s == "ready" {
+            st_set("sp_poll_at", 0.0)
+            st_set("sp_lost_tries", 0.0)
+        }
+    }
+    # Horizon's own player: fresher than the Web API's view of it
+    bind dev = st_get("np_dev", "")
+    if p_json_get(h, "local.active") == "true" && p_json_get(h, "local.uri") != "" && (dev == "" || dev == st_get("sp_dev", "")) {
+        bind sig0 = sp_np_sig()
+        st_set("np_dev", st_get("sp_dev", ""))
+        st_set("np_dev_name", "Horizon")
+        st_set("np_uri", p_json_get(h, "local.uri"))
+        st_set("np_name", p_json_get(h, "local.name"))
+        st_set("np_artists", p_json_get(h, "local.artists"))
+        st_set("np_album", p_json_get(h, "local.album"))
+        st_set("np_cover", p_json_get(h, "local.cover"))
+        st_set("np_dur", p_json_num(h, "local.duration"))
+        st_set("np_pos", p_json_num(h, "local.pos"))
+        st_set("np_pos_at", p_now())
+        st_set("np_playing", sel(p_json_get(h, "local.playing") == "true", 1.0, 0.0))
+        st_set("np_vol", p_json_num(h, "local.volume"))
+        if sp_np_sig() != sig0 { sp_dirty() }
+    }
+    return 0.0
+}
+
+# ── the Web API, through the helper (answers come back in sp_reply) ──
+
+fn sp_api(kind, method, path, body, arg) {
+    if sp_fx() { return sp_fx_api(kind, method, path, body, arg) }
+    bind ws = st_get("sp_ws", 0.0 - 1.0)
+    if ws < 0.0 || !sp_ready() { return 0.0 }
+    bind n = st_get("sp_n", 0.0) + 1.0
+    st_set("sp_n", n)
+    bind id = num_str(n)
+    st_set("spj_kind:" + id, kind)
+    st_set("spj_arg:" + id, arg)
+    p_ws_send(ws, "{\"op\":\"api\",\"id\":" + dc_q(id) + ",\"method\":" + dc_q(method) + ",\"path\":" + dc_q(path) + ",\"body\":" + dc_q(body) + "}")
+    return 0.0
+}
+
+# a GET whose answer is kept for this window: "" while it is on its way (then the page is drawn again)
+fn sp_get(path) {
+    bind c = st_get("spc:" + path, "")
+    if c != "" { return c }
+    if st_get("spw:" + path, 0.0) < 0.5 {
+        st_set("spw:" + path, 1.0)
+        st_lpush("sp_cached", path)
+        sp_api("get", "GET", path, "", path)
+    }
+    # (the fixture answers at once)
+    return st_get("spc:" + path, "")
+}
+
+fn sp_forget(path) {
+    st_set("spc:" + path, "")
+    st_set("spw:" + path, 0.0)
+    return 0.0
+}
+
+fn sp_cache_clear() {
+    bind n = st_llen("sp_cached")
+    bind k = 0.0
+    while k < n {
+        sp_forget(st_lget("sp_cached", k))
+        bind k = k + 1.0
+    }
+    st_lclear("sp_cached")
+    return 0.0
+}
+
+# a short reason out of an error answer
+fn sp_err_text(code, body) {
+    bind why = ""
+    bind h = p_json_open(body)
+    if h >= 0.0 {
+        bind why = p_json_get(h, "error.message")
+        if why == "" { bind why = p_json_get(h, "error") }
+        p_json_close(h)
+    }
+    if code == 0.0 { return "Spotify could not be reached" + sel(why != "", " (" + why + ")", "") }
+    if code == 401.0 { return "Spotify did not accept the session's token" + sel(why != "", " (" + why + ")", "") }
+    if code == 403.0 { return "Spotify refused" + sel(why != "", ": " + why, "") }
+    if code == 404.0 && why == "" { return "Not found." }
+    if code == 429.0 { return sel(why != "", why, "Spotify asks Horizon to slow down.") }
+    if why == "" { bind why = "HTTP " + num_str(code) }
+    return why
+}
+
+fn sp_note(t) {
+    st_set("sp_note", t)
+    st_set("sp_note_until", p_now() + 7.0)
+    sp_dirty()
+    return 0.0
+}
+
+# Spotify's 429 "wait N s": the kernel answers every call in that time itself (no request, so the
+# wait is not stretched); here nothing is asked until it is over (no player poll either), and the
+# pages that hit it are fetched again by themselves then (sp_cool_tick) -- no second click.
+fn sp_cool_secs(body) {
+    bind why = sp_err_text(429.0, body)
+    bind at = str_find(why, "wait ")
+    if at < 0.0 { return 5.0 }
+    bind rest = str_slice(why, at + 5.0, str_len(why) - at - 5.0)
+    bind sp = str_find(rest, " ")
+    if sp > 0.0 { bind rest = str_slice(rest, 0.0, sp) }
+    bind n = to_number(rest)
+    if n < 1.0 { return 5.0 }
+    return min(n, 3600.0)
+}
+
+fn sp_cool_tick() {
+    bind until = st_get("sp_cool_until", 0.0)
+    if until > 0.5 && p_now() >= until {
+        st_set("sp_cool_until", 0.0)
+        bind k = 0.0
+        while k < st_llen("sp_cool_paths") {
+            sp_forget(st_lget("sp_cool_paths", k))
+            bind k = k + 1.0
+        }
+        st_lclear("sp_cool_paths")
+        sp_dirty()
+    }
+    return 0.0
+}
+
+fn sp_reply(kind, arg, code, body) {
+    if code == 429.0 {
+        bind until = p_now() + sp_cool_secs(body) + 0.5
+        if until > st_get("sp_cool_until", 0.0) { st_set("sp_cool_until", until) }
+    }
+    sp_reply_kind(kind, arg, code, body)
+    # nothing goes out before the cooldown is over (an action's quick re-poll included)
+    bind cool = st_get("sp_cool_until", 0.0)
+    if cool > p_now() && st_get("sp_poll_at", 0.0) < cool { st_set("sp_poll_at", cool + 0.5) }
+    return 0.0
+}
+
+fn sp_reply_kind(kind, arg, code, body) {
+    if kind == "get" {
+        st_set("spw:" + arg, 0.0)
+        if code == 200.0 && body != "" {
+            st_set("spc:" + arg, body)
+        } else if code == 429.0 {
+            st_set("spc:" + arg, "{\"_err\":" + dc_q(sp_err_text(code, body) + " -- Horizon tries again by itself then.") + "}")
+            st_lpush("sp_cool_paths", arg)
+        } else {
+            st_set("spc:" + arg, "{\"_err\":" + dc_q(sp_err_text(code, body)) + "}")
+        }
+        sp_dirty()
+    } else if kind == "player" {
+        if code == 200.0 {
+            sp_player(body)
+        } else if code == 204.0 {
+            # nothing is playing anywhere (or nothing Spotify will say)
+            if st_get("np_dev", "") != st_get("sp_dev", "") {
+                bind sig0 = sp_np_sig()
+                sp_np_clear()
+                if sp_np_sig() != sig0 { sp_dirty() }
+            }
+        } else {
+            if st_get("sp_api_err", "") != sp_err_text(code, body) {
+                st_set("sp_api_err", sp_err_text(code, body))
+                sp_dirty()
+            }
+            return 0.0
+        }
+        if st_get("sp_api_err", "") != "" {
+            st_set("sp_api_err", "")
+            sp_dirty()
+        }
+    } else if kind == "act" {
+        if code >= 300.0 || code == 0.0 { sp_note(sp_err_text(code, body)) }
+        if !sp_fx() { st_set("sp_poll_at", p_now() + 0.8) }
+    } else if kind == "transfer" {
+        if code >= 300.0 || code == 0.0 {
+            # the Web API would not: Horizon's own device can still take over by itself
+            if arg == st_get("sp_dev", "") {
+                sp_local("{\"cmd\":\"activate\"}")
+            } else {
+                sp_note(sp_err_text(code, body))
+            }
+        }
+        sp_forget("/v1/me/player/devices")
+        if !sp_fx() { st_set("sp_poll_at", p_now() + 1.0) }
+    }
+    return 0.0
+}
+
+# ── what is playing (np_*), from the Web API's /me/player or the helper's own player ──
+
+fn sp_np_clear() {
+    st_set("np_dev", "")
+    st_set("np_dev_name", "")
+    st_set("np_uri", "")
+    st_set("np_name", "")
+    st_set("np_artists", "")
+    st_set("np_album", "")
+    st_set("np_album_id", "")
+    st_set("np_cover", "")
+    st_set("np_dur", 0.0)
+    st_set("np_pos", 0.0)
+    st_set("np_playing", 0.0)
+    return 0.0
+}
+
+fn sp_np_sig() { return st_get("np_dev", "") + "|" + st_get("np_uri", "") + "|" + num_str(st_get("np_playing", 0.0)) + "|" + num_str(st_get("np_vol", 0.0)) + "|" + st_get("np_shuffle", "") + "|" + st_get("np_cover", "") }
+
+fn sp_np_pos() {
+    bind p = st_get("np_pos", 0.0)
+    if st_get("np_playing", 0.0) > 0.5 { bind p = p + (p_now() - st_get("np_pos_at", 0.0)) * 1000.0 }
+    return min(p, max(st_get("np_dur", 0.0), 0.0))
+}
+
+fn sp_img(h, base) {
+    # Spotify lists the sizes largest first; the 300 px one is the second when there are three
+    bind n = p_json_len(h, base)
+    if n < 1.0 { return "" }
+    return p_json_get(h, base + "." + num_str(sel(n >= 2.0, 1.0, 0.0)) + ".url")
+}
+
+fn sp_artists(h, base) {
+    bind n = p_json_len(h, base)
+    bind out = ""
+    bind k = 0.0
+    while k < n {
+        bind out = out + sel(k > 0.0, ", ", "") + p_json_get(h, base + "." + num_str(k) + ".name")
+        bind k = k + 1.0
+    }
+    return out
+}
+
+fn sp_player(body) {
+    bind h = p_json_open(body)
+    if h < 0.0 { return 0.0 }
+    bind sig0 = sp_np_sig()
+    bind dev = p_json_get(h, "device.id")
+    bind mine = dev != "" && dev == st_get("sp_dev", "")
+    st_set("np_dev", dev)
+    st_set("np_dev_name", p_json_get(h, "device.name"))
+    st_set("np_shuffle", p_json_get(h, "shuffle_state"))
+    st_set("np_ctx", p_json_get(h, "context.uri"))
+    # Horizon's own player says this itself, more often
+    if !mine || st_get("np_uri", "") == "" {
+        st_set("np_uri", p_json_get(h, "item.uri"))
+        st_set("np_name", p_json_get(h, "item.name"))
+        bind ar = sp_artists(h, "item.artists")
+        if ar == "" { bind ar = p_json_get(h, "item.show.name") }
+        st_set("np_artists", ar)
+        st_set("np_album", p_json_get(h, "item.album.name"))
+        st_set("np_cover", sp_img(h, "item.album.images"))
+        st_set("np_dur", p_json_num(h, "item.duration_ms"))
+        st_set("np_pos", p_json_num(h, "progress_ms"))
+        st_set("np_pos_at", p_now())
+        st_set("np_playing", sel(p_json_get(h, "is_playing") == "true", 1.0, 0.0))
+        st_set("np_vol", p_json_num(h, "device.volume_percent"))
+    }
+    st_set("np_album_id", p_json_get(h, "item.album.id"))
+    st_set("np_artist_id", p_json_get(h, "item.artists.0.id"))
+    p_json_close(h)
+    if sp_np_sig() != sig0 { sp_dirty() }
+    return 0.0
+}
+
+# ── controls: Horizon's own player directly, the others through the Web API ──
+
+fn sp_is_local() {
+    bind d = st_get("np_dev", "")
+    return d == "" || d == st_get("sp_dev", "")
+}
+
+fn sp_local(json) {
+    if sp_fx() { return 0.0 }
+    sp_send("{\"op\":\"local\"," + str_slice(json, 1.0, str_len(json) - 1.0))
+    return 0.0
+}
+
+fn sp_dev_q(first) { return sel(first, "?", "&") + "device_id=" + url_encode(st_get("np_dev", "")) }
+
+fn sp_toggle() {
+    bind playing = st_get("np_playing", 0.0) > 0.5
+    st_set("np_pos", sp_np_pos())
+    st_set("np_pos_at", p_now())
+    st_set("np_playing", sel(playing, 0.0, 1.0))
+    if sp_is_local() {
+        sp_local(sel(playing, "{\"cmd\":\"pause\"}", "{\"cmd\":\"play\"}"))
+    } else {
+        sp_api("act", "PUT", "/v1/me/player/" + sel(playing, "pause", "play") + sp_dev_q(true), "", "")
+    }
+    return 0.0
+}
+
+fn sp_skip(dir) {
+    if sp_is_local() {
+        sp_local("{\"cmd\":\"" + dir + "\"}")
+    } else {
+        sp_api("act", "POST", "/v1/me/player/" + sel(dir == "next", "next", "previous") + sp_dev_q(true), "", "")
+    }
+    return 0.0
+}
+
+fn sp_seek(ms) {
+    st_set("np_pos", ms)
+    st_set("np_pos_at", p_now())
+    if sp_is_local() {
+        sp_local("{\"cmd\":\"seek\",\"ms\":" + num_str(floor(ms)) + "}")
+    } else {
+        sp_api("act", "PUT", "/v1/me/player/seek?position_ms=" + num_str(floor(ms)) + sp_dev_q(false), "", "")
+    }
+    return 0.0
+}
+
+fn sp_volume(pct) {
+    st_set("np_vol", pct)
+    if sp_is_local() {
+        sp_local("{\"cmd\":\"volume\",\"pct\":" + num_str(pct) + "}")
+    } else {
+        sp_api("act", "PUT", "/v1/me/player/volume?volume_percent=" + num_str(pct) + sp_dev_q(false), "", "")
+    }
+    return 0.0
+}
+
+fn sp_shuffle() {
+    bind on = st_get("np_shuffle", "") != "true"
+    st_set("np_shuffle", sel(on, "true", "false"))
+    if sp_is_local() {
+        sp_local("{\"cmd\":\"shuffle\",\"on\":" + sel(on, "true", "false") + "}")
+    } else {
+        sp_api("act", "PUT", "/v1/me/player/shuffle?state=" + sel(on, "true", "false") + sp_dev_q(false), "", "")
+    }
+    return 0.0
+}
+
+# the track uris of a list kept in the cache (liked songs, an artist's top tracks), as JSON
+fn sp_uris_of(path, base, field) {
+    bind body = st_get("spc:" + path, "")
+    if body == "" { return "[]" }
+    bind h = p_json_open(body)
+    if h < 0.0 { return "[]" }
+    bind n = min(p_json_len(h, base), 100.0)
+    bind out = "["
+    bind k = 0.0
+    while k < n {
+        bind u = p_json_get(h, base + "." + num_str(k) + field)
+        if u != "" { bind out = out + sel(out == "[", "", ",") + dc_q(u) }
+        bind k = k + 1.0
+    }
+    p_json_close(h)
+    return out + "]"
+}
+
+# play a track in its context: an album / playlist uri, "liked", "top:<artist id>", or "" (just it)
+fn sp_play(track, ctx) {
+    bind uris = ""
+    if ctx == "liked" {
+        bind uris = sp_uris_of("/v1/me/tracks?limit=50", "items", ".track.uri")
+    } else if str_starts_with(ctx, "top:") {
+        bind uris = sp_uris_of("/v1/artists/" + str_slice(ctx, 4.0, str_len(ctx) - 4.0) + "/top-tracks", "tracks", ".uri")
+    } else if ctx == "" {
+        bind uris = "[" + dc_q(track) + "]"
+    }
+    st_set("np_uri", track)
+    st_set("np_playing", 1.0)
+    st_set("np_pos", 0.0)
+    st_set("np_pos_at", p_now())
+    if sp_is_local() {
+        # Horizon itself (also when nothing plays anywhere yet)
+        st_set("np_dev", st_get("sp_dev", ""))
+        st_set("np_dev_name", "Horizon")
+        if uris != "" {
+            sp_local("{\"cmd\":\"load\",\"tracks\":" + uris + ",\"track\":" + dc_q(track) + "}")
+        } else {
+            sp_local("{\"cmd\":\"load\",\"context\":" + dc_q(ctx) + ",\"track\":" + dc_q(track) + "}")
+        }
+    } else {
+        bind body = ""
+        if uris != "" {
+            bind body = "{\"uris\":" + uris + sel(track != "", ",\"offset\":{\"uri\":" + dc_q(track) + "}", "") + "}"
+        } else {
+            bind body = "{\"context_uri\":" + dc_q(ctx) + sel(track != "", ",\"offset\":{\"uri\":" + dc_q(track) + "}", "") + "}"
+        }
+        sp_api("act", "PUT", "/v1/me/player/play" + sp_dev_q(true), body, "")
+    }
+    return 0.0
+}
+
+fn sp_transfer(id) {
+    bind was = st_get("np_dev", "")
+    st_set("np_dev", id)
+    st_set("np_dev_name", sel(id == st_get("sp_dev", ""), "Horizon", st_get("spd_n:" + id, "")))
+    if was == id { return 0.0 }
+    sp_api("transfer", "PUT", "/v1/me/player", "{\"device_ids\":[" + dc_q(id) + "],\"play\":" + sel(st_get("np_playing", 0.0) > 0.5, "true", "false") + "}", id)
+    return 0.0
+}
+
+# ── routes (apps.ling hands about:spotify... here) ──
+
+fn sp_field(id) {
+    bind node = js_by_id(id)
+    if node < 0.0 { return "" }
+    return f_value(node)
+}
+
+fn sp_qarg(q, name) {
+    bind parts = str_split(q, "&")
+    bind k = 0.0
+    while k < len(parts) {
+        bind p = list_get(parts, k)
+        if str_starts_with(p, name + "=") { return url_decode(str_slice(p, str_len(name) + 1.0, str_len(p) - str_len(name) - 1.0)) }
+        bind k = k + 1.0
+    }
+    return ""
+}
+
+fn sp_route(url) {
+    bind p = str_slice(url, 13.0, str_len(url) - 13.0)
+    # --sp-fixture FILE (tests): signed in at once, the Web API answered from the file
+    if p_arg("sp-fixture", "") != "" && !sp_fx() && st_get("sp_fx_tried", 0.0) < 0.5 {
+        st_set("sp_fx_tried", 1.0)
+        sp_fixture_load(p_arg("sp-fixture", ""))
+    }
+    if p_net_apps() && !sp_fx() && st_get("sp_proc", 0.0 - 1.0) < 0.0 && sp_state() != "error" && sp_state() != "missing" { sp_start() }
+    # what plays now, at once when the app opens (then every few seconds while it is shown)
+    if sp_ready() && st_get("sp_poll_at", 0.0) < 0.5 {
+        st_set("sp_poll_at", p_now() + sel(sp_fx(), 100000.0, 3.0))
+        sp_api("player", "GET", "/v1/me/player", "", "")
+    }
+    bind view = st_get("sp_view", "")
+    bind is_action = true
+    if p == "/toggle" {
+        sp_toggle()
+    } else if p == "/next" || p == "/prev" {
+        sp_skip(str_slice(p, 1.0, 4.0))
+    } else if str_starts_with(p, "/seek/") {
+        sp_seek(to_number(str_slice(p, 6.0, str_len(p) - 6.0)))
+    } else if str_starts_with(p, "/vol/") {
+        sp_volume(to_number(str_slice(p, 5.0, str_len(p) - 5.0)))
+    } else if p == "/shuffle" {
+        sp_shuffle()
+    } else if str_starts_with(p, "/play?") {
+        bind q = str_slice(p, 6.0, str_len(p) - 6.0)
+        sp_play(sp_qarg(q, "u"), sp_qarg(q, "c"))
+    } else if str_starts_with(p, "/device/") {
+        sp_transfer(str_slice(p, 8.0, str_len(p) - 8.0))
+    } else if p == "/logout" {
+        sp_sign_out(true)
+        bind view = ""
+    } else if p == "/retry" {
+        sp_stop()
+        st_set("sp_state", "")
+        sp_start()
+    } else if p == "/refresh" {
+        sp_cache_clear()
+        sp_local("{\"cmd\":\"refresh\"}")
+        st_set("sp_poll_at", 0.0)
+    } else if p == "/search" {
+        # the search box's action
+        bind q = str_trim(sp_field("sp-q"))
+        bind is_action = false
+        bind view = sel(q == "", "/search", "/search?q=" + url_encode(q))
+    } else {
+        bind is_action = false
+        bind view = p
+    }
+    if !is_action && view == "/devices" {
+        # the list is asked for again each time it is opened
+        sp_forget("/v1/me/player/devices")
+    }
+    st_set("sp_view", view)
+    st_set("app_final", "about:spotify" + view)
+    st_set("sp_dirty", 0.0)
+    st_set("sp_drawn_at", p_now())
+    return sp_page()
+}
+
+# a live change: the page again, keeping what is typed in the search box and where it is scrolled
+fn sp_rerender() {
+    bind old = st_get("scroll", 0.0)
+    bind node = js_by_id("sp-q")
+    bind draft = sel(node >= 0.0, f_value(node), "")
+    bind had = node >= 0.0 && st_get("ffocus", 0.0 - 1.0) == node
+    bind keep_bar = st_get("bar_focus", 0.0) > 0.5
+    st_set("keep_media", 1.0)
+    st_set("sp_drawn_at", p_now())
+    show_page(sp_page(), st_get("url", "about:spotify"), false)
+    bind node = js_by_id("sp-q")
+    if node >= 0.0 && had { f_set_value(node, draft) }
+    if node >= 0.0 && had { f_focus(node) }
+    if keep_bar { st_set("bar_focus", 1.0) }
+    st_set("scroll", old)
+    return 0.0
+}
+
+# ── the page ──
+
+fn sp_css() {
+    return "<style>body{margin:0;background:#121212;color:#e6e6e6;font-size:15px}a{color:#e6e6e6;text-decoration:none}" +
+        ".side{position:fixed;left:0;top:0;width:232px;height:100vh;background:#000;padding:16px 0;overflow:hidden}" +
+        ".logo{display:flex;align-items:center;gap:10px;padding:0 20px 18px 20px;font-weight:bold;font-size:18px;color:#fff}.logo .ico{display:flex;align-items:center;justify-content:center;width:32px;height:32px;border-radius:9px;background:#1db954}" +
+        ".nav{display:block;padding:7px 20px;color:#b3b3b3;font-weight:bold}.nav.on{color:#fff;background:#1a1a1a}" +
+        ".cat{padding:18px 20px 6px 20px;color:#7a7a7a;font-size:11px;text-transform:uppercase}" +
+        ".pl{display:block;padding:4px 20px;color:#a7a7a7;font-size:14px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}" +
+        ".who{position:fixed;left:0;bottom:84px;width:232px;box-sizing:border-box;background:#000;padding:10px 20px;font-size:13px;color:#8a8a8a}.who a{color:#b3b3b3;margin-left:8px}" +
+        ".main{margin-left:232px;padding:18px 28px 120px 28px;min-height:100vh}" +
+        ".top{display:flex;align-items:center;gap:16px;margin-bottom:18px}.top form{flex:1;max-width:480px}.top input{width:100%;box-sizing:border-box;background:#242424;color:#fff;border:1px solid #2f2f2f;border-radius:20px;padding:9px 16px;font-size:15px}" +
+        "h1{color:#fff;font-size:28px;margin:6px 0 16px 0}h2{color:#fff;font-size:19px;margin:24px 0 12px 0}.tip{color:#8a8a8a;font-size:13px}" +
+        ".grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(160px,1fr));gap:18px}" +
+        ".card{display:block;background:#181818;border-radius:8px;padding:12px}.card img,.card .ph{width:100%;aspect-ratio:1/1;border-radius:6px;object-fit:cover}.card.r img,.card.r .ph{border-radius:50%}" +
+        ".card .t{display:block;color:#fff;font-weight:bold;margin-top:8px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.card .s{display:block;color:#a7a7a7;font-size:13px;margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}" +
+        ".ph{display:flex;align-items:center;justify-content:center;color:#fff;font-size:30px;font-weight:bold}" +
+        ".hd{display:flex;align-items:flex-end;gap:22px;margin:4px 0 18px 0}.hd img,.hd .ph{width:180px;height:180px;border-radius:6px;object-fit:cover;flex-shrink:0}.hd.r img,.hd.r .ph{border-radius:50%}" +
+        ".hd .k{color:#b3b3b3;font-size:12px;text-transform:uppercase}.hd h1{font-size:34px;margin:6px 0 8px 0}.hd .s{color:#b3b3b3;font-size:14px}" +
+        ".playbig{display:inline-block;background:#1db954;color:#000;font-weight:bold;border-radius:22px;padding:9px 26px;margin:4px 0 14px 0}" +
+        ".tr{display:flex;align-items:center;gap:14px;padding:6px 10px;border-radius:5px}.tr:hover{background:#1f1f1f}.tr .n{width:22px;color:#8a8a8a;text-align:right;flex-shrink:0}" +
+        ".tr img,.tr .ph{width:40px;height:40px;border-radius:3px;flex-shrink:0;font-size:15px}.tr .m{flex:1;min-width:0}.tr .t{display:block;color:#fff;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.tr.on .t{color:#1ed760}" +
+        ".tr .a{color:#a7a7a7;font-size:13px}.tr .a a{color:#a7a7a7}.tr .al{width:30%;color:#a7a7a7;font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.tr .d{width:48px;color:#a7a7a7;font-size:13px;text-align:right;flex-shrink:0}" +
+        ".tabs{margin-bottom:14px}.tabs a{display:inline-block;background:#232323;color:#fff;border-radius:16px;padding:6px 14px;margin-right:8px;font-size:14px}.tabs a.on{background:#fff;color:#000}" +
+        ".dev{display:flex;align-items:center;gap:14px;background:#181818;border-radius:8px;padding:14px 16px;margin-bottom:10px}.dev .m{flex:1}.dev b{color:#fff}.dev.on b{color:#1ed760}.dev .s{color:#a7a7a7;font-size:13px}" +
+        ".np{position:fixed;left:0;right:0;bottom:0;height:84px;background:#181818;border-top:1px solid #282828;display:flex;align-items:center;padding:0 16px;box-sizing:border-box}" +
+        ".np .now{width:30%;display:flex;align-items:center;gap:12px;min-width:0}.np .now img,.np .now .ph{width:56px;height:56px;border-radius:4px;flex-shrink:0;font-size:20px}" +
+        ".np .now .t{display:block;color:#fff;font-size:14px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.np .now .a{display:block;color:#a7a7a7;font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}" +
+        ".np .mid{flex:1;display:flex;flex-direction:column;align-items:center;max-width:620px;margin:0 auto}.ctl{display:flex;align-items:center;gap:18px;margin-bottom:6px}" +
+        ".ctl a{display:flex;align-items:center;justify-content:center}.ctl .pp{width:34px;height:34px;border-radius:17px;background:#fff}.ctl .sh{color:#a7a7a7;font-size:12px}.ctl .sh.on{color:#1ed760}" +
+        ".prog{display:flex;align-items:center;gap:8px;width:100%;font-size:11px;color:#a7a7a7}.bar{flex:1;display:flex;height:12px;align-items:center}" +
+        ".bar a{flex:1;height:4px;background:#4d4d4d}.bar a.on{background:#e6e6e6}.np .rt{width:30%;display:flex;align-items:center;justify-content:flex-end;gap:14px;font-size:12px}" +
+        ".rt .dv{color:#1ed760}.rt .dv.off{color:#a7a7a7}.vol{display:flex;align-items:center;width:120px;height:12px}.vol a{flex:1;height:4px;margin-right:1px;background:#4d4d4d}.vol a.on{background:#e6e6e6}" +
+        ".note{position:fixed;left:50%;bottom:96px;margin-left:-220px;width:440px;background:#2a2a2a;color:#fff;border-radius:8px;padding:9px 14px;font-size:13px;text-align:center}" +
+        ".login{max-width:860px;margin:50px auto;display:flex;gap:28px}.box{flex:1;background:#181818;border-radius:10px;padding:24px}.box h2{margin-top:0}" +
+        ".box ol{padding-left:20px;line-height:1.6}.box li{margin-bottom:6px}.big{font-size:22px;color:#1ed760;font-weight:bold}.msg{background:#3a2326;color:#ffc9cc;border-radius:6px;padding:9px 12px;margin-bottom:12px}" +
+        ".pulse{width:120px;height:120px;border-radius:60px;background:#1db954;margin:16px auto;display:flex;align-items:center;justify-content:center}" +
+        "</style>"
+}
+
+fn sp_page() {
+    bind head = "<!DOCTYPE html><html><head><title>Spotify</title>" + ext_meta() + ext_theme(sp_css()) + "</head><body>"
+    if !p_net_apps() { return head + "<div class=\"main\" style=\"margin-left:0\"><h1>Spotify</h1><p>The Spotify app needs Horizon's PC build for now: LingOS has no WebSocket client yet.</p></div></body></html>" }
+    if !sp_ready() { return head + sp_login_html() + "</body></html>" }
+    bind out = head + sp_side_html() + "<div class=\"main\">" + sp_main_html() + "</div>" + sp_bar_html()
+    if st_get("sp_note", "") != "" { bind out = out + "<div class=\"note\">" + html_text(st_get("sp_note", "")) + "</div>" }
+    return out + "</body></html>"
+}
+
+fn sp_login_html() {
+    bind s = sp_state()
+    bind out = "<div class=\"login\"><div class=\"box\"><h2>Spotify in Horizon</h2>"
+    if s == "error" || s == "missing" || s == "lost" {
+        bind out = out + "<div class=\"msg\">" + html_text(st_get("sp_why", "")) + "</div><p><a class=\"playbig\" href=\"about:spotify/retry\">Try again</a></p>"
+    }
+    bind out = out + "<p>Horizon signs in the way speakers do: it shows up as a device in the Spotify app, and the app hands it a sign-in for this device. No password is typed here and no web page of Spotify's is opened.</p>"
+    bind out = out + "<ol><li>Have this computer and your phone on the same network (Wi-Fi).</li><li>Open <b>Spotify</b> on your phone and play anything.</li><li>Tap the <b>devices</b> button (the speaker and screen at the bottom of the player).</li><li>Pick <b>Horizon</b>.</li></ol>" + "<p class=\"tip\">If Windows asks whether ling-spotify may use the network, allow it on private networks: the phone finds Horizon through it.</p>"
+    bind out = out + "<p class=\"tip\">Playing in Horizon needs Spotify Premium; with any account you can still browse and steer your other devices. The sign-in stays in the helper's memory" + sel(app_on("notrace"), " and is dropped when the window closes", sel(kc_on(), ", and Spotify's reusable device sign-in is kept sealed in your keychain", "")) + ". No audio or sign-in is cached on disk. Spotify's terms do not allow third-party clients, so an account used here could be limited.</p></div>"
+    bind out = out + "<div class=\"box\" style=\"flex:0 0 260px;text-align:center\">"
+    if s == "discovering" {
+        bind out = out + "<div class=\"pulse\">" + sp_note_icon(54.0) + "</div><p class=\"big\">Horizon</p><p class=\"tip\">is waiting to be picked in the Spotify app.</p>"
+    } else if s == "connecting" {
+        bind out = out + "<div class=\"pulse\">" + sp_note_icon(54.0) + "</div><p class=\"big\">Signing in...</p>"
+    } else if s == "starting" || s == "" {
+        bind out = out + "<p class=\"tip\" style=\"margin-top:60px\">Starting the Spotify helper...</p>"
+    } else {
+        bind out = out + "<p class=\"tip\" style=\"margin-top:60px\">Not signed in.</p>"
+    }
+    return out + "</div></div>"
+}
+
+fn sp_note_icon(w) { return "<svg viewBox=\"0 0 48 48\" width=\"" + num_str(w) + "\" height=\"" + num_str(w) + "\"><path d=\"M19 11l17-4v23.5a5 5 0 1 1-3-4.6V14.2l-11 2.6v16.7a5 5 0 1 1-3-4.6z\" fill=\"#fff\"/></svg>" }
+
+fn sp_ph(name, cls) {
+    # a picture stand-in: the first letter on a colour made from the name
+    bind c = ["#3d5a80", "#7a4fc4", "#b34a5a", "#2f7d6b", "#a8742b", "#4a6fa5"]
+    bind k = str_len(name) % 6.0
+    return "<span class=\"ph" + cls + "\" style=\"background:" + list_get(c, k) + "\">" + html_text(str_slice(name, 0.0, 1.0)) + "</span>"
+}
+
+fn sp_pic(url, name, cls) {
+    if url == "" { return sp_ph(name, cls) }
+    return "<img" + sel(cls != "", " class=\"" + str_trim(cls) + "\"", "") + " src=\"" + dc_attr(url) + "\" alt=\"\">"
+}
+
+fn sp_side_html() {
+    bind v = st_get("sp_view", "")
+    bind out = "<div class=\"side\"><a class=\"logo\" href=\"about:spotify\"><span class=\"ico\">" + sp_note_icon(22.0) + "</span>Spotify</a>"
+    bind out = out + "<a class=\"nav" + sel(v == "", " on", "") + "\" href=\"about:spotify\">Home</a><a class=\"nav" + sel(str_starts_with(v, "/search"), " on", "") + "\" href=\"about:spotify/search\">Search</a>"
+    bind out = out + "<div class=\"cat\">Your library</div><a class=\"nav" + sel(v == "/playlists", " on", "") + "\" href=\"about:spotify/playlists\">Playlists</a><a class=\"nav" + sel(v == "/liked", " on", "") + "\" href=\"about:spotify/liked\">Liked Songs</a><a class=\"nav" + sel(v == "/albums", " on", "") + "\" href=\"about:spotify/albums\">Albums</a><a class=\"nav" + sel(v == "/artists", " on", "") + "\" href=\"about:spotify/artists\">Artists</a>"
+    bind body = sp_get("/v1/me/playlists?limit=50")
+    if body != "" {
+        bind h = p_json_open(body)
+        if h >= 0.0 {
+            bind n = p_json_len(h, "items")
+            bind rows = max(3.0, floor((page_h(get_height()) - 420.0) / 24.0))
+            if n > 0.0 { bind out = out + "<div class=\"cat\">Playlists</div>" }
+            bind k = 0.0
+            while k < n && k < rows {
+                bind b = "items." + num_str(k)
+                if p_json_get(h, b + ".id") != "" { bind out = out + "<a class=\"pl\" href=\"about:spotify/playlist/" + p_json_get(h, b + ".id") + "\">" + html_text(p_json_get(h, b + ".name")) + "</a>" }
+                bind k = k + 1.0
+            }
+            p_json_close(h)
+        }
+    }
+    bind conn_txt = sel(st_get("sp_conn_on", 0.0) > 0.5, "<a class=\"tip\" href=\"about:spotify/devices\">Connected" + sel(st_get("sp_conn_active", "") != "", " &middot; " + html_text(st_get("sp_conn_active", "")), "") + "</a>", "")
+    return out + "</div><div class=\"who\">" + html_text(sp_me_name()) + conn_txt + "<a href=\"about:spotify/logout\">Sign out</a></div>"
+}
+
+fn sp_me_name() {
+    bind body = sp_get("/v1/me")
+    if body != "" {
+        bind h = p_json_open(body)
+        if h >= 0.0 {
+            bind n = p_json_get(h, "display_name")
+            p_json_close(h)
+            if n != "" { return n }
+        }
+    }
+    return st_get("sp_user", "")
+}
+
+fn sp_search_box(q) { return "<div class=\"top\"><form method=\"get\" action=\"about:spotify/search\"><input id=\"sp-q\" type=\"search\" placeholder=\"What do you want to listen to?\" value=\"" + dc_attr(q) + "\"></form><a class=\"tip\" href=\"about:spotify/refresh\">Refresh</a></div>" }
+
+fn sp_main_html() {
+    bind v = st_get("sp_view", "")
+    if str_starts_with(v, "/search") {
+        bind q = ""
+        if str_starts_with(v, "/search?q=") { bind q = url_decode(str_replace(str_slice(v, 10.0, str_len(v) - 10.0), "+", " ")) }
+        return sp_search_box(q) + sp_search_html(q)
+    }
+    bind out = sp_search_box("")
+    if st_get("sp_api_err", "") != "" { bind out = out + "<div class=\"msg\">The Web API: " + html_text(st_get("sp_api_err", "")) + ". Playback in Horizon still works from the Spotify app.</div>" }
+    if v == "/playlists" { return out + sp_lib_tabs(v) + sp_cards("/v1/me/playlists?limit=50", "items", "", "playlist", "Playlists you made or follow show here.") }
+    if v == "/albums" { return out + sp_lib_tabs(v) + sp_cards("/v1/me/albums?limit=50", "items", ".album", "album", "Albums you saved show here.") }
+    if v == "/artists" { return out + sp_lib_tabs(v) + sp_cards("/v1/me/following?type=artist&limit=50", "artists.items", "", "artist", "Artists you follow show here.") }
+    if v == "/liked" { return out + sp_lib_tabs(v) + sp_liked_html() }
+    if v == "/devices" { return out + sp_devices_html() }
+    if str_starts_with(v, "/playlist/") { return out + sp_list_html("playlist", str_slice(v, 10.0, str_len(v) - 10.0)) }
+    if str_starts_with(v, "/album/") { return out + sp_list_html("album", str_slice(v, 7.0, str_len(v) - 7.0)) }
+    if str_starts_with(v, "/artist/") { return out + sp_artist_html(str_slice(v, 8.0, str_len(v) - 8.0)) }
+    if str_starts_with(v, "/track/") { return out + sp_track_html(str_slice(v, 7.0, str_len(v) - 7.0)) }
+    # home
+    bind name = sp_me_name()
+    bind out = out + "<h1>" + sel(name != "", "Hello, " + html_text(name), "Home") + "</h1>"
+    bind out = out + "<div class=\"grid\"><a class=\"card\" href=\"about:spotify/liked\"><span class=\"ph\" style=\"background:#4b3bb5\"><svg viewBox=\"0 0 24 24\" width=\"64\" height=\"64\"><path d=\"M12 21l-1.5-1.3C5.4 15.1 2 12.1 2 8.4 2 5.4 4.4 3 7.4 3c1.7 0 3.4.8 4.6 2.1C13.2 3.8 14.9 3 16.6 3 19.6 3 22 5.4 22 8.4c0 3.7-3.4 6.7-8.5 11.3z\" fill=\"#fff\"/></svg></span><span class=\"t\">Liked Songs</span><span class=\"s\">Your library</span></a></div>"
+    bind out = out + "<h2>Your playlists</h2>" + sp_cards("/v1/me/playlists?limit=50", "items", "", "playlist", "No playlists yet.")
+    return out + "<h2>Your albums</h2>" + sp_cards("/v1/me/albums?limit=50", "items", ".album", "album", "No saved albums.")
+}
+
+fn sp_lib_tabs(v) {
+    return "<h1>Your library</h1><div class=\"tabs\"><a" + sel(v == "/playlists", " class=\"on\"", "") + " href=\"about:spotify/playlists\">Playlists</a><a" + sel(v == "/liked", " class=\"on\"", "") + " href=\"about:spotify/liked\">Liked Songs</a><a" + sel(v == "/albums", " class=\"on\"", "") + " href=\"about:spotify/albums\">Albums</a><a" + sel(v == "/artists", " class=\"on\"", "") + " href=\"about:spotify/artists\">Artists</a></div>"
+}
+
+# the answer of a cached GET, opened; -1 while it is loading (and `out` gets why it is not there)
+fn sp_doc(path) {
+    bind body = sp_get(path)
+    if body == "" { return 0.0 - 1.0 }
+    return p_json_open(body)
+}
+
+fn sp_wait_html(path) {
+    bind body = st_get("spc:" + path, "")
+    if body == "" { return "<p class=\"tip\">Loading...</p>" }
+    bind h = p_json_open(body)
+    bind why = sel(h >= 0.0, p_json_get(h, "_err"), "")
+    if h >= 0.0 { p_json_close(h) }
+    return "<div class=\"msg\">" + html_text(sel(why != "", why, "Spotify's answer could not be read.")) + "</div>"
+}
+
+fn sp_has_err(h) { return p_json_get(h, "_err") != "" }
+
+fn sp_card(kind, h, b) {
+    bind id = p_json_get(h, b + ".id")
+    if id == "" { return "" }
+    bind name = p_json_get(h, b + ".name")
+    bind sub = ""
+    if kind == "playlist" { bind sub = "By " + p_json_get(h, b + ".owner.display_name") }
+    if kind == "album" { bind sub = str_slice(p_json_get(h, b + ".release_date"), 0.0, 4.0) + sel(sp_artists(h, b + ".artists") != "", " &middot; " + html_text(sp_artists(h, b + ".artists")), "") }
+    if kind == "artist" { bind sub = "Artist" }
+    bind r = sel(kind == "artist", " r", "")
+    return "<a class=\"card" + r + "\" href=\"about:spotify/" + kind + "/" + id + "\">" + sp_pic(sp_img(h, b + ".images"), name, "") + "<span class=\"t\">" + html_text(name) + "</span><span class=\"s\">" + sel(kind == "album", sub, html_text(sub)) + "</span></a>"
+}
+
+fn sp_cards(path, base, sub, kind, empty) {
+    bind h = sp_doc(path)
+    if h < 0.0 { return sp_wait_html(path) }
+    if sp_has_err(h) {
+        p_json_close(h)
+        return sp_wait_html(path)
+    }
+    bind n = p_json_len(h, base)
+    bind out = "<div class=\"grid\">"
+    bind k = 0.0
+    while k < n {
+        bind out = out + sp_card(kind, h, base + "." + num_str(k) + sub)
+        bind k = k + 1.0
+    }
+    p_json_close(h)
+    if n < 1.0 { return "<p class=\"tip\">" + empty + "</p>" }
+    return out + "</div>"
+}
+
+fn sp_time(ms) {
+    bind s = floor(ms / 1000.0)
+    bind sec = s % 60.0
+    return num_str(floor(s / 60.0)) + ":" + sel(sec < 10.0, "0", "") + num_str(sec)
+}
+
+fn sp_href_play(track, ctx) { return "about:spotify/play?u=" + url_encode(track) + "&c=" + url_encode(ctx) }
+
+# one song: number (or its picture), title (plays it), artists, album, length
+fn sp_track_row(h, b, num, ctx, album_pic, show_album) {
+    bind uri = p_json_get(h, b + ".uri")
+    if uri == "" { return "" }
+    bind name = p_json_get(h, b + ".name")
+    bind on = uri == st_get("np_uri", "")
+    bind out = "<div class=\"tr" + sel(on, " on", "") + "\">"
+    if album_pic { bind out = out + sp_pic(sp_img(h, b + ".album.images"), name, "") } else { bind out = out + "<span class=\"n\">" + sel(on && st_get("np_playing", 0.0) > 0.5, "&#9654;", num_str(num)) + "</span>" }
+    bind out = out + "<span class=\"m\"><a class=\"t\" href=\"" + sp_href_play(uri, ctx) + "\">" + html_text(name) + "</a><span class=\"a\">"
+    bind na = p_json_len(h, b + ".artists")
+    bind k = 0.0
+    while k < na {
+        bind ab = b + ".artists." + num_str(k)
+        bind out = out + sel(k > 0.0, ", ", "") + "<a href=\"about:spotify/artist/" + p_json_get(h, ab + ".id") + "\">" + html_text(p_json_get(h, ab + ".name")) + "</a>"
+        bind k = k + 1.0
+    }
+    bind out = out + "</span></span>"
+    if show_album { bind out = out + "<a class=\"al\" href=\"about:spotify/album/" + p_json_get(h, b + ".album.id") + "\">" + html_text(p_json_get(h, b + ".album.name")) + "</a>" }
+    return out + "<span class=\"d\">" + sp_time(p_json_num(h, b + ".duration_ms")) + "</span></div>"
+}
+
+fn sp_liked_html() {
+    bind path = "/v1/me/tracks?limit=50"
+    bind h = sp_doc(path)
+    if h < 0.0 || sp_has_err(h) {
+        if h >= 0.0 { p_json_close(h) }
+        return sp_wait_html(path)
+    }
+    bind n = p_json_len(h, "items")
+    bind out = "<a class=\"playbig\" href=\"" + sp_href_play(p_json_get(h, "items.0.track.uri"), "liked") + "\">Play</a>"
+    bind k = 0.0
+    while k < n {
+        bind out = out + sp_track_row(h, "items." + num_str(k) + ".track", k + 1.0, "liked", true, true)
+        bind k = k + 1.0
+    }
+    p_json_close(h)
+    if n < 1.0 { return "<p class=\"tip\">Songs you like show here.</p>" }
+    return out
+}
+
+# a playlist or an album: its header, Play, the songs
+fn sp_list_html(kind, id) {
+    bind path = "/v1/" + kind + "s/" + id
+    bind h = sp_doc(path)
+    if h < 0.0 || sp_has_err(h) {
+        if h >= 0.0 { p_json_close(h) }
+        return sp_wait_html(path)
+    }
+    bind name = p_json_get(h, "name")
+    bind ctx = p_json_get(h, "uri")
+    bind sub = ""
+    if kind == "playlist" {
+        bind sub = html_text(p_json_get(h, "owner.display_name")) + " &middot; " + num_str(p_json_num(h, "tracks.total")) + " songs"
+        bind d = p_json_get(h, "description")
+        if d != "" { bind sub = html_text(d) + "<br>" + sub }
+    } else {
+        bind na = p_json_len(h, "artists")
+        bind k = 0.0
+        while k < na {
+            bind sub = sub + sel(k > 0.0, ", ", "") + "<a href=\"about:spotify/artist/" + p_json_get(h, "artists." + num_str(k) + ".id") + "\">" + html_text(p_json_get(h, "artists." + num_str(k) + ".name")) + "</a>"
+            bind k = k + 1.0
+        }
+        bind sub = sub + " &middot; " + str_slice(p_json_get(h, "release_date"), 0.0, 4.0)
+    }
+    bind out = "<div class=\"hd\">" + sp_pic(sp_img(h, "images"), name, "") + "<div><div class=\"k\">" + kind + "</div><h1>" + html_text(name) + "</h1><div class=\"s\">" + sub + "</div></div></div>"
+    # the songs: a playlist's are tracks.items[].track (items.items[].item in the newer answer), an album's tracks.items[]
+    bind base = "tracks.items"
+    bind field = sel(kind == "playlist", ".track", "")
+    if kind == "playlist" && p_json_len(h, base) < 0.0 && p_json_len(h, "items.items") >= 0.0 {
+        bind base = "items.items"
+        bind field = ".item"
+    }
+    bind n = p_json_len(h, base)
+    bind first = p_json_get(h, base + ".0" + field + ".uri")
+    if first != "" { bind out = out + "<a class=\"playbig\" href=\"" + sp_href_play(first, ctx) + "\">Play</a>" }
+    bind k = 0.0
+    while k < n {
+        bind b = base + "." + num_str(k) + field
+        if kind == "album" {
+            bind out = out + sp_track_row(h, b, p_json_num(h, b + ".track_number"), ctx, false, false)
+        } else {
+            bind out = out + sp_track_row(h, b, k + 1.0, ctx, true, true)
+        }
+        bind k = k + 1.0
+    }
+    p_json_close(h)
+    if n < 1.0 { bind out = out + "<p class=\"tip\">No songs.</p>" }
+    return out
+}
+
+fn sp_artist_html(id) {
+    bind path = "/v1/artists/" + id
+    bind h = sp_doc(path)
+    if h < 0.0 || sp_has_err(h) {
+        if h >= 0.0 { p_json_close(h) }
+        return sp_wait_html(path)
+    }
+    bind name = p_json_get(h, "name")
+    bind fol = p_json_num(h, "followers.total")
+    bind out = "<div class=\"hd r\">" + sp_pic(sp_img(h, "images"), name, "") + "<div><div class=\"k\">Artist</div><h1>" + html_text(name) + "</h1><div class=\"s\">" + sel(fol > 0.0, num_str(fol) + " followers", "") + "</div></div></div>"
+    p_json_close(h)
+    bind tp = "/v1/artists/" + id + "/top-tracks"
+    bind th = sp_doc(tp)
+    bind out = out + "<h2>Popular</h2>"
+    if th < 0.0 || sp_has_err(th) {
+        if th >= 0.0 { p_json_close(th) }
+        bind out = out + sp_wait_html(tp)
+    } else {
+        bind n = min(p_json_len(th, "tracks"), 10.0)
+        bind k = 0.0
+        while k < n {
+            bind out = out + sp_track_row(th, "tracks." + num_str(k), k + 1.0, "top:" + id, true, true)
+            bind k = k + 1.0
+        }
+        p_json_close(th)
+        if n < 1.0 { bind out = out + "<p class=\"tip\">Nothing here.</p>" }
+    }
+    return out + "<h2>Albums</h2>" + sp_cards("/v1/artists/" + id + "/albums?include_groups=album,single&limit=30", "items", "", "album", "No albums.")
+}
+
+fn sp_track_html(id) {
+    bind path = "/v1/tracks/" + id
+    bind h = sp_doc(path)
+    if h < 0.0 || sp_has_err(h) {
+        if h >= 0.0 { p_json_close(h) }
+        return sp_wait_html(path)
+    }
+    bind name = p_json_get(h, "name")
+    bind out = "<div class=\"hd\">" + sp_pic(sp_img(h, "album.images"), name, "") + "<div><div class=\"k\">Song</div><h1>" + html_text(name) + "</h1><div class=\"s\">" + html_text(sp_artists(h, "artists")) + " &middot; <a href=\"about:spotify/album/" + p_json_get(h, "album.id") + "\">" + html_text(p_json_get(h, "album.name")) + "</a> &middot; " + sp_time(p_json_num(h, "duration_ms")) + "</div></div></div>"
+    bind out = out + "<a class=\"playbig\" href=\"" + sp_href_play(p_json_get(h, "uri"), p_json_get(h, "album.uri")) + "\">Play</a>"
+    p_json_close(h)
+    return out
+}
+
+fn sp_search_html(q) {
+    if q == "" { return "<h1>Search</h1><p class=\"tip\">Songs, artists, albums and playlists. What you search is sent to Spotify and kept in this window only.</p>" }
+    bind path = "/v1/search?q=" + url_encode(q) + "&type=track,artist,album,playlist&limit=10"
+    bind h = sp_doc(path)
+    if h < 0.0 || sp_has_err(h) {
+        if h >= 0.0 { p_json_close(h) }
+        return sp_wait_html(path)
+    }
+    bind out = ""
+    bind n = p_json_len(h, "tracks.items")
+    if n > 0.0 {
+        bind out = out + "<h2>Songs</h2>"
+        bind k = 0.0
+        while k < n && k < 6.0 {
+            bind out = out + sp_track_row(h, "tracks.items." + num_str(k), k + 1.0, p_json_get(h, "tracks.items." + num_str(k) + ".album.uri"), true, true)
+            bind k = k + 1.0
+        }
+    }
+    bind out = out + sp_search_cards(h, "artists.items", "artist", "Artists")
+    bind out = out + sp_search_cards(h, "albums.items", "album", "Albums")
+    bind out = out + sp_search_cards(h, "playlists.items", "playlist", "Playlists")
+    p_json_close(h)
+    if out == "" { return "<p class=\"tip\">Nothing found for " + html_text(q) + ".</p>" }
+    return out
+}
+
+fn sp_search_cards(h, base, kind, title) {
+    bind n = p_json_len(h, base)
+    bind cards = ""
+    bind k = 0.0
+    while k < n {
+        # Spotify's search leaves holes (null) in its lists now and then
+        if p_json_type(h, base + "." + num_str(k)) == "obj" { bind cards = cards + sp_card(kind, h, base + "." + num_str(k)) }
+        bind k = k + 1.0
+    }
+    if cards == "" { return "" }
+    return "<h2>" + title + "</h2><div class=\"grid\">" + cards + "</div>"
+}
+
+fn sp_devices_html() {
+    bind path = "/v1/me/player/devices"
+    bind out = "<h1>Play on</h1><p class=\"tip\">Pick where the music plays. Horizon steers the others (your phone, the desktop app, speakers) through Spotify.</p>"
+    if st_get("sp_conn_on", 0.0) > 0.5 {
+        bind out = out + "<div class=\"msg\"><b>Spotify Connect: connected.</b> Horizon is in the device list of your phone's Spotify app (Devices &rarr; Horizon): pick it there to play here, and play, pause, skip, seek and the volume work from the phone too." + sel(st_get("sp_conn_active", "") != "", " Playing on: " + html_text(st_get("sp_conn_active", "")) + ".", "") + "</div>"
+    } else if st_get("sp_conn_state", "") != "" {
+        bind out = out + "<p class=\"tip\">Spotify Connect: " + html_text(st_get("sp_conn_state", "")) + "</p>"
+    }
+    bind mine = st_get("sp_dev", "")
+    bind cur = st_get("np_dev", "")
+    bind seen_me = false
+    bind h = sp_doc(path)
+    bind list = ""
+    if h >= 0.0 && !sp_has_err(h) {
+        bind n = p_json_len(h, "devices")
+        bind k = 0.0
+        while k < n {
+            bind b = "devices." + num_str(k)
+            bind id = p_json_get(h, b + ".id")
+            bind nm = p_json_get(h, b + ".name")
+            st_set("spd_n:" + id, nm)
+            if id == mine { bind seen_me = true }
+            if id != "" {
+                bind on = id == cur || (cur == "" && p_json_get(h, b + ".is_active") == "true")
+                bind list = list + "<a class=\"dev" + sel(on, " on", "") + "\" href=\"about:spotify/device/" + id + "\"><span class=\"m\"><b>" + html_text(sel(id == mine, "Horizon (this computer)", nm)) + "</b><br><span class=\"s\">" + html_text(p_json_get(h, b + ".type")) + sel(on, " &middot; playing here", "") + "</span></span></a>"
+            }
+            bind k = k + 1.0
+        }
+    }
+    if h >= 0.0 { p_json_close(h) }
+    if !seen_me && mine != "" { bind list = "<a class=\"dev" + sel(cur == mine, " on", "") + "\" href=\"about:spotify/device/" + mine + "\"><span class=\"m\"><b>Horizon (this computer)</b><br><span class=\"s\">Computer" + sel(cur == mine, " &middot; playing here", "") + "</span></span></a>" + list }
+    bind out = out + list
+    if h < 0.0 || st_get("spc:" + path, "") == "" { bind out = out + sp_wait_html(path) }
+    return out
+}
+
+fn sp_icon(d, fill, w) { return "<svg viewBox=\"0 0 24 24\" width=\"" + num_str(w) + "\" height=\"" + num_str(w) + "\"><path d=\"" + d + "\" fill=\"" + fill + "\"/></svg>" }
+
+# the bar along the bottom: what plays, the controls, the clock, where it plays, the volume
+fn sp_bar_html() {
+    bind name = st_get("np_name", "")
+    bind playing = st_get("np_playing", 0.0) > 0.5
+    bind out = "<div class=\"np\"><div class=\"now\">"
+    if name != "" {
+        bind al = st_get("np_album_id", "")
+        bind out = out + sp_pic(st_get("np_cover", ""), name, "") + "<span style=\"min-width:0\"><a class=\"t\" href=\"" + sel(al != "", "about:spotify/album/" + al, "about:spotify") + "\">" + html_text(name) + "</a><span class=\"a\">" + html_text(st_get("np_artists", "")) + "</span></span>"
+    } else {
+        bind out = out + "<span class=\"a tip\">Nothing playing</span>"
+    }
+    bind out = out + "</div><div class=\"mid\"><div class=\"ctl\"><a class=\"sh" + sel(st_get("np_shuffle", "") == "true", " on", "") + "\" href=\"about:spotify/shuffle\">Shuffle</a>"
+    bind out = out + "<a href=\"about:spotify/prev\" title=\"Previous\">" + sp_icon("M6 6h2v12H6zM9.5 12L18 18V6z", "#b3b3b3", 22.0) + "</a>"
+    bind out = out + "<a class=\"pp\" href=\"about:spotify/toggle\" title=\"" + sel(playing, "Pause", "Play") + "\">" + sp_icon(sel(playing, "M7 5h3.5v14H7zM13.5 5H17v14h-3.5z", "M8 5v14l11-7z"), "#000", 20.0) + "</a>"
+    bind out = out + "<a href=\"about:spotify/next\" title=\"Next\">" + sp_icon("M16 6h2v12h-2zM6 18l8.5-6L6 6z", "#b3b3b3", 22.0) + "</a><span class=\"sh\" style=\"width:42px\"></span></div>"
+    # the clock: a row of thin links, each one seeking to its place
+    bind dur = st_get("np_dur", 0.0)
+    bind pos = sp_np_pos()
+    bind out = out + "<div class=\"prog\"><span>" + sp_time(pos) + "</span><span class=\"bar\">"
+    bind segs = 60.0
+    bind k = 0.0
+    while k < segs {
+        bind at = dur * k / segs
+        bind out = out + "<a" + sel(dur > 0.0 && at < pos, " class=\"on\"", "") + " href=\"about:spotify/seek/" + num_str(floor(at)) + "\"></a>"
+        bind k = k + 1.0
+    }
+    bind out = out + "</span><span>" + sp_time(dur) + "</span></div></div>"
+    # where it plays, and how loud
+    bind dn = st_get("np_dev_name", "")
+    bind out = out + "<div class=\"rt\"><a class=\"dv" + sel(dn == "", " off", "") + "\" href=\"about:spotify/devices\">" + sel(dn == "", "Pick a device", "Playing on " + html_text(dn)) + "</a><span class=\"vol\">"
+    bind vol = st_get("np_vol", 0.0)
+    bind k = 1.0
+    while k <= 10.0 {
+        bind out = out + "<a" + sel(k * 10.0 <= vol + 4.0, " class=\"on\"", "") + " href=\"about:spotify/vol/" + num_str(k * 10.0) + "\" title=\"" + num_str(k * 10.0) + "%\"></a>"
+        bind k = k + 1.0
+    }
+    return out + "</span></div></div>"
+}
+
+# ── --sp-fixture FILE (tests, no account and no helper): the file's "api" list answers the Web API
+# by path, Horizon is the device "device_id", and the controls change only what the bar shows ──
+
+fn sp_fixture_load(path) {
+    if !file_exists(path) { return 0.0 }
+    bind h = p_json_open(read_file(path))
+    if h < 0.0 { return 0.0 }
+    st_set("sp_fx", h)
+    st_set("sp_state", "ready")
+    st_set("sp_user", "fixture")
+    st_set("sp_dev", p_json_get(h, "device_id"))
+    return 0.0
+}
+
+fn sp_fx_api(kind, method, path, body, arg) {
+    if method != "GET" {
+        sp_reply(kind, arg, 204.0, "")
+        return 0.0
+    }
+    bind h = st_get("sp_fx", 0.0 - 1.0)
+    bind bare = path
+    bind qm = str_find(path, "?")
+    if qm >= 0.0 { bind bare = str_slice(path, 0.0, qm) }
+    bind n = p_json_len(h, "api")
+    bind hit = 0.0 - 1.0
+    bind k = 0.0
+    while k < n && hit < 0.0 {
+        if p_json_get(h, "api." + num_str(k) + ".path") == path { bind hit = k }
+        bind k = k + 1.0
+    }
+    bind k = 0.0
+    while k < n && hit < 0.0 {
+        if p_json_get(h, "api." + num_str(k) + ".path") == bare { bind hit = k }
+        bind k = k + 1.0
+    }
+    if hit < 0.0 {
+        sp_reply(kind, arg, 404.0, "{\"error\":{\"status\":404,\"message\":\"not in the fixture\"}}")
+        return 0.0
+    }
+    bind b = "api." + num_str(hit)
+    sp_reply(kind, arg, p_json_num(h, b + ".code"), p_json_get(h, b + ".body"))
+    return 0.0
+}

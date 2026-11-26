@@ -1,0 +1,10 @@
+/target/
+**/target/
+.claude/
+/cache/
+/horizon_bookmarks.txt
+/screenshots/
+/dist/
+/.ling-build/
+/shots_out/
+/horizon_apps.txt

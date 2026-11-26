@@ -1,0 +1,10 @@
+[package]
+name = "horizon-desktop"
+version = "0.1.0"
+edition = "2021"
+description = "A thin native embedder for horizon-browser: fetches pages over lingtp:// (by shelling out to the real ling interpreter's lingtp_get builtin) and shows them in a window."
+
+[dependencies]
+horizon-browser = { path = "../.." }
+minifb = "0.27"
+fontdue = "0.9"

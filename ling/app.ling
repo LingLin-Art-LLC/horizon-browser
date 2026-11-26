@@ -1,0 +1,2986 @@
+# Horizon: the browser window, in the look of LingStationX / LingModeler / LingDev.
+#   one toolbar      back, forward, reload, home, the address field (with the star inside it),
+#                    the bookmarks-bar switch and the PRIVATE tile word
+#   bookmarks bar    a chip per starred page (Ctrl+B or the bars button hides it); right-click unstars
+#   the page         drawn from the display list; links, form controls, <canvas>; wheel / keys scroll
+#   status line      the link under the pointer, or what was loaded and how
+# Private by design: history lives in memory only and is gone when the window closes, nothing is
+# cached, no Referer is sent, tracking parameters are stripped from addresses, and a page's scripts
+# run in Horizon's own sandboxed interpreter (js.ling), never as real JavaScript.
+# Cookies (LingOS): first-party only -- a site's own cookies are kept sealed on the SD card so a
+# login lasts, and nothing is sent to or stored for any other site (Ctrl+Shift+Delete forgets them
+# all, Ctrl+Shift+K turns them off and on). The bookmarks file and the cookie jar are the only
+# things written to disk.
+
+fn TAB_H() { return 30.0 }
+fn BAR_H() { return 40.0 }
+# the bottom of the chrome above the page: the tab strip, then the toolbar
+fn TOOL_H() { return TAB_H() + BAR_H() }
+fn BM_H() { return 28.0 }
+fn STATUS_H() { return 22.0 }
+# the page's inset in the window: Horizon's reading look keeps a margin; pages that style
+# themselves get the whole width (their own body margin applies)
+fn PAD() { return st_get("pad", 12.0) }
+fn BTN() { return 28.0 }
+
+fn sel(cond, a, b) {
+    if cond { return a }
+    return b
+}
+
+fn inside(mx, my, x, y, w, h) {
+    return mx >= x && my >= y && mx < x + w && my < y + h
+}
+
+# ── URLs ──
+
+fn url_scheme(u) {
+    bind p = str_find(u, "://")
+    if p < 0.0 { return "" }
+    return str_slice(u, 0.0, p)
+}
+
+fn url_host(u) {
+    bind p = str_find(u, "://")
+    if p < 0.0 { return "" }
+    bind rest = str_slice(u, p + 3.0, str_len(u))
+    bind s = str_find(rest, "/")
+    if s < 0.0 { return rest }
+    return str_slice(rest, 0.0, s)
+}
+
+fn url_path(u) {
+    bind p = str_find(u, "://")
+    if p < 0.0 { return "/" }
+    bind rest = str_slice(u, p + 3.0, str_len(u))
+    bind s = str_find(rest, "/")
+    if s < 0.0 { return "/" }
+    return str_slice(rest, s, str_len(rest))
+}
+
+fn url_strip_fragment(u) {
+    bind h = str_find(u, "#")
+    if h < 0.0 { return u }
+    return str_slice(u, 0.0, h)
+}
+
+# Collapse "." and ".." segments of an absolute path.
+fn url_normalize_path(path) {
+    bind q = ""
+    bind p = path
+    bind qi = str_find(p, "?")
+    if qi >= 0.0 {
+        bind q = str_slice(p, qi, str_len(p))
+        bind p = str_slice(p, 0.0, qi)
+    }
+    bind segs = str_split(p, "/")
+    bind out = []
+    bind k = 0.0
+    bind s = ""
+    while k < len(segs) {
+        bind s = list_get(segs, k)
+        if s == ".." {
+            if len(out) > 0.0 { bind out = list_set(out, len(out) - 1.0, "") }
+        } else if s != "." && !(s == "" && k > 0.0 && k < len(segs) - 1.0) {
+            bind out = list_push(out, s)
+        }
+        bind k = k + 1.0
+    }
+    bind r = ""
+    bind k = 0.0
+    bind n = 0.0
+    while k < len(out) {
+        bind s = list_get(out, k)
+        if !(s == "" && n > 0.0 && k < len(out) - 1.0) {
+            if n > 0.0 { bind r = r + "/" }
+            bind r = r + s
+            bind n = n + 1.0
+        }
+        bind k = k + 1.0
+    }
+    if !str_starts_with(r, "/") { bind r = "/" + r }
+    return r + q
+}
+
+fn url_resolve(base0, href) {
+    bind h = str_trim(href)
+    if h == "" { return base0 }
+    if str_starts_with(h, "#") { return base0 }
+    # the page's <base href>, for addresses relative to the page
+    bind base = base0
+    if st_get("base_url", "") != "" && base0 == st_get("url", "") { bind base = st_get("base_url", "") }
+    bind lh = str_lower(h)
+    if str_starts_with(lh, "javascript:") || str_starts_with(lh, "mailto:") || str_starts_with(lh, "tel:") || str_starts_with(lh, "data:") || str_starts_with(lh, "blob:") { return "" }
+    if str_starts_with(lh, "about:") { return h }
+    if str_find(h, "://") >= 0.0 { return url_clean(url_strip_fragment(h)) }
+    # a local page's neighbours: the same folder
+    if str_starts_with(base, "file:") && !str_starts_with(h, "//") && !str_starts_with(lh, "file:") {
+        if str_starts_with(h, "/") { return "file:" + h }
+        bind fp = str_slice(base, 5.0, str_len(base))
+        bind cut = 0.0 - 1.0
+        bind q = str_len(fp) - 1.0
+        while q >= 0.0 && cut < 0.0 {
+            if str_slice(fp, q, 1.0) == "/" { bind cut = q }
+            bind q = q - 1.0
+        }
+        return "file:" + str_slice(fp, 0.0, cut + 1.0) + h
+    }
+    if str_starts_with(lh, "file:") { return h }
+    bind scheme = url_scheme(base)
+    if scheme == "" { bind scheme = "https" }
+    if str_starts_with(h, "//") { return url_clean(url_strip_fragment(scheme + ":" + h)) }
+    bind host = url_host(base)
+    if str_starts_with(h, "/") { return url_clean(url_strip_fragment(scheme + "://" + host + url_normalize_path(h))) }
+    bind path = url_path(base)
+    bind qi = str_find(path, "?")
+    if qi >= 0.0 { bind path = str_slice(path, 0.0, qi) }
+    if str_starts_with(h, "?") { return url_clean(url_strip_fragment(scheme + "://" + host + path + h)) }
+    bind slash = 0.0
+    bind k = str_len(path) - 1.0
+    while k >= 0.0 && slash == 0.0 {
+        if str_slice(path, k, 1.0) == "/" { bind slash = k + 1.0 }
+        bind k = k - 1.0
+    }
+    bind dir = str_slice(path, 0.0, slash)
+    if dir == "" { bind dir = "/" }
+    return url_clean(url_strip_fragment(scheme + "://" + host + url_normalize_path(dir + h)))
+}
+
+# Private browsing: drop the query parameters that only exist to follow people between sites.
+fn url_is_tracker_param(name) {
+    bind n = str_lower(name)
+    if str_starts_with(n, "utm_") { return true }
+    return str_find(" fbclid gclid gclsrc dclid msclkid mc_cid mc_eid yclid igshid _hsenc _hsmi mkt_tok oly_anon_id oly_enc_id vero_id wickedid twclid ttclid li_fat_id s_cid ", " " + n + " ") >= 0.0
+}
+
+fn url_clean(u) {
+    bind qi = str_find(u, "?")
+    if qi < 0.0 { return u }
+    bind base = str_slice(u, 0.0, qi)
+    bind parts = str_split(str_slice(u, qi + 1.0, str_len(u)), "&")
+    bind keep = ""
+    bind k = 0.0
+    bind p = ""
+    bind eq = 0.0
+    while k < len(parts) {
+        bind p = list_get(parts, k)
+        bind eq = str_find(p, "=")
+        if p != "" && !url_is_tracker_param(sel(eq >= 0.0, str_slice(p, 0.0, max(0.0, eq)), p)) {
+            bind keep = keep + sel(keep == "", "", "&") + p
+        }
+        bind k = k + 1.0
+    }
+    if keep == "" { return base }
+    return base + "?" + keep
+}
+
+# percent-encoding for form fields (application/x-www-form-urlencoded)
+fn url_encode(s) {
+    bind safe = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_.~"
+    bind ascii = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~"
+    bind hex = "0123456789ABCDEF"
+    bind out = ""
+    bind k = 0.0
+    bind ch = ""
+    bind code = 0.0
+    while k < str_len(s) {
+        bind ch = str_slice(s, k, 1.0)
+        if str_find(safe, ch) >= 0.0 {
+            bind out = out + ch
+        } else if ch == " " {
+            bind out = out + "+"
+        } else if ch == "\n" {
+            bind out = out + "%0A"
+        } else {
+            bind code = str_find(ascii, ch)
+            if code >= 0.0 {
+                bind code = code + 32.0
+                bind out = out + "%" + str_slice(hex, floor(code / 16.0), 1.0) + str_slice(hex, code % 16.0, 1.0)
+            } else if ch != "\r" {
+                bind out = out + ch
+            }
+        }
+        bind k = k + 1.0
+    }
+    return out
+}
+
+# What the address field means: a URL, a host, or a search.
+fn url_from_input(t) {
+    bind s = str_trim(t)
+    if s == "" { return "" }
+    if str_starts_with(s, "about:") || str_starts_with(s, "file:") { return s }
+    if str_find(s, "://") >= 0.0 { return url_clean(s) }
+    if str_find(s, " ") < 0.0 && (str_find(s, ".") >= 0.0 || str_starts_with(s, "localhost")) { return url_clean("https://" + s) }
+    return "https://lite.duckduckgo.com/lite/?q=" + url_encode(s)
+}
+
+# ── fetching ──
+
+fn error_page(url, why) {
+    return "<html><body><h1>Horizon could not open this page</h1><p><b>" + url + "</b></p><p>" + why + "</p><p>Check the address, or the network (the desktop's tray shows the address LingOS has; the Wi-Fi window joins a network).</p><p><a href=\"about:home\">Back to the start page</a></p></body></html>"
+}
+
+# ── YouTube ──
+# A watch page is an app that only YouTube's own player scripts can run, and its streams are
+# handed out only to that player. Horizon shows what the page says about the video instead.
+
+# a JSON string value after `"key":"` in s ("" when absent), its escapes undone
+fn yt_field(s, key) {
+    bind p = str_find(s, "\"" + key + "\":\"")
+    if p < 0.0 { return "" }
+    bind rest = str_slice(s, p + str_len(key) + 4.0, min(str_len(s) - p - str_len(key) - 4.0, 20000.0))
+    # the value ends at the first quote not escaped
+    bind parts = str_split(rest, "\"")
+    bind out = ""
+    bind k = 0.0
+    bind piece = ""
+    bind done = false
+    while k < len(parts) && !done {
+        bind piece = list_get(parts, k)
+        bind out = out + piece
+        if str_ends_with(piece, "\\") && !str_ends_with(piece, "\\\\") {
+            bind out = str_slice(out, 0.0, str_len(out) - 1.0) + "\""
+        } else {
+            bind done = true
+        }
+        bind k = k + 1.0
+    }
+    bind out = str_replace(out, "\\n", "\n")
+    bind out = str_replace(out, "\\u0026", "&")
+    bind out = str_replace(out, "\\u003c", "<")
+    bind out = str_replace(out, "\\u003e", ">")
+    bind out = str_replace(out, "\\/", "/")
+    bind out = str_replace(out, "\\\\", "\\")
+    return out
+}
+
+fn html_text(t) { return str_replace(str_replace(str_replace(t, "&", "&amp;"), "<", "&lt;"), ">", "&gt;") }
+
+fn yt_page(src, url) {
+    bind vd = str_find(src, "\"videoDetails\":{")
+    if vd < 0.0 { return src }
+    bind det = str_slice(src, vd, min(30000.0, str_len(src) - vd))
+    bind id = yt_field(det, "videoId")
+    bind title = yt_field(det, "title")
+    bind author = yt_field(det, "author")
+    bind secs = to_number(yt_field(det, "lengthSeconds"))
+    bind desc = yt_field(det, "shortDescription")
+    if title == "" { return src }
+    # the owner block, the view count and the date (from ytInitialData)
+    bind ow = str_find(src, "\"videoOwnerRenderer\":{")
+    bind owner = sel(ow >= 0.0, str_slice(src, ow, min(6000.0, str_len(src) - ow)), "")
+    bind avatar = yt_field(owner, "url")
+    bind subs = ""
+    bind sc = str_find(owner, "\"subscriberCountText\":")
+    if sc >= 0.0 { bind subs = yt_field(str_slice(owner, sc, 600.0), "simpleText") }
+    bind views = ""
+    bind vc = str_find(src, "\"videoViewCountRenderer\":{")
+    if vc >= 0.0 { bind views = yt_field(str_slice(src, vc, 1500.0), "simpleText") }
+    if views == "" { bind views = yt_field(det, "viewCount") + " views" }
+    bind date = ""
+    bind dt = str_find(src, "\"dateText\":{")
+    if dt >= 0.0 { bind date = yt_field(str_slice(src, dt, 400.0), "simpleText") }
+    bind out = "<!DOCTYPE html><html><head><title>" + html_text(title) + " - YouTube</title><style>"
+    bind out = out + "body{margin:0;font-family:Roboto,Arial,sans-serif;background:#fff;color:#0f0f0f}a{color:inherit;text-decoration:none}"
+    bind out = out + ".top{height:56px;display:flex;align-items:center;gap:16px;padding:0 16px}.burger{width:24px;height:24px}"
+    bind out = out + ".logo{display:flex;align-items:center;gap:2px;font-weight:700;font-size:19px;letter-spacing:-1px}"
+    bind out = out + ".search{flex:1;display:flex;justify-content:center}.search .box{width:100%;max-width:540px;height:38px;border:1px solid #c6c6c6;border-radius:40px 0 0 40px;padding:0 16px;color:#888;font-size:16px;line-height:38px;box-sizing:border-box}"
+    bind out = out + ".search .go{width:64px;height:38px;border:1px solid #d3d3d3;border-left:0;border-radius:0 40px 40px 0;background:#f8f8f8;box-sizing:border-box}"
+    bind out = out + ".signin{border:1px solid #e5e5e5;border-radius:18px;padding:0 14px;height:34px;line-height:34px;color:#065fd4;font-weight:500;font-size:14px}"
+    bind out = out + ".page{display:flex;gap:24px;padding:24px 24px 0 24px}.main{flex:1;min-width:0}.side{width:402px;flex:none}"
+    bind out = out + ".player{position:relative;aspect-ratio:16/9;background:#000;border-radius:12px;overflow:hidden}.player .poster{width:100%;height:100%;object-fit:cover;display:block}"
+    bind out = out + ".play{position:absolute;left:50%;top:50%;margin:-24px 0 0 -34px}.bar{position:absolute;left:0;right:0;bottom:0;height:56px;background:linear-gradient(transparent,rgba(0,0,0,.6))}"
+    bind out = out + ".track{position:absolute;left:12px;right:12px;bottom:46px;height:3px;background:rgba(255,255,255,.35)}.time{position:absolute;left:56px;bottom:14px;color:#fff;font-size:13px}"
+    bind out = out + ".pbtn{position:absolute;left:16px;bottom:14px}h1{font-size:20px;line-height:28px;font-weight:600;margin:12px 0 0}"
+    bind out = out + ".owner{display:flex;align-items:center;gap:12px;margin-top:12px}.owner img{width:40px;height:40px;border-radius:50%}.owner .n{font-weight:500;font-size:16px}.owner .s{font-size:12px;color:#606060}"
+    bind out = out + ".sub{background:#0f0f0f;color:#fff;border-radius:18px;padding:0 16px;height:36px;line-height:36px;font-weight:500;font-size:14px;margin-left:12px}"
+    bind out = out + ".acts{margin-left:auto;display:flex;gap:8px}.pill{background:#f2f2f2;border-radius:18px;padding:0 16px;height:36px;line-height:36px;font-size:14px;font-weight:500}"
+    bind out = out + ".desc{background:#f2f2f2;border-radius:12px;padding:12px;margin-top:12px;font-size:14px;line-height:20px}.desc b{font-weight:500}.desc pre{white-space:pre-wrap;font-family:inherit;margin:4px 0 0}"
+    bind out = out + ".note{font-size:12px;color:#606060;margin-top:8px}.item{display:flex;gap:8px;margin-bottom:8px}.thumb{position:relative;flex:none}"
+    bind out = out + ".thumb img{width:168px;height:94px;border-radius:8px;object-fit:cover;display:block}.dur{position:absolute;right:4px;bottom:4px;background:rgba(0,0,0,.8);color:#fff;font-size:12px;font-weight:500;padding:1px 4px;border-radius:4px}"
+    bind out = out + ".it{font-size:14px;font-weight:500;line-height:20px;max-height:40px;overflow:hidden}.ic{font-size:12px;color:#606060;line-height:18px;margin-top:4px}" + ya_header_css() + "</style></head><body>"
+    # the YouTube app's own search header (the one search box)
+    bind out = out + ya_header("")
+    # the player: the video's picture with the player's button and bar
+    bind out = out + "<div class=\"page\"><div class=\"main\"><div class=\"player\"><video class=\"poster\" src=\"https://www.youtube.com/watch?v=" + id + "\" poster=\"" + p_yt_poster(id) + "\"></video>"
+    bind out = out + "</div>"
+    bind out = out + "<h1>" + html_text(title) + "</h1>"
+    bind out = out + ya_dl_bar(id, title)
+    bind out = out + "<div class=\"owner\">" + sel(avatar != "", "<img src=\"" + avatar + "\" alt=\"\">", "") + "<div><div class=\"n\">" + html_text(author) + "</div><div class=\"s\">" + html_text(subs) + "</div></div><div class=\"sub\">Subscribe</div>"
+    bind out = out + "<div class=\"acts\"><div class=\"pill\">Like</div><div class=\"pill\">Share</div></div></div>"
+    bind out = out + "<div class=\"desc\"><b>" + html_text(views) + sel(date != "", " &nbsp;" + html_text(date), "") + "</b>"
+    if desc != "" { bind out = out + "<pre>" + html_text(desc) + "</pre>" }
+    bind out = out + "</div><p class=\"note\">Click the picture to play. " + html_text(sel(p_is_os(), p_yt_note(), "Horizon fetches the video with yt-dlp (it needs yt-dlp, and ffmpeg for 720p).")) + "</p></div>"
+    # up next
+    bind out = out + "<div class=\"side\">" + yt_related(src) + "</div></div></body></html>"
+    return out
+}
+
+# the "up next" list: thumbnail, length, title and channel of each lockup in ytInitialData
+fn yt_related(src) {
+    bind out = ""
+    bind at = 0.0
+    bind n = 0.0
+    bind p = 0.0
+    bind blk = ""
+    bind vid = ""
+    bind t = ""
+    bind ch = ""
+    bind dur = ""
+    bind q = 0.0
+    while n < 20.0 && at < str_len(src) {
+        bind p = str_find(str_slice(src, at, str_len(src) - at), "\"lockupViewModel\":{\"contentImage\"")
+        if p < 0.0 {
+            bind at = str_len(src)
+        } else {
+            bind at = at + p + 30.0
+            bind blk = str_slice(src, at, 7000.0)
+            bind vid = yt_field(blk, "contentId")
+            bind q = str_find(blk, "\"lockupMetadataViewModel\":{\"title\":{")
+            bind t = sel(q >= 0.0, yt_field(str_slice(blk, q, 1200.0), "content"), "")
+            bind q = str_find(blk, "\"metadataParts\":[")
+            bind ch = sel(q >= 0.0, yt_field(str_slice(blk, q, 600.0), "content"), "")
+            bind q = str_find(blk, "\"thumbnailBadgeViewModel\":{")
+            bind dur = sel(q >= 0.0, yt_field(str_slice(blk, q, 300.0), "text"), "")
+            if vid != "" && t != "" {
+                bind out = out + "<a class=\"item\" href=\"https://www.youtube.com/watch?v=" + vid + "\"><div class=\"thumb\"><img src=\"https://i.ytimg.com/vi/" + vid + "/mqdefault.jpg\" alt=\"\">" + sel(dur != "", "<span class=\"dur\">" + html_text(dur) + "</span>", "") + "</div><div><div class=\"it\">" + html_text(t) + "</div><div class=\"ic\">" + html_text(ch) + "</div></div></a>"
+                bind n = n + 1.0
+            }
+        }
+    }
+    return out
+}
+
+fn home_page() {
+    bind t = read_file("assets/home.html")
+    if t == "" { bind t = read_file("../assets/home.html") }
+    if t == "" { bind t = "<html><body><h1>Horizon</h1><p>A private web browser written in Ling.</p><!--apps--><p><a href=\"https://ling-lang.org\">ling-lang.org</a> - <a href=\"https://example.com\">example.com</a></p></body></html>" }
+    return str_replace(t, "<!--apps-->", apps_tiles())
+}
+
+# What a form sent to about:echo (the test pages submit there).
+fn echo_page(url) {
+    bind qi = str_find(url, "?")
+    bind q = sel(qi >= 0.0, str_slice(url, qi + 1.0, str_len(url)), "")
+    bind rows = ""
+    bind parts = str_split(q, "&")
+    bind k = 0.0
+    while k < len(parts) {
+        if list_get(parts, k) != "" { bind rows = rows + "<li>" + str_replace(str_replace(list_get(parts, k), "<", "&lt;"), "=", " = ") + "</li>" }
+        bind k = k + 1.0
+    }
+    bind body = st_get("post_body", "")
+    if body != "" { bind rows = rows + "<li>POST body: " + str_replace(body, "<", "&lt;") + "</li>" }
+    return "<html><head><title>Form sent</title></head><body><h1>Form sent</h1><ul>" + rows + "</ul><p><a href=\"about:home\">Start page</a></p></body></html>"
+}
+
+# GET (or POST with `body`) with up to 10 redirects; sets fetch_status and fetch_url (the final address).
+fn fetch(url, body) {
+    bind u = url
+    bind hops = 0.0
+    bind src = ""
+    bind code = 0.0
+    bind loc = ""
+    bind again = true
+    bind post = body != ""
+    while again {
+        # the site this address is on: the first-party cookies of that site are the only ones in play
+        p_cookie_site(u)
+        if post { bind src = p_nav_post(u, body) } else { bind src = p_nav_get(u) }
+        bind code = p_http_status()
+        bind again = false
+        if code == 301.0 || code == 302.0 || code == 303.0 || code == 307.0 || code == 308.0 {
+            bind loc = p_header("location")
+            if loc != "" && hops < 10.0 {
+                bind u = url_resolve(u, loc)
+                bind hops = hops + 1.0
+                bind again = true
+                # a redirected POST becomes a GET (what browsers do for 301 / 302 / 303)
+                if code != 307.0 && code != 308.0 { bind post = false }
+            }
+        }
+    }
+    st_set("fetch_status", code)
+    st_set("fetch_url", u)
+    st_set("fetch_cf", sel(cf_challenged(code, src), 1.0, 0.0))
+    return src
+}
+
+# ── Cloudflare's bot check ──
+# Sites behind Cloudflare's "managed challenge" (claude.ai, many others) answer every request --
+# the page and its /api alike -- with 403 + `cf-mitigated: challenge` and a "Just a moment..."
+# page until the browser has run Cloudflare's check and holds a cf_clearance cookie. The check is
+# ~200 KB of obfuscated script (a VM that fingerprints canvas, WebGL, timing, the TLS handshake)
+# plus a Turnstile frame from challenges.cloudflare.com. Horizon's sandbox can't run it, and Horizon
+# won't pretend to be another browser to slip past it -- so it says so plainly instead of a blank page.
+
+fn cf_challenged(code, src) {
+    if str_lower(str_trim(p_header("cf-mitigated"))) == "challenge" { return true }
+    if code != 403.0 && code != 429.0 && code != 503.0 { return false }
+    bind head = str_slice(src, 0.0, min(str_len(src), 30000.0))
+    return str_find(head, "window._cf_chl_opt") >= 0.0 || str_find(head, "/cdn-cgi/challenge-platform/") >= 0.0
+}
+
+fn cf_block_page(url) {
+    bind host = url_host(url)
+    bind out = "<html><head><title>" + html_text(host) + " - bot check</title></head><body>"
+    bind out = out + "<h1>" + html_text(host) + " is behind Cloudflare's bot check</h1>"
+    bind out = out + "<p><b>" + html_text(url) + "</b></p>"
+    bind out = out + "<p>The site answered <b>403</b> with <code>cf-mitigated: challenge</code>: Cloudflare shows a \"Just a moment...\" page and lets nothing through - not the page, not its sign-in API - until the browser has passed its check and holds a <code>cf_clearance</code> cookie.</p>"
+    bind out = out + "<h2>Why Horizon can't pass it</h2><ul>"
+    bind out = out + "<li>The check is about 200 KB of obfuscated script (a small virtual machine) from Cloudflare that measures the browser - canvas and WebGL drawing, timers, the TLS handshake - and often opens a Turnstile \"verify you are human\" frame from challenges.cloudflare.com. Horizon's script sandbox does not run scripts that large or frames from other sites.</li>"
+    bind out = out + "<li>Cloudflare also scores the connection itself; LingOS's own TLS stack does not look like Chrome or Firefox, so the site challenges it every time.</li>"
+    bind out = out + "<li>Horizon will not fake another browser's fingerprint to get past a site's security check.</li></ul>"
+    if str_ends_with(host, "claude.ai") {
+        bind out = out + "<h2>claude.ai</h2><p>Past the check, claude.ai is a large React application (several megabytes of modern JavaScript) that signs in through its own API with an emailed code or Google. Google's sign-in refuses browsers it does not recognise. Sign in to Claude on another device's browser or the Claude apps for now.</p>"
+    }
+    bind out = out + "<p><a href=\"" + html_text(url) + "\">Try again</a> - <a href=\"about:home\">Back to the start page</a></p></body></html>"
+    return out
+}
+
+# claude.ai's sign-in page (/login, /magic-link): the server draws the whole form, so Horizon shows it;
+# what its buttons do lives in a 115 KB ES module from assets-proxy.anthropic.com, and both the
+# emailed-code request (/api/auth/send_magic_link) and its check (/api/auth/verify_magic_link)
+# carry a client attestation from an invisible hCaptcha -- neither runs in Horizon's sandbox, and
+# Google's sign-in refuses browsers it doesn't recognise. A note at the top says so.
+fn claude_signin_url(u) {
+    bind h = url_host(u)
+    if h != "claude.ai" && h != "www.claude.ai" { return false }
+    bind p = str_find(u, "claude.ai/")
+    if p < 0.0 { return false }
+    bind path = str_slice(u, p + 9.0, str_len(u))
+    return str_starts_with(path, "/login") || str_starts_with(path, "/magic-link")
+}
+
+fn claude_signin_note(src) {
+    bind lo = str_lower(str_slice(src, 0.0, min(str_len(src), 400000.0)))
+    bind b = str_find(lo, "<body")
+    if b < 0.0 { return src }
+    bind e = str_find(str_slice(lo, b, str_len(lo) - b), ">")
+    if e < 0.0 { return src }
+    bind at = b + e + 1.0
+    bind note = "<div style=\"position:relative;z-index:50;margin:0;padding:10px 16px;background:#3b2f1e;color:#f5e6c8;font:14px/1.45 sans-serif;border-bottom:1px solid #7a5c2e\"><b>Horizon:</b> this is claude.ai's real sign-in page, but signing in does not work here yet. "
+    bind note = note + "Its buttons are driven by Claude's sign-in script (a JavaScript module), and the request for the emailed code carries an invisible hCaptcha check; Horizon's script sandbox runs neither yet. "
+    bind note = note + "\"Continue with Google\" opens Google's sign-in, which turns away browsers it does not recognise. Sign in on another device for now.</div>"
+    return str_slice(src, 0.0, at) + note + str_slice(src, at, str_len(src) - at)
+}
+
+fn status_words(code) {
+    if code == 0.0 { return "no response (DNS, connection or TLS failed)" }
+    if code == 404.0 { return "404: not found" }
+    if code == 403.0 { return "403: forbidden" }
+    if code == 500.0 || code == 502.0 || code == 503.0 { return num_str(code) + ": the server failed" }
+    return num_str(code)
+}
+
+# ── pages ──
+
+fn set_status(s) { st_set("status", s) }
+
+fn draw_loading(url) {
+    bind w = get_width()
+    bind h = get_height()
+    st_set("loading_url", url)
+    draw_frame(w, h, 0.0 - 1.0, 0.0 - 1.0)
+    set_status("loading " + url + " ...")
+    draw_status(w, h)
+    present()
+    # loading_url stays set while the fetch streams on its green thread --
+    # fetch_tick animates against it; load_post clears it once the body is in
+    return 0.0
+}
+
+# One turn of waiting on a background page fetch (called by the platform's
+# p_job_wait): for a top-level navigation, redraw the frame so the loading
+# line animates; for a sub-resource (stylesheet, script) just sleep -- either
+# way present()/sleep give every other green thread its turn.
+fn fetch_tick() {
+    # On the PC the fetch is synchronous (no job loop): just yield.
+    if !p_is_os() {
+        sleep(0.02)
+        return 0.0
+    }
+    # On LingOS every http job streams on a green thread while we spin here.
+    # Repaint a live "loading" line EVERY turn -- for a top-level navigation and
+    # for a sub-resource (a page's stylesheet / script) alike. The old code only
+    # drew for the top-level fetch and otherwise slept, so a slow sub-resource
+    # fetch (e.g. a stylesheet over Wi-Fi) froze the whole desktop on the last
+    # frame with no cursor movement until it finished.
+    bind url = st_get("loading_url", "")
+    bind w = get_width()
+    bind h = get_height()
+    draw_frame(w, h, 0.0 - 1.0, 0.0 - 1.0)
+    bind dots = floor(p_now() * 3.0) % 4.0
+    set_status(sel(url != "", "loading " + url, "loading page resources") + " " + str_slice("....", 0.0, dots + 1.0))
+    draw_status(w, h)
+    present()
+    return 0.0
+}
+
+# Load `url` (absolute, about: or file:), lay it out for the window, record history.
+# `body` non-empty = a POST of that form body.
+fn load_post(url, record, body) {
+    if url == "" { return 0.0 }
+    # a Short opens as its watch page (the YouTube app's player and Download buttons)
+    if str_find(url, "youtube.com/shorts/") >= 0.0 && app_on("youtube") && str_len(yt_id_of(url)) == 11.0 {
+        return load_post("https://www.youtube.com/watch?v=" + yt_id_of(url), record, body)
+    }
+    bind w = get_width()
+    if st_get("dump", "") == "" { draw_loading(url) }
+    bind src = ""
+    bind final = url
+    st_set("post_body", body)
+    if url == "about:home" || url == "about:blank" || url == "about:" {
+        bind src = sel(url == "about:blank", "<html><body></body></html>", home_page())
+        st_set("fetch_status", 200.0)
+    } else if str_starts_with(url, "about:echo") {
+        bind src = echo_page(url)
+        st_set("fetch_status", 200.0)
+    } else if kc_owns(url) {
+        bind src = kc_route(url)
+        bind final = "about:keychain"
+        st_set("fetch_status", 200.0)
+    } else if str_starts_with(url, "about:vault") {
+        if url != "about:vault" { vault_nav(url) }
+        bind src = vault_page()
+        st_set("fetch_status", 200.0)
+    } else if app_owns(url) {
+        # Horizon's apps (apps.ling): about:discord, about:youtube, about:apps and the services' sites
+        bind src = app_route(url)
+        bind final = st_get("app_final", url)
+        st_set("fetch_status", 200.0)
+    } else if str_starts_with(url, "file:") {
+        bind path = str_replace(str_slice(url, 5.0, str_len(url)), "///", "")
+        if str_starts_with(path, "//") { bind path = str_slice(path, 2.0, str_len(path)) }
+        bind qi = str_find(path, "?")
+        if qi >= 0.0 { bind path = str_slice(path, 0.0, qi) }
+        bind src = sel(file_exists(path), read_file(path), "")
+        st_set("fetch_status", sel(src == "", 404.0, 200.0))
+        if src == "" { bind src = error_page(url, "no such file") }
+    } else {
+        bind src = fetch(url, body)
+        bind final = st_get("fetch_url", url)
+        if str_find(final, "youtube.com/watch") >= 0.0 && src != "" && app_on("youtube") {
+            ya_note_watch(src, final)
+            bind src = yt_page(src, final)
+        }
+        bind code = st_get("fetch_status", 0.0)
+        if st_get("fetch_cf", 0.0) > 0.5 {
+            bind src = cf_block_page(final)
+        } else if code == 0.0 || src == "" {
+            bind src = error_page(url, status_words(code))
+        } else if code >= 400.0 && str_find(str_lower(src), "<body") < 0.0 {
+            bind src = error_page(url, status_words(code))
+        } else if code == 200.0 && claude_signin_url(final) {
+            bind src = claude_signin_note(src)
+        }
+    }
+    show_page(src, final, record)
+    apps_after_show()
+    return 0.0
+}
+
+# the first <base> element (in the head), or -1
+fn page_base_node() {
+    bind n = min(n_count(), 400.0)
+    bind k = 0.0
+    while k < n {
+        if n_tag(k) == "base" { return k }
+        if n_tag(k) == "body" { return 0.0 - 1.0 }
+        bind k = k + 1.0
+    }
+    return 0.0 - 1.0
+}
+
+# Parse, run, style and lay out `src` as the page at `final` (`record`: add it to the history).
+# Switching tabs shows a tab's kept source again through here, with no fetch.
+fn show_page(src, final, record) {
+    bind w = get_width()
+    st_set("loading_url", "")
+    st_set("page_src", src)
+    bind t0 = p_now()
+    page_media_reset()
+    bind low = str_lower(str_slice(src, 0.0, min(str_len(src), 20000.0)))
+    st_set("h_meta_dark", sel(str_find(low, "name=\"color-scheme\" content=\"dark\"") >= 0.0 || str_find(low, "name=\"color-scheme\" content=\"only dark") >= 0.0, 1.0, 0.0))
+    js_reset()
+    h_parse(src)
+    st_set("url", final)
+    st_set("base_url", "")
+    bind bn = page_base_node()
+    if bn >= 0.0 && h_attr(bn, "href") != "" { st_set("base_url", url_resolve(final, h_decode(h_attr(bn, "href")))) }
+    st_set("title", st_get("h_title", ""))
+    st_set("scroll", 0.0)
+    st_set("hover", 0.0 - 1.0)
+    st_set("ffocus", 0.0 - 1.0)
+    # the page's scripts run once the tree is built, before the first layout (so what they write shows)
+    bind t1 = p_now()
+    js_run_page()
+    bind js_ms = floor((p_now() - t1) * 1000.0)
+    bind t2 = p_now()
+    restyle()
+    bind t3 = p_now()
+    relayout(w)
+    st_set("t_parse", floor((t1 - t0) * 1000.0))
+    st_set("t_js", js_ms)
+    st_set("t_style", floor((t3 - t2) * 1000.0))
+    st_set("t_layout", floor((p_now() - t3) * 1000.0))
+    if record {
+        bind hist = st_get("history", [])
+        bind hi = st_get("hist_i", 0.0 - 1.0)
+        # drop the forward entries
+        bind keep = []
+        bind k = 0.0
+        while k <= hi && k < len(hist) {
+            bind keep = list_push(keep, list_get(hist, k))
+            bind k = k + 1.0
+        }
+        bind keep = list_push(keep, final)
+        st_set("history", keep)
+        st_set("hist_i", len(keep) - 1.0)
+    }
+    if st_get("bar_focus", 0.0) < 0.5 { p_text_set(final) }
+    bind code = st_get("fetch_status", 0.0)
+    bind js = ""
+    if st_get("js_scripts", 0.0) > 0.0 { bind js = ", " + num_str(st_get("js_scripts", 0.0)) + " scripts sandboxed (" + num_str(js_ms) + " ms)" + sel(st_get("js_failed", 0.0) > 0.0, ", " + num_str(st_get("js_failed", 0.0)) + " skipped", "") }
+    set_status(sel(code == 200.0, "", status_words(code) + " - ") + num_str(st_get("d_count", 0.0)) + " items, " + num_str(st_get("l_count", 0.0)) + " links, " + num_str(floor((p_now() - t0) * 1000.0)) + " ms" + js)
+    return 0.0
+}
+
+fn load(url, record) { return load_post(url, record, "") }
+
+# ── tabs ──
+# One page is live at a time (the st keys the layout code reads); every other tab keeps its address,
+# title, history, scroll position and page source in a slot "tb<i>_...". Switching puts a slot back
+# on screen from the kept source (no fetch), so a tab you left comes back at once, scrolled where it was.
+
+fn TAB_MAX() { return 12.0 }
+fn tab_n() { return st_get("tab_n", 1.0) }
+fn tab_cur() { return st_get("tab_cur", 0.0) }
+fn tk(i, k) { return "tb" + num_str(i) + "_" + k }
+
+fn tab_save() {
+    bind i = tab_cur()
+    st_set(tk(i, "url"), st_get("url", ""))
+    st_set(tk(i, "title"), st_get("title", ""))
+    st_set(tk(i, "hist"), st_get("history", []))
+    st_set(tk(i, "hi"), st_get("hist_i", 0.0 - 1.0))
+    st_set(tk(i, "scroll"), st_get("scroll", 0.0))
+    st_set(tk(i, "src"), st_get("page_src", ""))
+    st_set(tk(i, "code"), st_get("fetch_status", 200.0))
+    return 0.0
+}
+
+fn tab_copy(a, b) {
+    st_set(tk(b, "url"), st_get(tk(a, "url"), ""))
+    st_set(tk(b, "title"), st_get(tk(a, "title"), ""))
+    st_set(tk(b, "hist"), st_get(tk(a, "hist"), []))
+    st_set(tk(b, "hi"), st_get(tk(a, "hi"), 0.0 - 1.0))
+    st_set(tk(b, "scroll"), st_get(tk(a, "scroll"), 0.0))
+    st_set(tk(b, "src"), st_get(tk(a, "src"), ""))
+    st_set(tk(b, "code"), st_get(tk(a, "code"), 200.0))
+    return 0.0
+}
+
+fn tab_clear(i) {
+    st_set(tk(i, "url"), "")
+    st_set(tk(i, "title"), "")
+    st_set(tk(i, "hist"), [])
+    st_set(tk(i, "hi"), 0.0 - 1.0)
+    st_set(tk(i, "scroll"), 0.0)
+    st_set(tk(i, "src"), "")
+    st_set(tk(i, "code"), 200.0)
+    return 0.0
+}
+
+# Slot `i` onto the screen.
+fn tab_show(i) {
+    st_set("history", st_get(tk(i, "hist"), []))
+    st_set("hist_i", st_get(tk(i, "hi"), 0.0 - 1.0))
+    st_set("bar_focus", 0.0)
+    st_set("ffocus", 0.0 - 1.0)
+    bind u = st_get(tk(i, "url"), "")
+    bind src = st_get(tk(i, "src"), "")
+    if u == "" || src == "" {
+        load(sel(u == "", "about:home", u), u == "")
+        return 0.0
+    }
+    st_set("fetch_status", st_get(tk(i, "code"), 200.0))
+    show_page(src, u, false)
+    bind room = st_get("page_h", 0.0) - page_h(get_height())
+    st_set("scroll", max(0.0, min(st_get(tk(i, "scroll"), 0.0), room)))
+    return 0.0
+}
+
+fn tab_switch(j) {
+    if j < 0.0 || j >= tab_n() || j == tab_cur() { return 0.0 }
+    tab_save()
+    st_set("tab_cur", j)
+    tab_show(j)
+    return 0.0
+}
+
+# A new tab (the start page, or `url`); with no address given, the address bar is ready to type in.
+fn tab_new(url) {
+    bind n = tab_n()
+    if n >= TAB_MAX() {
+        set_status("that is enough tabs (" + num_str(TAB_MAX()) + ") - close one first")
+        return 0.0
+    }
+    tab_save()
+    tab_clear(n)
+    st_set("tab_n", n + 1.0)
+    st_set("tab_cur", n)
+    st_set("history", [])
+    st_set("hist_i", 0.0 - 1.0)
+    load(sel(url == "", "about:home", url), true)
+    if url == "" { focus_bar() }
+    return 0.0
+}
+
+fn tab_close(i) {
+    bind n = tab_n()
+    if i < 0.0 || i >= n { return 0.0 }
+    if n < 1.5 {
+        # the last tab: a fresh start page instead
+        tab_clear(0.0)
+        st_set("history", [])
+        st_set("hist_i", 0.0 - 1.0)
+        load("about:home", true)
+        return 0.0
+    }
+    bind cur = tab_cur()
+    if i != cur { tab_save() }
+    bind j = i
+    while j < n - 1.0 {
+        tab_copy(j + 1.0, j)
+        bind j = j + 1.0
+    }
+    tab_clear(n - 1.0)
+    st_set("tab_n", n - 1.0)
+    if i < cur {
+        st_set("tab_cur", cur - 1.0)
+    } else if i == cur {
+        # the open page was the one closed: the neighbour takes its place
+        bind nc = min(cur, n - 2.0)
+        st_set("tab_cur", nc)
+        tab_show(nc)
+    }
+    return 0.0
+}
+
+fn tab_step(d) {
+    bind n = tab_n()
+    if n < 1.5 { return 0.0 }
+    bind j = tab_cur() + d
+    if j < 0.0 { bind j = n - 1.0 }
+    if j >= n { bind j = 0.0 }
+    tab_switch(j)
+    return 0.0
+}
+
+# What the tab's label says: its title, else the site, else "New tab".
+fn tab_label(i) {
+    bind cur = i == tab_cur()
+    bind u = sel(cur, st_get("url", ""), st_get(tk(i, "url"), ""))
+    if cur && st_get("loading_url", "") != "" {
+        bind lu = st_get("loading_url", "")
+        return "Loading " + sel(url_host(lu) == "", lu, url_host(lu))
+    }
+    bind t = sel(cur, st_get("title", ""), st_get(tk(i, "title"), ""))
+    if t != "" { return t }
+    if u == "" || u == "about:home" || u == "about:blank" { return "New tab" }
+    if url_host(u) != "" { return url_host(u) }
+    return u
+}
+
+fn tab_w(w) { return min(220.0, floor((w - 16.0 - 34.0) / tab_n())) }
+
+fn draw_tabs(w, mx, my) {
+    px_rect(0.0, 0.0, w, TAB_H(), C_DEEP())
+    px_rect(0.0, TAB_H() - 1.0, w, 1.0, C_LINE())
+    bind n = tab_n()
+    bind tw = tab_w(w)
+    bind i = 0.0
+    while i < n {
+        bind x = 8.0 + i * tw
+        bind act = i == tab_cur()
+        bind hot = inside(mx, my, x, 3.0, tw - 2.0, TAB_H() - 3.0)
+        px_rect(x, 3.0, tw - 2.0, TAB_H() - 3.0, sel(act, C_BG(), C_DEEP()))
+        if act {
+            px_rect(x, 3.0, tw - 2.0, 2.0, ds_col("call"))
+            # the active tab runs into the toolbar below it
+            px_rect(x, TAB_H() - 1.0, tw - 2.0, 1.0, C_BG())
+        } else if hot {
+            px_outline(x, 3.0, tw - 2.0, TAB_H() - 3.0, ds_col("ink"), 0.6)
+        }
+        bind showx = tw > 70.0
+        px_clip(x + 8.0, 3.0, tw - 2.0 - 12.0 - sel(showx, 20.0, 0.0), TAB_H() - 3.0)
+        ui_text(x + 8.0, 9.0, 13.0, sel(act, C_STRONG(), C_DIM()), tab_label(i))
+        px_unclip()
+        if showx {
+            bind hx = inside(mx, my, x + tw - 22.0, 3.0, 20.0, TAB_H() - 3.0)
+            ui_text(x + tw - 17.0, 9.0, 13.0, sel(hx, C_STRONG(), C_FAINT()), "x")
+        }
+        bind i = i + 1.0
+    }
+    if n < TAB_MAX() {
+        bind px = 8.0 + n * tw + 4.0
+        ui_text(px + 8.0, 7.0, 16.0, sel(inside(mx, my, px, 3.0, 26.0, TAB_H() - 3.0), C_STRONG(), C_DIM()), "+")
+    }
+    return 0.0
+}
+
+# a click in the tab strip
+fn tabs_click(mx, my, w) {
+    bind n = tab_n()
+    bind tw = tab_w(w)
+    bind ti = floor((mx - 8.0) / tw)
+    if mx >= 8.0 && ti >= 0.0 && ti < n {
+        if tw > 70.0 && inside(mx, my, 8.0 + ti * tw + tw - 22.0, 3.0, 20.0, TAB_H() - 3.0) { tab_close(ti) } else { tab_switch(ti) }
+    } else if inside(mx, my, 8.0 + n * tw + 4.0, 3.0, 26.0, TAB_H() - 3.0) {
+        tab_new("")
+    }
+    return 0.0
+}
+
+# The page's CSS again (scripts can change classes, styles and the tree; every node restyles).
+# The look: Horizon's dark reading look for pages without stylesheets (and its own pages);
+# the page's own look when it styles itself.
+fn restyle() {
+    bind css = st_get("h_css", "")
+    bind links = st_get("h_links", [])
+    # the sheets not fetched yet, all at once
+    bind want = []
+    bind wurl = []
+    bind k = 0.0
+    bind u = ""
+    while k < len(links) {
+        bind u = url_resolve(st_get("url", ""), list_get(links, k))
+        if (str_starts_with(u, "http://") || str_starts_with(u, "https://")) && st_get("sheet:" + u, "\t") == "\t" {
+            bind want = list_push(want, u)
+        }
+        bind k = k + 1.0
+    }
+    if len(want) > 1.0 {
+        bind bodies = p_http_get_all(want)
+        bind k = 0.0
+        bind body = ""
+        while k < len(want) && k < len(bodies) {
+            bind body = list_get(bodies, k)
+            if str_find(str_lower(str_slice(body, 0.0, min(str_len(body), 300.0))), "<html") >= 0.0 { bind body = "" }
+            if str_len(body) > 1500000.0 { bind body = str_slice(body, 0.0, 1500000.0) }
+            if body != "" { bind body = css_abs_urls(body, list_get(want, k)) }
+            st_set("sheet:" + list_get(want, k), body)
+            st_lpush("sheet_keys", "sheet:" + list_get(want, k))
+            bind k = k + 1.0
+        }
+    }
+    bind probe = css
+    bind k = 0.0
+    while k < len(links) {
+        bind probe = probe + p_fetch_sheet(list_get(links, k))
+        bind k = k + 1.0
+    }
+    bind styled = str_trim(probe) != ""
+    # Horizon prefers dark (prefers-color-scheme: dark, light-dark() picks dark), as a browser on
+    # a dark desktop does; a page's own stylesheet decides what that means for it. The browser's
+    # own defaults are dark for pages without stylesheets, Horizon's pages, and pages that say
+    # they have a dark scheme.
+    st_set("c_pref_dark", 1.0)
+    bind ownlook = !styled || str_starts_with(st_get("url", ""), "about:")
+    bind dark = ownlook || st_get("h_meta_dark", 0.0) > 0.5 || c_page_is_dark(probe)
+    st_set("c_dark", sel(dark, 1.0, 0.0))
+    st_set("pad", sel(ownlook, 12.0, 0.0))
+    bind w = st_get("layout_w", 0.0)
+    if w < 1.0 { bind w = sel(st_get("dump", "") != "", dump_w(), get_width()) }
+    if st_get("dump", "") != "" { bind w = dump_w() }
+    bind vw = w - 2.0 * PAD()
+    bind vh = sel(st_get("dump", "") != "", 600.0, page_h(get_height()))
+    st_set("c_vw", vw)
+    st_set("c_vh", vh)
+    st_set("ly_vh", vh)
+    # the rules are parsed again only when the sheet or the window's media changed
+    bind key = num_str(vw) + ":" + num_str(vh) + ":" + num_str(st_get("c_dark", 1.0)) + ":" + num_str(str_len(css)) + ":" + num_str(len(links))
+    if key != st_get("css_key", "") || css != st_get("css_src", "") {
+        c_reset()
+        st_set("c_rsize", 16.0)
+        if css != "" { c_add_sheet(css) }
+        st_set("css_key", key)
+        st_set("css_src", css)
+    }
+    c_invalidate()
+    st_set("styled_w", w)
+    return 0.0
+}
+
+fn relayout(win_w) {
+    # the display list changes: a selection in it is let go
+    sel_clear()
+    bind w = win_w
+    if st_get("dump", "") != "" { bind w = dump_w() }
+    # media queries depend on the width: a new width can mean new rules
+    if w != st_get("styled_w", 0.0) {
+        st_set("layout_w", w)
+        restyle()
+    }
+    bind cw = w - 2.0 * PAD()
+    st_set("page_h", ly_page(cw))
+    st_set("layout_w", w)
+    st_set("relaid_at", p_now())
+    return 0.0
+}
+
+# A stylesheet by address (a <link>, an @import): fetched once per page load, its url()s made
+# absolute against its own address.
+fn p_fetch_sheet(u_in) {
+    bind u = url_resolve(st_get("url", ""), u_in)
+    bind cached = st_get("sheet:" + u, "\t")
+    if cached != "\t" { return cached }
+    bind css = ""
+    if str_starts_with(u, "file:") {
+        bind path = str_replace(str_slice(u, 5.0, str_len(u)), "///", "")
+        if str_starts_with(path, "//") { bind path = str_slice(path, 2.0, str_len(path)) }
+        if file_exists(path) { bind css = read_file(path) }
+    } else if str_starts_with(u, "http://") || str_starts_with(u, "https://") {
+        bind css = p_http_get(u)
+        if p_http_status() >= 400.0 || str_find(str_lower(str_slice(css, 0.0, min(str_len(css), 300.0))), "<html") >= 0.0 { bind css = "" }
+    }
+    if str_len(css) > 1500000.0 { bind css = str_slice(css, 0.0, 1500000.0) }
+    if css != "" { bind css = css_abs_urls(css, u) }
+    st_set("sheet:" + u, css)
+    st_lpush("sheet_keys", "sheet:" + u)
+    return css
+}
+
+# url(x) in a sheet from `base`, made absolute
+fn css_abs_urls(css, base) {
+    bind parts = str_split(css, "url(")
+    if len(parts) < 2.0 { return css }
+    bind out = list_get(parts, 0.0)
+    bind k = 1.0
+    bind p = ""
+    bind e = 0.0
+    bind u = ""
+    bind q = ""
+    while k < len(parts) {
+        bind p = list_get(parts, k)
+        bind e = str_find(p, ")")
+        if e < 0.0 {
+            bind out = out + "url(" + p
+        } else {
+            bind u = str_trim(str_slice(p, 0.0, e))
+            bind q = ""
+            if str_starts_with(u, "\"") || str_starts_with(u, "'") {
+                bind q = str_slice(u, 0.0, 1.0)
+                bind u = str_slice(u, 1.0, str_len(u) - 2.0)
+            }
+            if u != "" && !str_starts_with(u, "data:") && !str_starts_with(u, "#") { bind u = url_resolve(base, u) }
+            bind out = out + "url(" + q + u + q + str_slice(p, e, str_len(p))
+        }
+        bind k = k + 1.0
+    }
+    return out
+}
+
+# a new page: the old one's pictures, sheets and videos are let go
+fn page_media_reset() {
+    # an app showing its own page again (a new message, someone talking) keeps the pictures
+    # and players it has: they are the same page with a little changed
+    if st_get("keep_media", 0.0) > 0.5 {
+        st_set("keep_media", 0.0)
+        st_set("idmap_n", 0.0 - 1.0)
+        st_set("css_key", "")
+        st_set("styled_w", 0.0)
+        return 0.0
+    }
+    image_fetch_cancel()
+    # fetches still running finish into orphans, freed when they land
+    bind n = st_llen("im_pending")
+    bind k = 0.0
+    while k < n {
+        st_lpush("im_orphans", st_get("imj:" + st_lget("im_pending", k), 0.0 - 1.0))
+        bind k = k + 1.0
+    }
+    st_lclear("im_pending")
+    bind n = st_llen("im_handles")
+    bind k = 0.0
+    while k < n {
+        image_free(st_lget("im_handles", k))
+        bind k = k + 1.0
+    }
+    st_lclear("im_handles")
+    bind n = st_llen("im_keys")
+    bind k = 0.0
+    bind u = ""
+    while k < n {
+        bind u = st_lget("im_keys", k)
+        st_del("imh:" + u)
+        st_del("imsz:" + u)
+        st_del("imj:" + u)
+        st_del(u)
+        bind k = k + 1.0
+    }
+    st_lclear("im_keys")
+    bind n = st_llen("sheet_keys")
+    bind k = 0.0
+    while k < n {
+        st_del(st_lget("sheet_keys", k))
+        bind k = k + 1.0
+    }
+    st_lclear("sheet_keys")
+    st_set("im_count", 0.0)
+    st_set("idmap_n", 0.0 - 1.0)
+    st_set("css_key", "")
+    st_set("styled_w", 0.0)
+    bind n = st_llen("vids")
+    bind k = 0.0
+    while k < n {
+        p_video_close(st_lget("vids", k))
+        bind k = k + 1.0
+    }
+    st_lclear("vids")
+    bind n = st_llen("vid_keys")
+    bind k = 0.0
+    while k < n {
+        st_del(st_lget("vid_keys", k))
+        bind k = k + 1.0
+    }
+    st_lclear("vid_keys")
+    return 0.0
+}
+
+# pictures that arrived since the last frame (the page is laid out again for their sizes)
+fn poll_images() {
+    bind n = st_llen("im_pending")
+    bind k = 0.0
+    bind u = ""
+    bind r = 0.0
+    bind keep = []
+    bind got = false
+    while k < n {
+        bind u = st_lget("im_pending", k)
+        bind r = image_job(st_get("imj:" + u, 0.0 - 1.0))
+        if r == 0.0 - 2.0 {
+            bind keep = list_push(keep, u)
+        } else {
+            st_set("imh:" + u, r)
+            if r >= 0.0 {
+                st_set("imsz:" + u, [image_width(r), image_height(r)])
+                st_lpush("im_handles", r)
+                bind got = true
+            }
+        }
+        bind k = k + 1.0
+    }
+    if n > 0.0 {
+        st_lclear("im_pending")
+        bind k = 0.0
+        while k < len(keep) {
+            st_lpush("im_pending", list_get(keep, k))
+            bind k = k + 1.0
+        }
+    }
+    if got { st_set("im_relayout", 1.0) }
+    # a previous page's late arrivals
+    bind n = st_llen("im_orphans")
+    if n > 0.0 {
+        bind left = []
+        bind k = 0.0
+        while k < n {
+            bind r = image_job(st_lget("im_orphans", k))
+            if r == 0.0 - 2.0 { bind left = list_push(left, st_lget("im_orphans", k)) } else if r >= 0.0 { image_free(r) }
+            bind k = k + 1.0
+        }
+        st_lclear("im_orphans")
+        bind k = 0.0
+        while k < len(left) {
+            st_lpush("im_orphans", list_get(left, k))
+            bind k = k + 1.0
+        }
+    }
+    return 0.0
+}
+
+fn go_back() {
+    bind hi = st_get("hist_i", 0.0 - 1.0)
+    if hi <= 0.0 { return 0.0 }
+    st_set("hist_i", hi - 1.0)
+    load(list_get(st_get("history", []), hi - 1.0), false)
+    return 0.0
+}
+
+fn go_forward() {
+    bind hist = st_get("history", [])
+    bind hi = st_get("hist_i", 0.0 - 1.0)
+    if hi + 1.0 >= len(hist) { return 0.0 }
+    st_set("hist_i", hi + 1.0)
+    load(list_get(hist, hi + 1.0), false)
+    return 0.0
+}
+
+fn navigate(input) {
+    bind u = url_from_input(input)
+    if u == "" { return 0.0 }
+    load(u, true)
+    return 0.0
+}
+
+fn follow(link) {
+    if link < 0.0 { return 0.0 }
+    bind href = st_lget("l_href", link)
+    bind u = url_resolve(st_get("url", ""), href)
+    if u == "" || u == st_get("url", "") { return 0.0 }
+    # the YouTube app's Download buttons: a Save dialog over this page, which stays (youtube.ling)
+    if str_starts_with(u, "about:youtube/dl?") {
+        ya_download(u)
+        return 0.0
+    }
+    # Ctrl+click opens the link in a new tab
+    if ctrl_down() && (str_starts_with(u, "http://") || str_starts_with(u, "https://")) {
+        tab_new(u)
+        return 0.0
+    }
+    load(u, true)
+    return 0.0
+}
+
+# ── bookmarks (the one thing kept on disk) ──
+# one per line: url, a tab, the title
+
+fn bm_load() {
+    st_lclear("bm_url")
+    st_lclear("bm_title")
+    bind path = p_bookmarks_path()
+    if !file_exists(path) { return 0.0 }
+    bind lines = str_split(str_replace(read_file(path), "\r", ""), "\n")
+    bind k = 0.0
+    bind ln = ""
+    bind tab = 0.0
+    while k < len(lines) {
+        bind ln = list_get(lines, k)
+        bind tab = str_find(ln, "\t")
+        if tab > 0.0 {
+            st_lpush("bm_url", str_slice(ln, 0.0, tab))
+            st_lpush("bm_title", str_slice(ln, tab + 1.0, str_len(ln)))
+        } else if str_trim(ln) != "" {
+            st_lpush("bm_url", str_trim(ln))
+            st_lpush("bm_title", "")
+        }
+        bind k = k + 1.0
+    }
+    return 0.0
+}
+
+fn bm_save() {
+    bind out = ""
+    bind k = 0.0
+    while k < st_llen("bm_url") {
+        bind out = out + st_lget("bm_url", k) + "\t" + str_replace(str_replace(st_lget("bm_title", k), "\t", " "), "\n", " ") + "\n"
+        bind k = k + 1.0
+    }
+    write_file(p_bookmarks_path(), out)
+    return 0.0
+}
+
+fn bm_find(url) {
+    bind k = 0.0
+    while k < st_llen("bm_url") {
+        if st_lget("bm_url", k) == url { return k }
+        bind k = k + 1.0
+    }
+    return 0.0 - 1.0
+}
+
+fn bm_remove(i) {
+    bind urls = []
+    bind titles = []
+    bind k = 0.0
+    while k < st_llen("bm_url") {
+        if k != i {
+            bind urls = list_push(urls, st_lget("bm_url", k))
+            bind titles = list_push(titles, st_lget("bm_title", k))
+        }
+        bind k = k + 1.0
+    }
+    st_lclear("bm_url")
+    st_lclear("bm_title")
+    bind k = 0.0
+    while k < len(urls) {
+        st_lpush("bm_url", list_get(urls, k))
+        st_lpush("bm_title", list_get(titles, k))
+        bind k = k + 1.0
+    }
+    bm_save()
+    return 0.0
+}
+
+# the star: add the page to the bar, or take it off again
+fn bm_toggle() {
+    bind url = st_get("url", "")
+    if url == "" || url == "about:blank" { return 0.0 }
+    bind i = bm_find(url)
+    if i >= 0.0 {
+        bm_remove(i)
+        set_status("removed from bookmarks")
+    } else {
+        st_lpush("bm_url", url)
+        st_lpush("bm_title", st_get("title", ""))
+        bm_save()
+        st_set("bm_shown", 1.0)
+        set_status("added to bookmarks")
+    }
+    return 0.0
+}
+
+# what a bookmark chip says: the title, else the host
+fn bm_label(i) {
+    bind t = str_trim(st_lget("bm_title", i))
+    if t == "" {
+        bind u = st_lget("bm_url", i)
+        bind t = url_host(u)
+        if t == "" { bind t = u }
+        if str_starts_with(t, "www.") { bind t = str_slice(t, 4.0, str_len(t)) }
+    }
+    if str_len(t) > 28.0 { bind t = str_slice(t, 0.0, 26.0) + "..." }
+    return t
+}
+
+# ── geometry ──
+
+fn bm_on() { return st_get("bm_shown", 1.0) > 0.5 }
+fn PERM_H() { return 34.0 }
+fn perm_on() { return st_get("perm_ask", "") != "" || vbar_on() }
+fn perm_y() { return TOOL_H() + sel(bm_on(), BM_H(), 0.0) }
+fn page_top() { return perm_y() + sel(perm_on(), PERM_H(), 0.0) }
+fn page_h(h) { return h - page_top() - STATUS_H() }
+
+# toolbar x positions: four buttons on the left, the field, then the bar switch and the PRIVATE word
+fn tb_bx(i) { return 8.0 + i * (BTN() + 4.0) }
+fn tb_field_x() { return tb_bx(4.0) + 6.0 }
+fn tb_badge_w() { return ds_word_w(13.0, "PRIVATE") + 24.0 }
+fn tb_bars_x(w) { return w - 8.0 - tb_badge_w() - 10.0 - BTN() }
+fn tb_field_w(w) { return tb_bars_x(w) - 8.0 - tb_field_x() }
+fn tb_star_x(w) { return tb_field_x() + tb_field_w(w) - 30.0 }
+
+# ── drawing ──
+
+fn draw_frame(w, h, mx, my) {
+    px_rect(0.0, 0.0, w, h, C_VIEW())
+    draw_page(w, h, mx, my)
+    draw_tabs(w, mx, my)
+    draw_toolbar(w, mx, my)
+    if bm_on() { draw_bookmarks(w, mx, my, false) }
+    if st_get("perm_ask", "") != "" { draw_perm(w, mx, my) } else if vbar_on() { draw_vbar(w, mx, my) }
+    draw_vchip(mx, my)
+    draw_cm(w, h, mx, my)
+    draw_vault(w, h, mx, my)
+    return 0.0
+}
+
+# the permission bar: a site asked for the location; nothing is shared unless Allow is clicked
+fn perm_allow_x(w) { return 20.0 + ui_text_w(14.0, st_get("perm_ask", "") + " wants to know your location") + 34.0 }
+fn perm_block_x(w) { return perm_allow_x(w) + 84.0 }
+
+fn draw_perm(w, mx, my) {
+    bind y = perm_y()
+    bind h = PERM_H()
+    bind col = ds_col("mod")
+    px_rect(0.0, y, w, h, C_BG())
+    ds_hatch(0.0, y, w, h, col, 45.0, 8.0, 0.08)
+    px_rect(0.0, y, 4.0, h, col)
+    px_rect(0.0, y + h - 1.0, w, 1.0, C_LINE())
+    icon_draw("globe", 22.0, y + h / 2.0, 14.0, col)
+    bind host = st_get("perm_ask", "")
+    ui_text(36.0, y + 8.0, 14.0, C_STRONG(), host)
+    ui_text(36.0 + ui_text_w(14.0, host), y + 8.0, 14.0, C_TEXT(), " wants to know your location")
+    bind bx = perm_allow_x(w)
+    bind by = y + 5.0
+    perm_btn(bx, by, 76.0, h - 10.0, "Allow", ds_col("call"), mx, my)
+    perm_btn(perm_block_x(w), by, 76.0, h - 10.0, "Block", ds_col("asm"), mx, my)
+    bind note = "asked once per site; forgotten when this window closes"
+    ui_text(perm_block_x(w) + 92.0, y + 10.0, 12.0, C_DIM(), note)
+    return 0.0
+}
+
+fn perm_btn(x, y, w, h, label, col, mx, my) {
+    bind hot = inside(mx, my, x, y, w, h)
+    px_rect(x, y, w, h, c_mix(C_BG(), 0.0, 0.35))
+    ds_hatch(x + 1.0, y + 1.0, w - 2.0, h - 2.0, col, 45.0, sel(hot, 4.0, 5.0), sel(hot, 0.3, 0.18))
+    px_outline(x, y, w, h, col, 0.95)
+    ds_brackets(x, y, w, h, 5.0, col)
+    ui_text(x + (w - ui_text_w(13.0, label)) / 2.0, y + (h - 13.0) / 2.0 - 2.0, 13.0, C_STRONG(), label)
+    return 0.0
+}
+
+fn draw_toolbar(w, mx, my) {
+    px_rect(0.0, TAB_H(), w, BAR_H(), C_BG())
+    px_rect(0.0, TOOL_H() - 1.0, w, 1.0, C_LINE())
+    bind hist = st_get("history", [])
+    bind hi = st_get("hist_i", 0.0 - 1.0)
+    bind y = floor((BAR_H() - BTN()) / 2.0) + TAB_H()
+    bind loading = st_get("loading_url", "") != ""
+    ui_icon_btn(tb_bx(0.0), y, BTN(), BTN(), "back", ds_col("call"), false, hi > 0.0, mx, my, false)
+    ui_icon_btn(tb_bx(1.0), y, BTN(), BTN(), "forward", ds_col("call"), false, hi + 1.0 < len(hist), mx, my, false)
+    ui_icon_btn(tb_bx(2.0), y, BTN(), BTN(), sel(loading, "stop", "refresh"), ds_col("ctl"), loading, true, mx, my, false)
+    ui_icon_btn(tb_bx(3.0), y, BTN(), BTN(), "home", ds_col("call"), false, true, mx, my, false)
+
+    # the address field: deep ground, ink frame; blue with brackets while editing
+    bind fx = tb_field_x()
+    bind fw = tb_field_w(w)
+    bind fh = BTN()
+    bind focused = st_get("bar_focus", 0.0) > 0.5
+    px_rect(fx, y, fw, fh, C_DEEP())
+    if focused {
+        px_outline(fx, y, fw, fh, ds_col("call"), 0.95)
+        ds_brackets(fx, y, fw, fh, 6.0, ds_col("call"))
+    } else {
+        px_outline(fx, y, fw, fh, sel(inside(mx, my, fx, y, fw - 32.0, fh), ds_col("call"), ds_col("ink")), 0.6)
+    }
+    bind url = st_get("url", "")
+    if loading { bind url = st_get("loading_url", "") }
+    bind scheme = url_scheme(url)
+    bind tx = fx + 30.0
+    bind maxw = fw - 30.0 - 36.0
+    bind ty = y + floor((fh - 15.0) / 2.0) - 1.0
+    if focused {
+        bind text = st_get("bar_text", "")
+        bind tw = ui_text_w(15.0, text)
+        icon_draw("search", fx + 15.0, y + fh / 2.0, 12.0, C_DIM())
+        px_clip(tx, y + 1.0, maxw, fh - 2.0)
+        bind sx = tx
+        if tw > maxw - 4.0 { bind sx = tx + maxw - 4.0 - tw }
+        ui_text(sx, ty, 15.0, C_STRONG(), text)
+        if floor(p_now() * 2.0) % 2.0 < 1.0 { px_rect(sx + tw + 1.0, y + 6.0, 2.0, fh - 12.0, ds_col("call")) }
+        px_unclip()
+    } else {
+        # the scheme as a key: green lock for https, orange globe for plain http, violet mask for about: / file:
+        if scheme == "https" { icon_draw("lock", fx + 15.0, y + fh / 2.0, 12.0, C_GREEN()) }
+        else if scheme == "http" { icon_draw("globe", fx + 15.0, y + fh / 2.0, 13.0, C_ORANGE()) }
+        else { icon_draw("mask", fx + 15.0, y + fh / 2.0, 12.0, C_VIOLET()) }
+        # host bright, the rest dim (so the site you are on is what you read first)
+        bind host = url_host(url)
+        bind rest = ""
+        if host != "" {
+            bind rest = str_slice(url, str_find(url, "://") + 3.0 + str_len(host), str_len(url))
+            if rest == "/" { bind rest = "" }
+        } else {
+            bind host = url
+        }
+        bind title = st_get("title", "")
+        bind hw = ui_text_w(15.0, host)
+        bind rw = ui_text_w(15.0, rest)
+        bind titw = 0.0
+        if title != "" && !loading { bind titw = min(ui_text_w(13.0, title), max(0.0, maxw - hw - 40.0) * 0.5) }
+        px_clip(tx, y + 1.0, maxw - titw - sel(titw > 0.0, 16.0, 0.0), fh - 2.0)
+        ui_text(tx, ty, 15.0, C_STRONG(), host)
+        ui_text(tx + hw, ty, 15.0, C_DIM(), rest)
+        px_unclip()
+        if titw > 0.0 {
+            px_clip(fx + 30.0 + maxw - titw, y + 1.0, titw, fh - 2.0)
+            ui_text(fx + 30.0 + maxw - titw, ty + 1.0, 13.0, C_DIM(), title)
+            px_unclip()
+        }
+    }
+    # the star, inside the field's right end: yellow (bind = kept things) when this page is in the bar
+    bind starred = bm_find(st_get("url", "")) >= 0.0
+    ui_icon_btn(tb_star_x(w), y + 2.0, 28.0, fh - 4.0, sel(starred, "star_on", "star"), ds_col("bind"), false, true, mx, my, false)
+
+    ui_icon_btn(tb_bars_x(w), y, BTN(), BTN(), "bars", ds_col("bind"), bm_on(), true, mx, my, false)
+
+    # PRIVATE in tile letters, violet (mod = identity): this window keeps nothing
+    bind bx = w - 8.0 - tb_badge_w()
+    icon_draw("mask", bx + 9.0, (TAB_H() + TOOL_H()) / 2.0, 13.0, ds_col("mod"))
+    ds_word(bx + 22.0, floor((BAR_H() - 13.0) / 2.0) + TAB_H(), 13.0, "PRIVATE", ds_col("mod"), false)
+    return 0.0
+}
+
+# the bookmarks bar; returns the clicked bookmark (or -1). With `act`, a left click opens it
+# and a right click takes it off the bar.
+fn draw_bookmarks(w, mx, my, act) {
+    bind y = TOOL_H()
+    px_rect(0.0, y, w, BM_H(), C_BG())
+    px_rect(0.0, y + BM_H() - 1.0, w, 1.0, C_LINE())
+    bind n = st_llen("bm_url")
+    bind x = 8.0
+    if n < 0.5 {
+        icon_draw("star", x + 8.0, y + BM_H() / 2.0, 12.0, C_FAINT())
+        ui_text(x + 22.0, y + 6.0, 13.0, C_DIM(), "Star a page (the star in the address field, or Ctrl+D) and it appears here.")
+        return 0.0 - 1.0
+    }
+    bind k = 0.0
+    bind label = ""
+    bind cw = 0.0
+    bind hit = 0.0 - 1.0
+    while k < n {
+        bind label = bm_label(k)
+        bind cw = ui_text_w(13.0, label) + 26.0
+        if x + cw > w - 40.0 {
+            ui_text(w - 30.0, y + 6.0, 13.0, C_DIM(), "+" + num_str(n - k))
+            bind k = n
+        } else {
+            if ui_chip(x, y + 3.0, cw, BM_H() - 6.0, label, c_pal(k), mx, my, false) { bind hit = k }
+            if inside(mx, my, x, y + 3.0, cw, BM_H() - 6.0) { bind hit = k }
+            bind x = x + cw + 4.0
+            bind k = k + 1.0
+        }
+    }
+    return hit
+}
+
+fn draw_status(w, h) {
+    bind y = h - STATUS_H()
+    px_rect(0.0, y, w, STATUS_H(), C_BG())
+    px_rect(0.0, y, w, 1.0, C_LINE())
+    bind s = st_get("status", "")
+    bind hover = st_get("hover", 0.0 - 1.0)
+    bind bmh = st_get("bm_hover", 0.0 - 1.0)
+    if hover >= 0.0 { bind s = url_resolve(st_get("url", ""), st_lget("l_href", hover)) }
+    if bmh >= 0.0 && bmh < st_llen("bm_url") { bind s = st_lget("bm_url", bmh) + "   (right-click to remove)" }
+    bind right = "private: no history kept, " + p_cookie_note()
+    if st_get("js_scripts", 0.0) > 0.0 { bind right = right + ", scripts sandboxed" }
+    bind ph = st_get("page_h", 0.0)
+    bind vh = page_h(h)
+    if ph > vh { bind right = right + "    " + num_str(floor(st_get("scroll", 0.0) / (ph - vh) * 100.0)) + "%" }
+    bind rw = ui_text_w(12.0, right)
+    px_clip(0.0, y, w - rw - 30.0, STATUS_H())
+    ui_text(10.0, y + 4.0, 12.0, C_DIM(), s)
+    px_unclip()
+    ui_text(w - rw - 10.0, y + 4.0, 12.0, C_FAINT(), right)
+    return 0.0
+}
+
+# The display item under the pointer (topmost), else -1.
+fn item_at(mx, my) {
+    bind h = get_height()
+    if my < page_top() || my >= h - STATUS_H() { return 0.0 - 1.0 }
+    bind px = mx - PAD()
+    bind py = my - page_top() + st_get("scroll", 0.0)
+    bind pyf = my - page_top()
+    bind k = st_get("d_count", 0.0) - 1.0
+    bind kd = 0.0
+    while k >= 0.0 {
+        bind kd = st_lget("d_k", k)
+        if kd != 4.0 && kd != 5.0 && kd != 9.0 && kd >= 0.0 && st_lget("d_n", k) >= 0.0 {
+            if inside(px, sel(st_lget("d_f", k) > 0.5, pyf, py), st_lget("d_x", k) - 2.0, st_lget("d_y", k), st_lget("d_w", k) + 4.0, st_lget("d_h", k)) { return k }
+        }
+        bind k = k - 1.0
+    }
+    return 0.0 - 1.0
+}
+
+# The link under the pointer, else -1.
+fn link_at(mx, my) {
+    bind h = get_height()
+    if my < page_top() || my >= h - STATUS_H() { return 0.0 - 1.0 }
+    bind sc = st_get("scroll", 0.0)
+    bind px = mx - PAD()
+    bind py = my - page_top() + sc
+    bind pyf = my - page_top()
+    bind n = st_get("d_count", 0.0)
+    # the topmost item under the pointer that belongs to a link
+    bind k = n - 1.0
+    bind kd = 0.0
+    while k >= 0.0 {
+        bind kd = st_lget("d_k", k)
+        if st_lget("d_l", k) >= 0.0 && (kd == 1.0 || kd == 2.0 || kd == 3.0 || kd == 0.0 || kd == 8.0 || kd == 10.0 || kd == 12.0 || kd == 13.0 || kd == 6.0) {
+            if inside(px, sel(st_lget("d_f", k) > 0.5, pyf, py), st_lget("d_x", k) - 2.0, st_lget("d_y", k), st_lget("d_w", k) + 4.0, st_lget("d_h", k)) { return st_lget("d_l", k) }
+        }
+        bind k = k - 1.0
+    }
+    return 0.0 - 1.0
+}
+
+fn draw_page(w, h, mx, my) {
+    bind f = ly_font()
+    bind sc = st_get("scroll", 0.0)
+    bind top = page_top()
+    bind vh = page_h(h)
+    bind n = st_get("d_count", 0.0)
+    bind hover = st_get("hover", 0.0 - 1.0)
+    # the page's own ground (html / body background), else Horizon's dark page
+    px_rect(0.0, top, w, vh, st_get("page_bg", C_VIEW()))
+    px_clip(0.0, top, w, vh)
+    bind k = 0.0
+    bind kind = 0.0
+    bind x = 0.0
+    bind y = 0.0
+    bind iw = 0.0
+    bind ih = 0.0
+    bind c = 0.0
+    bind t = ""
+    bind s = 0.0
+    bind l = 0.0
+    while k < n {
+        bind y = st_lget("d_y", k) - sel(st_lget("d_f", k) > 0.5, 0.0, sc) + top
+        bind ih = st_lget("d_h", k)
+        if y + ih >= top && y < top + vh {
+            bind kind = st_lget("d_k", k)
+            bind x = st_lget("d_x", k) + PAD()
+            bind iw = st_lget("d_w", k)
+            bind c = st_lget("d_c", k)
+            if kind < 0.0 {
+                bind kind = 0.0 - 1.0
+            } else if kind == 0.0 {
+                px_rect(x, y, iw, ih, c)
+            } else if kind == 8.0 {
+                px_rrect(x, y, iw, ih, page_radius(st_lget("d_s", k), iw, ih), c)
+            } else if kind == 9.0 {
+                bind bwd = max(1.0, st_lget("d_b", k))
+                bind rr = page_radius(st_lget("d_s", k), iw, ih)
+                bind q = 0.0
+                while q < min(bwd, 8.0) {
+                    px_rrect_outline(x + q, y + q, iw - 2.0 * q, ih - 2.0 * q, max(0.0, rr - q), c)
+                    bind q = q + 1.0
+                }
+            } else if kind == 13.0 {
+                draw_layer(st_lget("d_t", k), x, y, iw, ih, w, top, vh)
+                px_clip(0.0, top, w, vh)
+            } else if kind == 10.0 {
+                draw_bg_image(k, x, y, iw, ih, w, top, vh)
+            } else if kind == 11.0 {
+                draw_video(k, x, y, iw, ih, w, top, vh, mx, my)
+                px_clip(0.0, top, w, vh)
+            } else if kind == 12.0 {
+                draw_embed(k, x, y, iw, ih, w, top, vh)
+                px_clip(0.0, top, w, vh)
+            } else if kind == 1.0 || kind == 2.0 {
+                bind t = st_lget("d_t", k)
+                bind s = st_lget("d_s", k)
+                bind l = st_lget("d_l", k)
+                if kind == 2.0 && l == hover && hover >= 0.0 { bind c = c_mix(c, C_WHITE(), 0.45) }
+                if st_get("sel_on", 0.0) > 0.5 { sel_draw(k, x, y, ih) }
+                px_text(f, x, y, s, c, t)
+                if st_lget("d_b", k) > 0.5 { px_text(f, x + 1.0, y, s, c, t) }
+            } else if kind == 3.0 {
+                draw_image(k, x, y, iw, ih, w, top, vh)
+            } else if kind == 4.0 {
+                px_rect(x, y, iw, max(1.0, ih), c)
+            } else if kind == 5.0 {
+                px_outline(x, y, iw, ih, c, 0.8)
+            } else if kind == 6.0 {
+                draw_control(k, x, y, iw, ih, mx, my)
+                px_clip(0.0, top, w, vh)
+            } else if kind == 7.0 {
+                js_draw_canvas(st_lget("d_n", k), x, y, iw, ih)
+                px_clip(0.0, top, w, vh)
+            }
+        }
+        bind k = k + 1.0
+    }
+    px_unclip()
+    return 0.0
+}
+
+# a CSS radius as px (negative: a percentage of the smaller side)
+fn page_radius(r, w, h) {
+    if r < 0.0 { return min(w, h) * (0.0 - r) / 100.0 }
+    return r
+}
+
+# the part of (x, y, w, h) inside the page view: [x, y, w, h]
+fn view_clip(x, y, iw, ih, w, top, vh) {
+    bind x0 = max(x, 0.0)
+    bind y0 = max(y, top)
+    bind x1 = min(x + iw, w)
+    bind y1 = min(y + ih, top + vh)
+    return [x0, y0, max(0.0, x1 - x0), max(0.0, y1 - y0)]
+}
+
+# a smoothly scaled copy of a picture for the size it is shown at (big photos shown small)
+fn image_for_size(u, hd, dw, dh) {
+    bind nat = st_get("imsz:" + u, [0.0, 0.0])
+    if list_get(nat, 0.0) < dw * 1.6 || dw < 4.0 || dh < 4.0 || dw > 2048.0 { return hd }
+    bind key = "ims:" + u + ":" + num_str(floor(dw)) + "x" + num_str(floor(dh))
+    bind hs = st_get(key, 0.0 - 1.0)
+    if hs < 0.0 {
+        bind hs = image_resized(hd, floor(dw), floor(dh))
+        if hs < 0.0 { return hd }
+        st_set(key, hs)
+        st_lpush("im_handles", hs)
+        st_lpush("im_keys", key)
+    }
+    return hs
+}
+
+# a CSS gradient or hatching layer over (x, y, iw, ih): gradients in 2px bands across their
+# direction, hatching as hairlines every `period` px
+fn draw_layer(layer, x, y, iw, ih, w, top, vh) {
+    if iw < 1.0 || ih < 1.0 { return 0.0 }
+    bind cl = view_clip(x, y, iw, ih, w, top, vh)
+    if list_get(cl, 2.0) <= 0.0 || list_get(cl, 3.0) <= 0.0 { return 0.0 }
+    px_clip(list_get(cl, 0.0), list_get(cl, 1.0), list_get(cl, 2.0), list_get(cl, 3.0))
+    if list_get(layer, 0.0) == 3.0 {
+        # hairlines every `period` px: across (180 / 0 deg) or down (90 / 270 deg)
+        bind col = list_get(layer, 2.0)
+        bind per = max(2.0, list_get(layer, 3.0))
+        bind lw = list_get(layer, 4.0)
+        bind ang3 = list_get(layer, 1.0) - floor(list_get(layer, 1.0) / 360.0) * 360.0
+        bind down = (ang3 >= 45.0 && ang3 < 135.0) || (ang3 >= 225.0 && ang3 < 315.0)
+        bind p0 = sel(down, max(0.0, floor((list_get(cl, 0.0) - x) / per)) * per, max(0.0, floor((list_get(cl, 1.0) - y) / per)) * per)
+        bind p1 = sel(down, list_get(cl, 0.0) + list_get(cl, 2.0) - x, list_get(cl, 1.0) + list_get(cl, 3.0) - y)
+        bind pp = p0
+        while pp < p1 {
+            if down { px_rect(x + pp, y, lw, ih, c_rgb24(col), c_alpha(col)) } else { px_rect(x, y + pp, iw, lw, c_rgb24(col), c_alpha(col)) }
+            bind pp = pp + per
+        }
+        return 0.0
+    }
+    if list_get(layer, 0.0) == 2.0 {
+        bind col = list_get(layer, 2.0)
+        bind ang = list_get(layer, 1.0)
+        # 1px lines in a repeating gradient show faint in browsers (they land between pixels)
+        px_hatch(x, y, iw, ih, c_rgb24(col), ang, max(2.0, list_get(layer, 3.0)), c_alpha(col) * 0.55)
+        return 0.0
+    }
+    bind stops = list_get(layer, 2.0)
+    bind ang = list_get(layer, 1.0) - floor(list_get(layer, 1.0) / 360.0) * 360.0
+    # the nearest of the four directions
+    bind across = (ang >= 45.0 && ang < 135.0) || (ang >= 225.0 && ang < 315.0)
+    bind rev = (ang >= 315.0 || ang < 45.0) || (ang >= 225.0 && ang < 315.0)
+    bind span = sel(across, iw, ih)
+    bind step = sel(span > 400.0, 3.0, 2.0)
+    bind p = 0.0
+    bind t = 0.0
+    bind c = 0.0
+    # only the part in view is drawn
+    bind p0 = sel(across, max(0.0, list_get(cl, 0.0) - x), max(0.0, list_get(cl, 1.0) - y))
+    bind p1 = sel(across, min(span, list_get(cl, 0.0) + list_get(cl, 2.0) - x), min(span, list_get(cl, 1.0) + list_get(cl, 3.0) - y))
+    bind p = floor(p0 / step) * step
+    while p < p1 {
+        bind t = (p + step / 2.0) / max(1.0, span)
+        if rev { bind t = 1.0 - t }
+        bind c = ly_grad_at(stops, t)
+        if c >= 0.0 {
+            if across { px_rect(x + p, y, step, ih, c_rgb24(c), c_alpha(c)) } else { px_rect(x, y + p, iw, step, c_rgb24(c), c_alpha(c)) }
+        }
+        bind p = p + step
+    }
+    return 0.0
+}
+
+# a picture into the box (x, y, iw, ih): fit 0 stretched, 1 cover, 2 contain
+fn draw_picture(u, hd, x, y, iw, ih, fit, w, top, vh) {
+    bind nat = st_get("imsz:" + u, [0.0, 0.0])
+    bind nw = list_get(nat, 0.0)
+    bind nh = list_get(nat, 1.0)
+    bind dx = x
+    bind dy = y
+    bind dw = iw
+    bind dh = ih
+    if nw > 0.0 && nh > 0.0 && (fit == 1.0 || fit == 2.0) {
+        bind sc = sel(fit == 1.0, max(iw / nw, ih / nh), min(iw / nw, ih / nh))
+        bind dw = nw * sc
+        bind dh = nh * sc
+        bind dx = x + (iw - dw) / 2.0
+        bind dy = y + (ih - dh) / 2.0
+    }
+    bind cl = view_clip(x, y, iw, ih, w, top, vh)
+    if list_get(cl, 2.0) <= 0.0 || list_get(cl, 3.0) <= 0.0 { return 0.0 }
+    image_draw(image_for_size(u, hd, dw, dh), floor(dx), floor(dy), floor(dw), floor(dh), list_get(cl, 0.0), list_get(cl, 1.0), list_get(cl, 2.0), list_get(cl, 3.0))
+    return 0.0
+}
+
+fn draw_image(k, x, y, iw, ih, w, top, vh) {
+    bind u = st_lget("d_u", k)
+    bind hd = st_get("imh:" + u, 0.0 - 3.0)
+    if hd >= 0.0 {
+        draw_picture(u, hd, x, y, iw, ih, st_lget("d_e", k), w, top, vh)
+        return 0.0
+    }
+    bind ground = st_get("page_bg", C_VIEW())
+    bind ink = sel(c_lum(ground) > 140.0, 0.0, C_WHITE())
+    if hd == 0.0 - 1.0 || u == "" {
+        # it could not be had: a frame with what it shows
+        px_outline(x, y, iw, ih, c_mix(ground, ink, 0.25), 0.8)
+        bind t = st_lget("d_t", k)
+        if t != "" && ih >= 14.0 && iw >= 20.0 {
+            px_clip(max(0.0, x + 2.0), max(top, y), iw - 4.0, min(ih, top + vh - max(top, y)))
+            px_text(ly_font(), x + 6.0, y + 4.0, min(st_lget("d_s", k), 13.0), c_mix(ground, ink, 0.55), t)
+            px_unclip()
+            px_clip(0.0, top, w, vh)
+        }
+        return 0.0
+    }
+    # on its way
+    px_rect(x, y, iw, ih, c_mix(ground, ink, 0.05))
+    return 0.0
+}
+
+fn draw_bg_image(k, x, y, iw, ih, w, top, vh) {
+    bind u = st_lget("d_u", k)
+    bind hd = st_get("imh:" + u, 0.0 - 3.0)
+    if hd < 0.0 || iw < 1.0 || ih < 1.0 { return 0.0 }
+    bind mode = st_lget("d_e", k)
+    if st_lget("d_b", k) > 0.5 {
+        # a mask: the picture's shape in the box's colour, fitted into the box
+        bind col = st_lget("d_c", k)
+        bind key = "imt:" + u + ":" + num_str(col)
+        bind th = st_get(key, 0.0 - 1.0)
+        if th < 0.0 {
+            bind th = image_tint(hd, col)
+            if th < 0.0 { return 0.0 }
+            st_set(key, th)
+            st_lpush("im_handles", th)
+            st_lpush("im_keys", key)
+        }
+        bind nat = st_get("imsz:" + u, [0.0, 0.0])
+        bind nw = max(1.0, list_get(nat, 0.0))
+        bind nh = max(1.0, list_get(nat, 1.0))
+        bind sc = min(iw / nw, ih / nh)
+        bind cl = view_clip(x, y, iw, ih, w, top, vh)
+        if list_get(cl, 2.0) > 0.0 && list_get(cl, 3.0) > 0.0 { image_draw(th, floor(x + (iw - nw * sc) / 2.0), floor(y + (ih - nh * sc) / 2.0), floor(nw * sc), floor(nh * sc), list_get(cl, 0.0), list_get(cl, 1.0), list_get(cl, 2.0), list_get(cl, 3.0)) }
+        return 0.0
+    }
+    if mode == 1.0 || mode == 2.0 {
+        draw_picture(u, hd, x, y, iw, ih, mode, w, top, vh)
+        return 0.0
+    }
+    if mode == 3.0 {
+        draw_picture(u, hd, x, y, iw, ih, 0.0, w, top, vh)
+        return 0.0
+    }
+    # its own size, repeated across the box (patterns), at most a few hundred tiles
+    bind nat = st_get("imsz:" + u, [0.0, 0.0])
+    bind nw = list_get(nat, 0.0)
+    bind nh = list_get(nat, 1.0)
+    if nw < 1.0 || nh < 1.0 { return 0.0 }
+    bind cl = view_clip(x, y, iw, ih, w, top, vh)
+    if list_get(cl, 2.0) <= 0.0 || list_get(cl, 3.0) <= 0.0 { return 0.0 }
+    if (iw / nw) * (ih / nh) > 300.0 { return 0.0 }
+    bind ty = y
+    bind tx = x
+    while ty < y + ih {
+        bind tx = x
+        while tx < x + iw {
+            image_draw(hd, tx, ty, nw, nh, list_get(cl, 0.0), list_get(cl, 1.0), list_get(cl, 2.0), list_get(cl, 3.0))
+            bind tx = tx + nw
+        }
+        bind ty = ty + nh
+    }
+    return 0.0
+}
+
+# ── video ──
+# A <video> opens (downloads) only when clicked: vid:<node> its player.
+
+fn video_of(node) { return st_get("vid:" + num_str(node), 0.0 - 1.0) }
+
+# open a <video>'s player (muted ones stay silent) and play it as soon as it is ready
+fn video_start(node, src, muted) {
+    if src == "" || video_of(node) >= 0.0 { return video_of(node) }
+    bind v = p_video_open(src)
+    if v < 0.0 { return v }
+    st_set("vid:" + num_str(node), v)
+    st_lpush("vids", v)
+    st_lpush("vid_keys", "vid:" + num_str(node))
+    st_set("vplay:" + num_str(v), 1.0)
+    if muted { p_video_volume(v, 0.0) }
+    return v
+}
+
+# what the page's scripts asked of its videos (play() / pause()) since the last frame
+fn media_requests() {
+    bind n = st_llen("js_play")
+    bind k = 0.0
+    bind node = 0.0
+    bind v = 0.0
+    while k < n {
+        bind node = st_lget("js_play", k)
+        bind v = video_of(node)
+        if v >= 0.0 {
+            if p_video_state(v) >= 1.0 { p_video_play(v) } else { st_set("vplay:" + num_str(v), 1.0) }
+        } else if n_tag(node) == "video" {
+            video_start(node, ly_video_src(node), h_has_flag(node, "muted"))
+        }
+        bind k = k + 1.0
+    }
+    st_lclear("js_play")
+    bind n = st_llen("js_pause")
+    bind k = 0.0
+    while k < n {
+        bind v = video_of(st_lget("js_pause", k))
+        if v >= 0.0 { p_video_pause(v) }
+        bind k = k + 1.0
+    }
+    st_lclear("js_pause")
+    return 0.0
+}
+
+fn video_click(k, mx, my) {
+    bind node = st_lget("d_n", k)
+    bind v = video_of(node)
+    bind src = st_lget("d_u", k)
+    if n_tag(node) == "audio" && v < 0.0 && !str_ends_with(str_lower(url_path_of(src)), ".m4a") && !str_ends_with(str_lower(url_path_of(src)), ".mp4") {
+        set_status("Horizon plays AAC (.m4a) audio; right-click to save this one")
+        return 0.0
+    }
+    if v < 0.0 {
+        if src == "" {
+            set_status("this video has no source Horizon can play (H.264 MP4)")
+            return 0.0
+        }
+        if yt_is_watch(src) {
+            yt_play(node, src)
+            return 0.0
+        }
+        bind v2 = p_video_open(src)
+        if v2 < 0.0 { return 0.0 }
+        st_set("vid:" + num_str(node), v2)
+        st_lpush("vids", v2)
+        st_lpush("vid_keys", "vid:" + num_str(node))
+        st_set("vplay:" + num_str(v2), 1.0)
+        return 0.0
+    }
+    if p_video_state(v) < 0.5 { return 0.0 }
+    # the bar along the bottom seeks; anywhere else plays / pauses
+    bind ih = st_lget("d_h", k)
+    bind iy = st_lget("d_y", k) - sel(st_lget("d_f", k) > 0.5, 0.0, st_get("scroll", 0.0)) + page_top()
+    bind ix = st_lget("d_x", k) + PAD()
+    if my >= iy + ih - 18.0 && p_video_duration(v) > 0.0 {
+        p_video_seek(v, max(0.0, min(1.0, (mx - ix) / st_lget("d_w", k))) * p_video_duration(v))
+        return 0.0
+    }
+    if p_video_playing(v) > 0.5 { p_video_pause(v) } else { p_video_play(v) }
+    return 0.0
+}
+
+# ── YouTube playback ──
+# YouTube hands its streams only to its own player, so Horizon asks yt-dlp (yt-dlp on PATH, else
+# python -m yt_dlp) for an H.264 + AAC MP4 of the video, in the background, then plays that file.
+# ytjob:<node> the running job, ytout:<node> the file, ytfmt:<node> 1 = the single-file retry.
+
+fn yt_id_of(u) {
+    bind k = str_find(u, "v=")
+    if k >= 0.0 { return str_slice(u, k + 2.0, 11.0) }
+    bind k = str_find(u, "youtu.be/")
+    if k >= 0.0 { return str_slice(u, k + 9.0, 11.0) }
+    bind k = str_find(u, "/shorts/")
+    if k >= 0.0 { return str_slice(u, k + 8.0, 11.0) }
+    return ""
+}
+
+fn yt_is_watch(u) {
+    bind lu = str_lower(u)
+    return (str_find(lu, "youtube.com/") >= 0.0 || str_find(lu, "youtu.be/") >= 0.0) && str_len(yt_id_of(u)) == 11.0
+}
+
+fn yt_run(node, src, single) {
+    bind out = st_get("ytout:" + num_str(node), "")
+    # yt-dlp with ffmpeg joins the best H.264 picture (to 720p) with its AAC sound; format 18 is the 360p file with both
+    bind fmt = sel(single, "18/b[ext=mp4][vcodec^=avc1]/b[ext=mp4]", "bv*[vcodec^=avc1][height<=720]+ba[ext=m4a]/18/b[ext=mp4]")
+    # YouTube's player now hides its streams behind JavaScript challenges; yt-dlp solves them with
+    # its EJS scripts (pip install yt-dlp-ejs, kept locally) in a JavaScript runtime. Deno is on by
+    # default; node, bun and QuickJS are named here so whichever is installed is used. No cookies
+    # and no browser profile are handed over, and --ignore-config keeps a user config from adding any.
+    bind args = ["--ignore-config", "--no-cookies-from-browser", "--js-runtimes", "node", "--js-runtimes", "bun", "--js-runtimes", "quickjs", "--no-playlist", "--no-part", "--no-mtime", "--force-overwrites", "-f", fmt, "--merge-output-format", "mp4", "-o", out, src]
+    bind log = out + ".log"
+    bind j = p_proc_start("yt-dlp", args, log)
+    if j < 0.0 {
+        bind pargs = ["-m", "yt_dlp"]
+        bind k = 0.0
+        while k < len(args) {
+            bind pargs = list_push(pargs, list_get(args, k))
+            bind k = k + 1.0
+        }
+        bind j = p_proc_start("python", pargs, log)
+    }
+    if j < 0.0 { bind j = p_proc_start("python3", pargs, log) }
+    return j
+}
+
+fn yt_play(node, src) {
+    bind key = num_str(node)
+    if st_get("ytjob:" + key, 0.0 - 1.0) >= 0.0 { return 0.0 }
+    # LingOS: the platform's player takes the watch page's address itself (the kernel finds and decodes the streams)
+    if p_yt_direct() {
+        video_start(node, src, false)
+        return 0.0
+    }
+    bind tmp = p_temp_dir()
+    if tmp == "" {
+        set_status("YouTube playback needs yt-dlp, which this system does not have")
+        return 0.0
+    }
+    bind out = tmp + "/yt-" + yt_id_of(src) + ".mp4"
+    st_set("ytout:" + key, out)
+    st_set("ytsrc:" + key, src)
+    if file_exists(out) && file_size(out) > 1000.0 {
+        video_start(node, out, false)
+        return 0.0
+    }
+    bind j = yt_run(node, src, false)
+    if j < 0.0 {
+        set_status("to play YouTube videos: pip install -U yt-dlp yt-dlp-ejs, plus node or deno, and ffmpeg")
+        return 0.0
+    }
+    st_set("ytjob:" + key, j)
+    st_set("ytfmt:" + key, 0.0)
+    st_lpush("ytjobs", node)
+    set_status("getting the video from YouTube (yt-dlp)…")
+    return 0.0
+}
+
+# each frame: start the players of finished downloads
+fn yt_poll() {
+    bind n = st_llen("ytjobs")
+    if n < 0.5 { return 0.0 }
+    bind keep = []
+    bind k = 0.0
+    while k < n {
+        bind node = st_lget("ytjobs", k)
+        bind key = num_str(node)
+        bind j = st_get("ytjob:" + key, 0.0 - 1.0)
+        bind r = p_proc_poll(j)
+        bind out = st_get("ytout:" + key, "")
+        if r < 0.0 - 1.5 {
+            bind keep = list_push(keep, node)
+        } else if r == 0.0 && file_exists(out) {
+            st_del("ytjob:" + key)
+            set_status("")
+            video_start(node, out, false)
+        } else if st_get("ytfmt:" + key, 0.0) < 0.5 {
+            # no ffmpeg to join the parts, or no such format: the single file
+            st_set("ytfmt:" + key, 1.0)
+            bind j2 = yt_run(node, st_get("ytsrc:" + key, ""), true)
+            st_set("ytjob:" + key, j2)
+            if j2 >= 0.0 { bind keep = list_push(keep, node) }
+        } else {
+            st_del("ytjob:" + key)
+            set_status("yt-dlp could not get this video (see " + out + ".log; YouTube needs pip install -U yt-dlp yt-dlp-ejs, and node or deno)")
+        }
+        bind k = k + 1.0
+    }
+    st_lclear("ytjobs")
+    bind k = 0.0
+    while k < len(keep) {
+        st_lpush("ytjobs", list_get(keep, k))
+        bind k = k + 1.0
+    }
+    return 0.0
+}
+
+fn yt_busy(node) { return st_get("ytjob:" + num_str(node), 0.0 - 1.0) >= 0.0 }
+
+# an <audio controls>: a rounded bar with play / pause, the time and the progress
+fn draw_audio_bar(node, v, x, y, iw, ih, f) {
+    bind ink = c_rgb(32.0, 33.0, 36.0)
+    px_rect(x, y, iw, ih, c_rgb(241.0, 243.0, 244.0))
+    bind cy = y + ih / 2.0
+    bind playing = v >= 0.0 && p_video_playing(v) > 0.5
+    if playing {
+        px_rect(x + 18.0, cy - 7.0, 4.0, 14.0, ink)
+        px_rect(x + 26.0, cy - 7.0, 4.0, 14.0, ink)
+    } else {
+        bind k = 0.0
+        while k < 12.0 {
+            px_rect(x + 18.0 + k, cy - (12.0 - k) * 0.6, 1.0, (12.0 - k) * 1.2, ink)
+            bind k = k + 1.0
+        }
+    }
+    bind t = sel(v >= 0.0, p_video_time(v), 0.0)
+    bind d = sel(v >= 0.0, p_video_duration(v), 0.0)
+    bind label = fmt_time(t) + " / " + fmt_time(d)
+    if v >= 0.0 && p_video_state(v) == 0.0 { bind label = "Loading..." }
+    if v >= 0.0 && p_video_state(v) < 0.0 { bind label = "Can not play: " + p_video_error(v) }
+    px_text(f, x + 44.0, cy - 7.0, 13.0, ink, label)
+    bind tx = x + 150.0
+    bind tw = iw - 170.0
+    if tw > 20.0 {
+        px_rect(tx, cy - 2.0, tw, 4.0, c_rgb(190.0, 193.0, 196.0))
+        if d > 0.0 { px_rect(tx, cy - 2.0, tw * min(1.0, t / d), 4.0, ink) }
+    }
+    return 0.0
+}
+
+fn url_path_of(u) {
+    bind q = str_find(u, "?")
+    if q >= 0.0 { return str_slice(u, 0.0, q) }
+    return u
+}
+
+fn fmt_time(t) {
+    bind m = floor(t / 60.0)
+    bind s = floor(t - m * 60.0)
+    return num_str(m) + ":" + sel(s < 10.0, "0", "") + num_str(s)
+}
+
+# waiting on the network: eight dots round a dark disc, the bright one going round (~1 turn/s)
+fn draw_spinner(cx, cy, r) {
+    px_disc(cx, cy, r * 1.35, 0.0, 0.5)
+    bind lit = floor(p_now() * 8.0) - floor(p_now()) * 8.0
+    bind k = 0.0
+    while k < 8.0 {
+        bind a = k * 0.785398
+        bind d = k - lit
+        if d < 0.0 { bind d = d + 8.0 }
+        px_disc(cx + cos(a) * r, cy + sin(a) * r, max(2.0, r * 0.16), C_WHITE(), 1.0 - d * 0.11)
+        bind k = k + 1.0
+    }
+    return 0.0
+}
+
+fn draw_play_button(cx, cy, r, col) {
+    px_disc(cx, cy, r, 0.0, 0.55)
+    bind k = 0.0
+    bind th = r * 0.9
+    bind hh = 0.0
+    while k < th {
+        # a triangle pointing right, one column at a time
+        bind hh = (th - k) * 0.58
+        px_rect(cx - r * 0.3 + k, cy - hh, 1.0, hh * 2.0, col)
+        bind k = k + 1.0
+    }
+    return 0.0
+}
+
+fn draw_video(k, x, y, iw, ih, w, top, vh, mx, my) {
+    bind node = st_lget("d_n", k)
+    bind v = video_of(node)
+    bind cl = view_clip(x, y, iw, ih, w, top, vh)
+    if list_get(cl, 2.0) <= 0.0 || list_get(cl, 3.0) <= 0.0 { return 0.0 }
+    # autoplay: only silent videos start by themselves (as browsers do), once in view
+    if v < 0.0 && h_has_flag(node, "autoplay") && h_has_flag(node, "muted") { bind v = video_start(node, st_lget("d_u", k), true) }
+    # loop: from the start again when it ends
+    if v >= 0.0 && p_video_state(v) == 2.0 && h_has_flag(node, "loop") {
+        p_video_seek(v, 0.0)
+        p_video_play(v)
+    }
+    px_clip(list_get(cl, 0.0), list_get(cl, 1.0), list_get(cl, 2.0), list_get(cl, 3.0))
+    px_rect(x, y, iw, ih, 0.0)
+    bind state = sel(v >= 0.0, p_video_state(v), 0.0 - 9.0)
+    bind f = ly_font()
+    if v >= 0.0 && state >= 1.0 {
+        if st_get("vplay:" + num_str(v), 0.0) > 0.5 {
+            st_set("vplay:" + num_str(v), 0.0)
+            p_video_play(v)
+        }
+        bind fr = p_video_frame(v)
+        bind vw = p_video_width(v)
+        bind vhh = p_video_height(v)
+        if fr >= 0.0 && vw > 0.0 && vhh > 0.0 {
+            bind sc = min(iw / vw, ih / vhh)
+            image_draw(fr, floor(x + (iw - vw * sc) / 2.0), floor(y + (ih - vhh * sc) / 2.0), floor(vw * sc), floor(vhh * sc), list_get(cl, 0.0), list_get(cl, 1.0), list_get(cl, 2.0), list_get(cl, 3.0))
+        }
+    } else {
+        bind poster = st_lget("d_t", k)
+        if poster != "" && st_get("imh:" + poster, 0.0 - 3.0) >= 0.0 { draw_picture(poster, st_get("imh:" + poster, 0.0), x, y, iw, ih, 2.0, w, top, vh) }
+    }
+    bind over = inside(mx, my, x, y, iw, ih)
+    # a silent looping background video shows no controls (it has none in the page either)
+    bind bare = !h_has_flag(node, "controls") && h_has_flag(node, "muted")
+    if n_tag(node) == "audio" {
+        return draw_audio_bar(node, v, x, y, iw, ih, f)
+    }
+    if v < 0.0 && yt_busy(node) {
+        px_text(f, x + 12.0, y + ih - 26.0, 13.0, C_WHITE(), "Getting the video from YouTube...")
+        draw_spinner(x + iw / 2.0, y + ih / 2.0, min(22.0, ih / 6.0))
+    } else if state == 0.0 - 1.0 && !bare {
+        px_text(f, x + 12.0, y + ih / 2.0 - 8.0, 14.0, C_WHITE(), "Can not play: " + p_video_error(v))
+    } else if state == 0.0 && !bare {
+        bind note = p_video_note(v)
+        px_text(f, x + 12.0, y + ih - 26.0, 13.0, C_WHITE(), "Loading video..." + sel(note != "", " (" + note + ")", ""))
+        draw_spinner(x + iw / 2.0, y + ih / 2.0, min(22.0, ih / 6.0))
+    } else if (v < 0.0 || p_video_playing(v) < 0.5) && !bare {
+        draw_play_button(x + iw / 2.0, y + ih / 2.0, min(32.0, ih / 4.0), C_WHITE())
+    }
+    # streaming: waiting on the network while it plays (the picture holds) -- a spinner
+    bind waiting = v >= 0.0 && state >= 1.0 && p_video_buffering(v) > 0.5
+    if waiting && !bare {
+        draw_spinner(x + iw / 2.0, y + ih / 2.0, min(22.0, ih / 6.0))
+    }
+    if v >= 0.0 && state >= 1.0 && (over || p_video_playing(v) < 0.5 || waiting) && !bare {
+        # the controls: progress along the bottom (the fetched stretch lighter behind it), the time,
+        # the quality the stream plays at now
+        bind d = p_video_duration(v)
+        bind t = p_video_time(v)
+        bind bt = p_video_buffered(v)
+        px_rect(x, y + ih - 22.0, iw, 22.0, 0.0, 0.45)
+        px_rect(x + 8.0, y + ih - 7.0, iw - 16.0, 3.0, 8421504.0)
+        if d > 0.0 && bt > t { px_rect(x + 8.0, y + ih - 7.0, (iw - 16.0) * min(1.0, bt / d), 3.0, 13684944.0) }
+        if d > 0.0 { px_rect(x + 8.0, y + ih - 7.0, (iw - 16.0) * min(1.0, t / d), 3.0, 15610675.0) }
+        px_text(f, x + 10.0, y + ih - 21.0, 11.0, C_WHITE(), fmt_time(t) + " / " + fmt_time(d) + sel(waiting, "  buffering...", ""))
+        bind q = p_video_quality(v)
+        if q != "" { px_text(f, x + iw - 10.0 - font_width(f, 11.0, q), y + ih - 21.0, 11.0, c_mix(C_WHITE(), 0.0, 0.25), q) }
+    }
+    px_unclip()
+    return 0.0
+}
+
+# an <iframe>: Horizon shows other pages inside a page as a card that opens them (YouTube
+# embeds as their picture)
+fn yt_id(u) {
+    bind p = str_find(u, "/embed/")
+    if p < 0.0 || str_find(u, "youtube") < 0.0 { return "" }
+    bind rest = str_slice(u, p + 7.0, str_len(u))
+    bind e = str_find(rest, "?")
+    if e >= 0.0 { bind rest = str_slice(rest, 0.0, e) }
+    bind e = str_find(rest, "/")
+    if e >= 0.0 { bind rest = str_slice(rest, 0.0, e) }
+    return rest
+}
+
+fn embed_target(u) {
+    bind id = yt_id(u)
+    if id != "" { return "https://www.youtube.com/watch?v=" + id }
+    return u
+}
+
+fn draw_embed(k, x, y, iw, ih, w, top, vh) {
+    bind u = st_lget("d_u", k)
+    bind cl = view_clip(x, y, iw, ih, w, top, vh)
+    if list_get(cl, 2.0) <= 0.0 || list_get(cl, 3.0) <= 0.0 { return 0.0 }
+    px_clip(list_get(cl, 0.0), list_get(cl, 1.0), list_get(cl, 2.0), list_get(cl, 3.0))
+    bind f = ly_font()
+    bind id = yt_id(u)
+    if id != "" {
+        px_rect(x, y, iw, ih, 0.0)
+        bind th = "https://i.ytimg.com/vi/" + id + "/hqdefault.jpg"
+        if ly_img_request(th) >= 0.0 { draw_picture(th, st_get("imh:" + th, 0.0), x, y, iw, ih, 1.0, w, top, vh) }
+        px_rrect(x + iw / 2.0 - 34.0, y + ih / 2.0 - 24.0, 68.0, 48.0, 12.0, 16711680.0, 0.9)
+        draw_play_button(x + iw / 2.0 + 4.0, y + ih / 2.0, 14.0, C_WHITE())
+        px_rect(x, y, iw, 26.0, 0.0, 0.5)
+        px_text(f, x + 10.0, y + 5.0, 13.0, C_WHITE(), "YouTube - click to open")
+    } else {
+        bind ground = st_get("page_bg", C_VIEW())
+        bind ink = sel(c_lum(ground) > 140.0, 0.0, C_WHITE())
+        px_rect(x, y, iw, ih, c_mix(ground, ink, 0.05))
+        px_outline(x, y, iw, ih, c_mix(ground, ink, 0.25), 0.8)
+        px_text(f, x + 12.0, y + 10.0, 13.0, c_mix(ground, ink, 0.7), "Embedded page - click to open")
+        px_text(f, x + 12.0, y + 30.0, 12.0, c_mix(ground, ink, 0.5), u)
+    }
+    px_unclip()
+    return 0.0
+}
+
+# ── form controls ──
+# A control's live value is kept per node in the store ("fv:<node>"), its checked state in "fc:<node>".
+
+# what an unset store entry reads as (no text field can hold it: it has tabs)
+fn UNSET() { return "\t\tunset\t\t" }
+
+fn f_type(node) {
+    bind tag = n_tag(node)
+    if tag == "input" {
+        bind t = str_lower(h_attr(node, "type"))
+        if t == "" { return "text" }
+        return t
+    }
+    return tag
+}
+
+fn f_value(node) {
+    bind key = "fv:" + num_str(node)
+    bind v = st_get(key, UNSET())
+    if v != UNSET() { return v }
+    if n_tag(node) == "select" { return f_select_value(node, f_select_index(node)) }
+    if f_type(node) == "checkbox" || f_type(node) == "radio" {
+        bind cv = h_attr(node, "value")
+        return sel(cv == "", "on", cv)
+    }
+    return h_decode(h_attr(node, "value"))
+}
+
+fn f_set_value(node, v) { st_set("fv:" + num_str(node), v) }
+
+fn f_checked(node) {
+    bind v = st_get("fc:" + num_str(node), 0.0 - 1.0)
+    if v >= 0.0 { return v > 0.5 }
+    return h_has_flag(node, "checked")
+}
+
+fn f_set_checked(node, on) { st_set("fc:" + num_str(node), sel(on, 1.0, 0.0)) }
+
+fn f_is_text(node) {
+    bind t = f_type(node)
+    return t == "text" || t == "search" || t == "email" || t == "password" || t == "url" || t == "tel" || t == "number" || t == "textarea"
+}
+
+fn f_is_button(node) {
+    bind t = f_type(node)
+    return t == "submit" || t == "button" || t == "reset" || t == "image"
+}
+
+# <select>: the options are its option children (one optgroup level deep)
+fn f_options(node) {
+    bind out = []
+    bind c = n_first(node)
+    bind g = 0.0
+    while c >= 0.0 {
+        if n_tag(c) == "option" { bind out = list_push(out, c) }
+        if n_tag(c) == "optgroup" {
+            bind g = n_first(c)
+            while g >= 0.0 {
+                if n_tag(g) == "option" { bind out = list_push(out, g) }
+                bind g = n_next(g)
+            }
+        }
+        bind c = n_next(c)
+    }
+    return out
+}
+
+fn f_select_index(node) {
+    bind v = st_get("fs:" + num_str(node), 0.0 - 1.0)
+    if v >= 0.0 { return v }
+    bind opts = f_options(node)
+    bind k = 0.0
+    while k < len(opts) {
+        if h_has_flag(list_get(opts, k), "selected") { return k }
+        bind k = k + 1.0
+    }
+    return 0.0
+}
+
+fn f_option_text(o) { return str_trim(ly_node_text(o)) }
+
+fn f_select_value(node, i) {
+    bind opts = f_options(node)
+    if i < 0.0 || i >= len(opts) { return "" }
+    bind o = list_get(opts, i)
+    bind v = h_attr(o, "value")
+    if v == "" && str_find(str_lower(n_attrs(o)), "value=") < 0.0 { return f_option_text(o) }
+    return h_decode(v)
+}
+
+# the label a button shows
+fn f_button_label(node) {
+    if n_tag(node) == "button" {
+        bind t = str_trim(ly_node_text(node))
+        if t != "" { return t }
+    }
+    bind v = h_decode(h_attr(node, "value"))
+    if v != "" { return v }
+    bind t = f_type(node)
+    if t == "reset" { return "Reset" }
+    if t == "submit" || n_tag(node) == "button" { return "Submit" }
+    return "Button"
+}
+
+fn draw_control(k, x, y, w, h, mx, my) {
+    bind node = st_lget("d_n", k)
+    bind t = f_type(node)
+    bind size = min(st_lget("d_s", k), 15.0)
+    bind focused = st_get("ffocus", 0.0 - 1.0) == node
+    bind hot = inside(mx, my, x, y, w, h)
+    bind disabled = h_has_flag(node, "disabled")
+    bind ink = ds_col("ink")
+    bind blue = ds_col("call")
+    bind fg = st_lget("d_c", k)
+    bind f = ly_font()
+    # on a light page the controls go light too (same line work, paper instead of ink)
+    bind light = c_lum(st_get("page_bg", C_VIEW())) >= 140.0
+    bind ground = sel(light, 16250871.0, c_mix(C_BG(), 0.0, 0.35))
+    bind field = sel(light, C_WHITE(), C_DEEP())
+    bind ink_t = sel(light, 2105376.0, C_STRONG())
+    bind dim_t = sel(light, 8421504.0, C_DIM())
+    if light {
+        bind ink = 7041664.0
+        bind blue = 1728464.0
+    }
+    if t == "checkbox" || t == "radio" {
+        bind on = f_checked(node)
+        bind col = sel(on, sel(light, 2984266.0, ds_col("ctl")), ink)
+        px_rect(x, y, w, h, ground)
+        if on { ds_hatch(x + 2.0, y + 2.0, w - 4.0, h - 4.0, col, 45.0, 3.0, 0.75)  ds_hatch(x + 2.0, y + 2.0, w - 4.0, h - 4.0, col, 135.0, 3.0, 0.75) }
+        px_outline(x, y, w, h, col, sel(on || hot, 0.95, sel(light, 1.0, 0.6)))
+        ds_brackets(x, y, w, h, sel(t == "radio", 3.0, 4.0), col)
+        return 0.0
+    }
+    if f_is_button(node) {
+        bind col = sel(t == "submit" || t == "image", blue, ink)
+        bind label = f_button_label(node)
+        px_rect(x, y, w, h, ground)
+        if t == "submit" { ds_hatch(x + 1.0, y + 1.0, w - 2.0, h - 2.0, col, 45.0, 5.0, 0.22) }
+        if hot && !disabled { ds_hatch(x + 1.0, y + 1.0, w - 2.0, h - 2.0, col, 45.0, 4.0, 0.3) }
+        px_outline(x, y, w, h, col, sel(hot || t == "submit", 0.95, sel(light, 1.0, 0.6)))
+        if hot || t == "submit" { ds_brackets(x, y, w, h, min(5.0, h * 0.3), col) }
+        bind lw = font_width(f, size, label)
+        px_clip(x + 2.0, y, w - 4.0, h)
+        px_text(f, x + max(4.0, floor((w - lw) / 2.0)), y + floor((h - size * 1.3) / 2.0), size, sel(disabled, dim_t, ink_t), label)
+        px_unclip()
+        return 0.0
+    }
+    # text-ish fields, <select> and <textarea>: a deep box, ink frame, blue with brackets while typing
+    px_rect(x, y, w, h, field)
+    px_outline(x, y, w, h, sel(focused || hot, blue, ink), sel(focused, 0.95, sel(light, 1.0, 0.6)))
+    if focused { ds_brackets(x, y, w, h, 5.0, blue) }
+    bind v = ""
+    bind dim = false
+    if t == "select" {
+        bind opts = f_options(node)
+        bind sidx = f_select_index(node)
+        if sidx < len(opts) { bind v = f_option_text(list_get(opts, sidx)) }
+        icon_draw("chev_d", x + w - 10.0, y + h / 2.0, 10.0, dim_t)
+    } else {
+        bind v = f_value(node)
+        if t == "password" { bind v = str_repeat_dot(str_len(v)) }
+        if v == "" && !focused {
+            bind v = h_decode(h_attr(node, "placeholder"))
+            bind dim = true
+        }
+    }
+    px_clip(x + 3.0, y + 1.0, w - sel(t == "select", 20.0, 6.0), h - 2.0)
+    if t == "textarea" {
+        bind lines = str_split(v, "\n")
+        bind lno = 0.0
+        bind ltxt = ""
+        while lno < len(lines) && lno * size * 1.3 < h {
+            bind ltxt = list_get(lines, lno)
+            px_text(f, x + 6.0, y + 4.0 + lno * size * 1.3, size, sel(dim, dim_t, ink_t), ltxt)
+            bind lno = lno + 1.0
+        }
+        if focused && floor(p_now() * 2.0) % 2.0 < 1.0 {
+            bind ll = list_get(lines, len(lines) - 1.0)
+            px_rect(x + 7.0 + font_width(f, size, ll), y + 5.0 + (len(lines) - 1.0) * size * 1.3, 2.0, size, blue)
+        }
+    } else {
+        bind tw = font_width(f, size, v)
+        bind tx = x + 6.0
+        if focused && tw > w - 14.0 { bind tx = x + w - 8.0 - tw }
+        bind ty = y + floor((h - size * 1.3) / 2.0)
+        px_text(f, tx, ty, size, sel(dim, dim_t, ink_t), v)
+        if focused && floor(p_now() * 2.0) % 2.0 < 1.0 { px_rect(tx + tw + 1.0, y + 4.0, 2.0, h - 8.0, blue) }
+    }
+    px_unclip()
+    return 0.0
+}
+
+fn str_repeat_dot(n) {
+    bind s = ""
+    bind k = 0.0
+    while k < n {
+        bind s = s + "*"
+        bind k = k + 1.0
+    }
+    return s
+}
+
+# the <form> a control belongs to (form="id" or the nearest form ancestor), -1 if none
+fn f_form_of(node) {
+    bind fid = h_attr(node, "form")
+    if fid != "" { return js_by_id(fid) }
+    return h_find_up(node, "form", "")
+}
+
+# every successful control of `form` as name=value pairs; `submitter` is the button that sent it
+fn f_collect(form, submitter) {
+    bind out = ""
+    bind n = n_count()
+    bind k = form + 1.0
+    bind tag = ""
+    bind name = ""
+    bind t = ""
+    bind ok = false
+    while k < n {
+        bind tag = n_tag(k)
+        if tag == "input" || tag == "select" || tag == "textarea" || tag == "button" {
+            if f_form_of(k) == form && !h_has_flag(k, "disabled") {
+                bind name = h_decode(h_attr(k, "name"))
+                bind t = f_type(k)
+                bind ok = name != ""
+                if t == "checkbox" || t == "radio" { bind ok = ok && f_checked(k) }
+                if f_is_button(k) { bind ok = ok && k == submitter }
+                if t == "file" || t == "reset" { bind ok = false }
+                if ok {
+                    bind out = out + sel(out == "", "", "&") + url_encode(name) + "=" + url_encode(f_value(k))
+                }
+            }
+        }
+        bind k = k + 1.0
+    }
+    return out
+}
+
+# send `form` (scripts can veto it in their submit handler)
+fn f_submit(form, submitter, from_script) {
+    if form < 0.0 { return 0.0 }
+    if !from_script && js_dispatch(form, "submit") { return 0.0 }
+    vault_offer(form)
+    bind data = f_collect(form, submitter)
+    bind action = h_decode(h_attr(form, "action"))
+    if submitter >= 0.0 && h_attr(submitter, "formaction") != "" { bind action = h_decode(h_attr(submitter, "formaction")) }
+    bind target = url_resolve(st_get("url", ""), action)
+    if action == "" { bind target = url_strip_fragment(st_get("url", "")) }
+    if target == "" { return 0.0 }
+    bind method = str_lower(h_attr(form, "method"))
+    # method="dialog" never navigates (HTML: it only closes its <dialog>); the page's script does the work
+    if method == "dialog" {
+        set_status("this form is handled by the page's own script" + sel(claude_signin_url(st_get("url", "")), " - Claude's sign-in script does not run in Horizon yet", ""))
+        return 0.0
+    }
+    if method == "post" && !str_starts_with(target, "about:") {
+        load_post(target, true, data)
+        return 0.0
+    }
+    if method == "post" { st_set("post_body", data)  bind data = "" }
+    bind qi = str_find(target, "?")
+    if qi >= 0.0 { bind target = str_slice(target, 0.0, qi) }
+    if data != "" { bind target = target + "?" + data }
+    if method == "post" {
+        load_post(target, true, "")
+        return 0.0
+    }
+    load(target, true)
+    return 0.0
+}
+
+# reset a form's controls to what the markup says
+fn f_reset(form) {
+    bind n = n_count()
+    bind k = form + 1.0
+    while k < n {
+        if f_form_of(k) == form {
+            st_set("fv:" + num_str(k), UNSET())
+            st_set("fc:" + num_str(k), 0.0 - 1.0)
+            st_set("fs:" + num_str(k), 0.0 - 1.0)
+        }
+        bind k = k + 1.0
+    }
+    return 0.0
+}
+
+fn f_focus(node) {
+    st_set("ffocus", node)
+    st_set("bar_focus", 0.0)
+    p_text_set(f_value(node))
+    return 0.0
+}
+
+# a click on a control (after the page's click handlers had their say)
+fn f_click(node) {
+    bind t = f_type(node)
+    if h_has_flag(node, "disabled") { return 0.0 }
+    if t == "checkbox" {
+        f_set_checked(node, !f_checked(node))
+        js_dispatch(node, "change")
+    } else if t == "radio" {
+        bind name = h_attr(node, "name")
+        bind form = f_form_of(node)
+        bind k = 0.0
+        while k < n_count() {
+            if n_tag(k) == "input" && f_type(k) == "radio" && h_attr(k, "name") == name && f_form_of(k) == form { f_set_checked(k, false) }
+            bind k = k + 1.0
+        }
+        f_set_checked(node, true)
+        js_dispatch(node, "change")
+    } else if t == "select" {
+        bind opts = f_options(node)
+        if len(opts) > 0.0 {
+            st_set("fs:" + num_str(node), (f_select_index(node) + 1.0) % len(opts))
+            js_dispatch(node, "change")
+        }
+    } else if f_is_text(node) {
+        f_focus(node)
+    } else if t == "submit" || t == "image" || (n_tag(node) == "button" && (h_attr(node, "type") == "" || str_lower(h_attr(node, "type")) == "submit")) {
+        f_submit(f_form_of(node), node, false)
+    } else if t == "reset" {
+        f_reset(f_form_of(node))
+    }
+    return 0.0
+}
+
+# ── dump mode (PC): print the laid-out text, for tests without a window ──
+
+fn dump_why(word) {
+    bind k = 0.0
+    bind found = 0.0 - 1.0
+    while k < n_count() && found < 0.0 {
+        if n_tag(k) == "#text" && str_trim(n_txt(k)) == word { bind found = k }
+        bind k = k + 1.0
+    }
+    bind c = found
+    while c > 0.0 {
+        bind s = st_lget("n_sty", c)
+        if st_lget("n_sf", c) > 0.5 && n_tag(c) != "#text" { println("WHY ", n_tag(c), ".", str_slice(h_attr(c, "class"), 0.0, 70.0), " disp=", list_get(s, S_DISPLAY()), " pos=", list_get(s, S_POS()), " hide=", list_get(s, S_HIDE()), " w=", list_get(s, S_WIDTH()), " h=", list_get(s, S_HEIGHT()), " fl=", list_get(s, S_FDIR()), list_get(s, S_FWRAP()), " grow=", list_get(s, S_GROW())) } else { println("WHY ", n_tag(c), " (no style)") }
+        bind c = n_par(c)
+    }
+    return 0.0
+}
+
+# --tree N: the first N levels of the node tree (tag, class, children), for layout debugging
+fn dump_tree(i, depth, maxd) {
+    if depth > maxd { return 0.0 }
+    bind kids = 0.0
+    bind c = n_first(i)
+    while c >= 0.0 {
+        bind kids = kids + 1.0
+        bind c = n_next(c)
+    }
+    if n_tag(i) != "#text" { println(str_slice("                                        ", 0.0, depth * 2.0), n_tag(i), " #", i, " .", str_slice(h_attr(i, "class"), 0.0, 40.0), " kids=", kids, sel(st_lget("n_sty", i) == 0.0, " (unstyled)", " disp=" + num_str(list_get(st_lget("n_sty", i), S_DISPLAY())) + " hide=" + num_str(list_get(st_lget("n_sty", i), S_HIDE())) + " vis=" + num_str(list_get(st_lget("n_sty", i), S_OPAC())))) }
+    bind c = n_first(i)
+    while c >= 0.0 {
+        dump_tree(c, depth + 1.0, maxd)
+        bind c = n_next(c)
+    }
+    return 0.0
+}
+
+fn dump_page() {
+    if p_arg("why", "") != "" { dump_why(p_arg("why", "")) }
+    if p_arg("tree", "") != "" { dump_tree(0.0, 0.0, to_number(p_arg("tree", "3"))) }
+    println("status: ", st_get("fetch_status", 0.0), "  url: ", st_get("url", ""))
+    println("title: ", st_get("title", ""))
+    println("nodes: ", n_count(), "  rules: ", st_get("r_count", 0.0), "  items: ", st_get("d_count", 0.0), "  links: ", st_get("l_count", 0.0), "  height: ", st_get("page_h", 0.0), "  scripts: ", st_get("js_scripts", 0.0), " (", st_get("js_failed", 0.0), " skipped)")
+    if st_get("js_log", "") != "" { println("console: ", st_get("js_log", "")) }
+    println("ms: parse ", st_get("t_parse", 0.0), "  scripts ", st_get("t_js", 0.0), "  style (sheets) ", st_get("t_style", 0.0), "  layout ", st_get("t_layout", 0.0), "  dark ", st_get("c_dark", 0.0))
+    bind n = st_get("d_count", 0.0)
+    bind k = 0.0
+    bind line = ""
+    bind ly = 0.0 - 1.0
+    bind kind = 0.0
+    while k < n {
+        bind kind = st_lget("d_k", k)
+        if kind == 1.0 || kind == 2.0 || kind == 3.0 || kind == 6.0 || kind == 7.0 || kind == 11.0 || kind == 12.0 {
+            if st_lget("d_y", k) != ly {
+                if line != "" { println(line) }
+                bind ly = st_lget("d_y", k)
+                bind line = num_str(floor(ly)) + ": "
+            }
+            if kind == 3.0 { bind line = line + "[img " + st_lget("d_t", k) + " " + num_str(floor(st_lget("d_w", k))) + "x" + num_str(floor(st_lget("d_h", k))) + sel(p_arg("xy", "") != "", " @" + num_str(floor(st_lget("d_x", k))), "") + sel(st_get("imh:" + st_lget("d_u", k), 0.0 - 3.0) >= 0.0, " loaded", "") + "]" + sel(st_lget("d_l", k) >= 0.0, "{" + num_str(st_lget("d_l", k)) + "}", "") + " " }
+            else if kind == 6.0 {
+                bind cn = st_lget("d_n", k)
+                bind shown = f_value(cn)
+                if f_is_button(cn) { bind shown = f_button_label(cn) }
+                if n_tag(cn) == "select" && len(f_options(cn)) > 0.0 { bind shown = f_option_text(list_get(f_options(cn), min(f_select_index(cn), len(f_options(cn)) - 1.0))) }
+                bind line = line + "[" + f_type(cn) + " " + shown + "] "
+            }
+            else if kind == 7.0 { bind line = line + "[canvas " + num_str(js_canvas_ops(st_lget("d_n", k))) + " ops] " }
+            else if kind == 11.0 { bind line = line + "[video " + st_lget("d_u", k) + "] " }
+            else if kind == 12.0 { bind line = line + "[embed " + st_lget("d_u", k) + "] " }
+            else { bind line = line + st_lget("d_t", k) + sel(kind == 2.0, "{" + num_str(st_lget("d_l", k)) + "} ", " ") }
+        }
+        bind k = k + 1.0
+    }
+    if line != "" { println(line) }
+    return 0.0
+}
+
+# ── main ──
+
+fn scroll_by(d) {
+    bind h = get_height()
+    bind maxs = max(0.0, st_get("page_h", 0.0) - page_h(h))
+    st_set("scroll", max(0.0, min(maxs, st_get("scroll", 0.0) + d)))
+    return 0.0
+}
+
+fn ctrl_down() { return key_down("lctrl") || key_down("rctrl") }
+
+fn focus_bar() {
+    st_set("bar_focus", 1.0)
+    st_set("ffocus", 0.0 - 1.0)
+    p_text_set("")
+    st_set("bar_text", "")
+    return 0.0
+}
+
+# a click on the page: the page's handlers first, then what the element does by default
+fn page_click(mx, my, lk) {
+    bind it = item_at(mx, my)
+    bind node = sel(it >= 0.0, st_lget("d_n", it), 0.0 - 1.0)
+    st_set("bar_focus", 0.0)
+    if node < 0.0 || st_lget("d_k", it) != 6.0 || !f_is_text(node) { st_set("ffocus", 0.0 - 1.0) }
+    bind prevented = false
+    # the page's click handlers run as answer to the person's click (they may write the clipboard)
+    st_set("js_gesture", 1.0)
+    if node >= 0.0 { bind prevented = js_dispatch(node, "click") }
+    st_set("js_gesture", 0.0)
+    if js_take_nav() { return 0.0 }
+    if prevented { return 0.0 }
+    if it >= 0.0 && st_lget("d_k", it) == 6.0 {
+        f_click(node)
+        return 0.0
+    }
+    if it >= 0.0 && st_lget("d_k", it) == 11.0 {
+        video_click(it, mx, my)
+        return 0.0
+    }
+    if it >= 0.0 && st_lget("d_k", it) == 12.0 && lk < 0.0 {
+        navigate(embed_target(st_lget("d_u", it)))
+        return 0.0
+    }
+    if lk >= 0.0 { follow(lk) }
+    return 0.0
+}
+
+# a typed key while a page field has focus
+fn field_keys(node) {
+    bind t = f_type(node)
+    bind v = p_text_poll()
+    if t != "textarea" && str_find(v, "\n") >= 0.0 {
+        bind v = str_replace(v, "\n", "")
+        p_text_set(v)
+    }
+    if v != f_value(node) {
+        f_set_value(node, v)
+        js_dispatch(node, "input")
+    }
+    if key_pressed("escape") {
+        st_set("ffocus", 0.0 - 1.0)
+        js_dispatch(node, "change")
+    } else if key_pressed("enter") && t != "textarea" {
+        js_dispatch(node, "change")
+        st_set("ffocus", 0.0 - 1.0)
+        f_submit(f_form_of(node), 0.0 - 1.0, false)
+    }
+    return 0.0
+}
+
+fn app_main() {
+    bind dump = p_arg("dump", "")
+    if dump == "" {
+        open_window(1280.0, 760.0, "Horizon", 1)
+        # 2-D: the page's colours exactly as given (no 3-D tone ramp / post effects)
+        px_flat()
+    }
+    bind f = font_load("assets/font.ttf")
+    if f < 0.0 { bind f = font_load("../assets/font.ttf") }
+    st_set("font", f)
+    # the page font: Daemon Sans (tools/fonts) covers Latin, Greek, Cyrillic, Arabic, Hebrew,
+    # Devanagari, Thai, kana, Hangul and common hanzi / kanji; font.ttf when it is not there
+    bind pf = font_load("assets/fonts/DaemonSans.ttf")
+    if pf < 0.0 { bind pf = font_load("../assets/fonts/DaemonSans.ttf") }
+    if pf < 0.0 { bind pf = f }
+    st_set("pfont", pf)
+    # the chrome (address bar, titles, bookmark chips) too: what font.ttf lacks comes from Daemon Sans
+    if pf != f && f >= 0.0 { font_fallback(f, pf, 0.88) }
+    st_set("history", [])
+    st_set("hist_i", 0.0 - 1.0)
+    st_set("hover", 0.0 - 1.0)
+    st_set("bm_hover", 0.0 - 1.0)
+    st_set("ffocus", 0.0 - 1.0)
+    st_set("bm_shown", 1.0)
+    st_set("dump", dump)
+    bm_load()
+    apps_load()
+    if dump != "" {
+        st_set("layout_w", dump_w())
+        if p_arg("dc-fixture", "") != "" { dc_fixture_load(p_arg("dc-fixture", "")) }
+        kc_gate()
+        navigate(dump)
+        # let the page's timers / animation frames run a little, then print what it shows
+        bind frames = to_number(p_arg("frames", "0"))
+        bind fr = 0.0
+        while fr < frames {
+            js_tick(fr / 60.0)
+            if st_get("js_dirty", 0.0) > 0.5 {
+                restyle()
+                relayout(dump_w())
+                st_set("js_dirty", 0.0)
+            }
+            bind fr = fr + 1.0
+            # a navigation the page's script asked for (a bot check that submits its form, a
+            # redirect): followed, as the window would, a few times at most
+            if st_get("js_nav", "") != "" && st_get("dump_navs", 0.0) < 4.0 {
+                st_set("dump_navs", st_get("dump_navs", 0.0) + 1.0)
+                println("script navigated: ", str_slice(st_get("js_nav", ""), 0.0, 160.0))
+                js_take_nav()
+                bind fr = 0.0
+            }
+        }
+        # --geo allow|block: answer a location question the way the permission bar would (tests)
+        bind geo = p_arg("geo", "")
+        if geo != "" {
+            println("location asked by: ", st_get("perm_ask", "(nobody)"))
+            js_geo_answer(geo == "allow")
+            js_tick(1.0)
+            restyle()
+            relayout(dump_w())
+        }
+        bind clicks = p_arg("click", "")
+        if clicks != "" {
+            # --click id1,id2: run those elements' click handlers (for tests)
+            bind ids = str_split(clicks, ",")
+            bind ci = 0.0
+            while ci < len(ids) {
+                bind cn = js_by_id(list_get(ids, ci))
+                st_set("js_gesture", 1.0)
+                if cn >= 0.0 && !js_dispatch(cn, "click") && n_tag(cn) == "input" { f_click(cn) }
+                st_set("js_gesture", 0.0)
+                bind ci = ci + 1.0
+            }
+            restyle()
+            relayout(dump_w())
+        }
+        # --images N: wait up to N seconds for the page's pictures (tests)
+        bind waits = to_number(p_arg("images", "0"))
+        bind wi = 0.0
+        while wi < waits * 20.0 && st_llen("im_pending") > 0.0 {
+            sleep_ms(50.0)
+            poll_images()
+            bind wi = wi + 1.0
+        }
+        if waits > 0.0 { relayout(dump_w()) }
+        dump_page()
+        kc_shutdown()
+        return 0.0
+    }
+    p_text_set("")
+    bind shot_at = to_number(p_arg("shot", "0"))
+    st_set("vault_test_pw", p_arg("vault-test", ""))
+    if p_arg("vault-seed", "") != "" && file_exists(p_arg("vault-seed", "")) { st_set("vault_mem", read_file(p_arg("vault-seed", ""))) }
+    if p_arg("dc-fixture", "") != "" { dc_fixture_load(p_arg("dc-fixture", "")) }
+    # the keychain: unlock (or create) it before the first page, so its sessions are in place
+    kc_gate()
+    navigate(p_arg("url", "about:home"))
+    bind prev_down = false
+    bind prev_rdown = false
+    bind w = 0.0
+    bind h = 0.0
+    bind mx = 0.0
+    bind my = 0.0
+    bind down = false
+    bind click = false
+    bind rdown = false
+    bind rclick = false
+    bind focused = false
+    bind ff = 0.0 - 1.0
+    bind wheel = 0.0
+    bind lk = 0.0 - 1.0
+    bind typed = ""
+    bind bmh = 0.0 - 1.0
+    bind by = 0.0
+    while window_is_open() {
+        bind w = get_width()
+        bind h = get_height()
+        if w != st_get("layout_w", 0.0) && n_count() > 0.0 { relayout(w) }
+        bind mx = mouse_x()
+        bind my = mouse_y()
+        bind down = mouse_down()
+        bind click = down && !prev_down
+        bind prev_down = down
+        bind rdown = mouse_down_right()
+        bind rclick = rdown && !prev_rdown
+        bind prev_rdown = rdown
+        bind focused = st_get("bar_focus", 0.0) > 0.5
+        bind ff = st_get("ffocus", 0.0 - 1.0)
+        bind wheel = mouse_scroll()
+        # over Discord's server column / sidebar the wheel scrolls that list (discord.ling)
+        if wheel != 0.0 && !dc_wheel(mx, my, wheel) { scroll_by(0.0 - wheel * 48.0) }
+
+        # pictures that arrived: laid out again (at most a few times a second); downloads done
+        poll_images()
+        dl_poll()
+        yt_poll()
+        apps_tick()
+        kc_tick()
+        if st_get("im_relayout", 0.0) > 0.5 && p_now() - st_get("relaid_at", 0.0) > 0.4 && st_get("sel_down", 0.0) < 0.5 && st_get("sel_on", 0.0) < 0.5 {
+            st_set("im_relayout", 0.0)
+            relayout(w)
+        }
+
+        # the page's scripts: timers, intervals, animation frames (each run on a step budget)
+        js_tick(p_now())
+        media_requests()
+        if js_take_nav() { bind ff = 0.0 - 1.0 }
+        if st_get("js_dirty", 0.0) > 0.5 {
+            restyle()
+            relayout(w)
+            st_set("js_dirty", 0.0)
+        }
+
+        if vault_keys() {
+            # the vault's password prompt / chooser has the keyboard
+            st_set("vault_kb", 1.0)
+        } else if ctrl_down() {
+            clip_keys(focused, ff)
+            if key_pressed("d") { bm_toggle() }
+            if key_pressed("b") { st_set("bm_shown", sel(bm_on(), 0.0, 1.0)) }
+            if key_pressed("l") { focus_bar() }
+            if key_pressed("r") { load(st_get("url", ""), false) }
+            if key_pressed("left") { go_back() }
+            if key_pressed("right") { go_forward() }
+            # tabs: Ctrl+T new, Ctrl+W close, Ctrl+Tab / Ctrl+Shift+Tab (or Ctrl+PageDown / PageUp) switch, Ctrl+1..9
+            if key_pressed("t") { tab_new("") }
+            if key_pressed("w") { tab_close(tab_cur()) }
+            if key_pressed("tab") { tab_step(sel(key_down("lshift") || key_down("rshift"), 0.0 - 1.0, 1.0)) }
+            if key_pressed("pagedown") { tab_step(1.0) }
+            if key_pressed("pageup") { tab_step(0.0 - 1.0) }
+            # cookies: Ctrl+Shift+Delete forgets all, Ctrl+Shift+K turns them off / on
+            if (key_down("lshift") || key_down("rshift")) && key_pressed("delete") {
+                p_cookies_clear()
+                set_status("cookies cleared")
+            }
+            if (key_down("lshift") || key_down("rshift")) && key_pressed("k") {
+                p_cookies_toggle()
+                set_status(sel(p_cookies_on(), "cookies on (first-party only)", "cookies off"))
+            }
+            bind tn = 1.0
+            while tn <= 9.0 {
+                if key_pressed(num_str(tn)) { tab_switch(sel(tn >= 9.0, tab_n() - 1.0, tn - 1.0)) }
+                bind tn = tn + 1.0
+            }
+        } else if focused {
+            bind typed = p_text_poll()
+            st_set("bar_text", typed)
+            if key_pressed("enter") {
+                st_set("bar_focus", 0.0)
+                navigate(str_replace(typed, "\n", ""))
+            } else if key_pressed("escape") {
+                st_set("bar_focus", 0.0)
+                p_text_set(st_get("url", ""))
+            }
+        } else if ff >= 0.0 {
+            field_keys(ff)
+        } else {
+            # a page that listens for keys (a game) gets the arrows and space; the rest scroll
+            bind page_keys = js_keys()
+            if !page_keys && key_pressed("down") { scroll_by(48.0) }
+            if !page_keys && key_pressed("up") { scroll_by(0.0 - 48.0) }
+            if key_pressed("pagedown") || (!page_keys && key_pressed("space")) { scroll_by(page_h(h) - 40.0) }
+            if key_pressed("pageup") { scroll_by(40.0 - page_h(h)) }
+            if key_pressed("home") { st_set("scroll", 0.0) }
+            if key_pressed("end") { scroll_by(st_get("page_h", 0.0)) }
+            if key_pressed("backspace") { go_back() }
+            if key_pressed("f5") { load(st_get("url", ""), false) }
+            if key_pressed("f6") { focus_bar() }
+            if key_pressed("escape") {
+                sel_clear()
+                st_set("cm_on", 0.0)
+            }
+        }
+
+        bind lk = link_at(mx, my)
+        st_set("hover", lk)
+        if st_get("jmouse", 0.0) > 0.5 && my >= page_top() && my < h - STATUS_H() {
+            bind it = item_at(mx, my)
+            bind ppx = mx - PAD()
+            bind ppy = my - page_top() + st_get("scroll", 0.0)
+            if it >= 0.0 {
+                js_mouse(st_lget("d_n", it), ppx, ppy, st_lget("d_x", it), st_lget("d_y", it), down, click, !down && st_get("prev_down_m", 0.0) > 0.5)
+            } else {
+                js_mouse(0.0 - 1.0, ppx, ppy, 0.0, 0.0, down, click, !down && st_get("prev_down_m", 0.0) > 0.5)
+            }
+        }
+        st_set("prev_down_m", sel(down, 1.0, 0.0))
+        bind bmh = 0.0 - 1.0
+        if bm_on() && my >= TOOL_H() && my < TOOL_H() + BM_H() { bind bmh = draw_bookmarks(w, mx, my, false) }
+        st_set("bm_hover", bmh)
+        bind by = floor((BAR_H() - BTN()) / 2.0) + TAB_H()
+        # the right-click menu takes the click while it is open
+        if click && cm_on() {
+            cm_click(mx, my, w, h)
+            bind click = false
+        }
+        if click && vault_click(mx, my, w) { bind click = false }
+        if click {
+            if my < TAB_H() {
+                st_set("bar_focus", 0.0)
+                tabs_click(mx, my, w)
+            } else if my < TOOL_H() {
+                bind hist = st_get("history", [])
+                if inside(mx, my, tb_bx(0.0), by, BTN(), BTN()) { go_back() }
+                else if inside(mx, my, tb_bx(1.0), by, BTN(), BTN()) { go_forward() }
+                else if inside(mx, my, tb_bx(2.0), by, BTN(), BTN()) { load(st_get("url", ""), false) }
+                else if inside(mx, my, tb_bx(3.0), by, BTN(), BTN()) { load("about:home", true) }
+                else if inside(mx, my, tb_star_x(w), by, 28.0, BTN()) { bm_toggle() }
+                else if inside(mx, my, tb_field_x(), by, tb_field_w(w), BTN()) {
+                    st_set("bar_focus", 1.0)
+                    st_set("ffocus", 0.0 - 1.0)
+                    p_text_set(st_get("url", ""))
+                    st_set("bar_text", st_get("url", ""))
+                }
+                else if inside(mx, my, tb_bars_x(w), by, BTN(), BTN()) { st_set("bm_shown", sel(bm_on(), 0.0, 1.0)) }
+            } else if bmh >= 0.0 {
+                st_set("bar_focus", 0.0)
+                load(st_lget("bm_url", bmh), true)
+            } else if vbar_on() && st_get("perm_ask", "") == "" && my >= perm_y() && my < perm_y() + PERM_H() {
+                vbar_click(mx, my, w)
+            } else if perm_on() && my >= perm_y() && my < perm_y() + PERM_H() {
+                # only a click on Allow shares anything; Block (or ignoring the bar) shares nothing
+                if inside(mx, my, perm_allow_x(w), perm_y() + 5.0, 76.0, PERM_H() - 10.0) { js_geo_answer(true) }
+                else if inside(mx, my, perm_block_x(w), perm_y() + 5.0, 76.0, PERM_H() - 10.0) { js_geo_answer(false) }
+            } else if my >= page_top() && my < h - STATUS_H() {
+                # a press may start a selection; a release without moving is the click
+                sel_press(mx, my, lk)
+            }
+        }
+        sel_update(mx, my, down, h)
+        if rclick && bmh >= 0.0 {
+            bm_remove(bmh)
+            set_status("removed from bookmarks")
+        } else if rclick && my >= page_top() && my < h - STATUS_H() {
+            cm_open(mx, my, lk)
+        } else if rclick && my < TOOL_H() && inside(mx, my, tb_field_x(), by, tb_field_w(w), BTN()) {
+            cm_open_bar(mx, my)
+        }
+
+        # screenshots (--shot) keep the page where --scrollto says: keys or the wheel meant for
+        # another window must not move it
+        if shot_at > 0.0 { st_set("scroll", max(0.0, min(to_number(p_arg("scrollto", "0")), st_get("page_h", 0.0) - page_h(h)))) }
+        draw_frame(w, h, mx, my)
+        draw_status(w, h)
+        present()
+        # --shot N: save a screenshot after N frames and close (for checking the look)
+        bind frame = st_get("frame", 0.0) + 1.0
+        st_set("frame", frame)
+        # --tabs url1,url2: open those in new tabs at frame 3, then --switch N picks tab N at frame 8 (tests)
+        if frame == 3.0 && p_arg("tabs", "") != "" {
+            bind tl = str_split(p_arg("tabs", ""), ",")
+            bind ti = 0.0
+            while ti < len(tl) {
+                tab_new(list_get(tl, ti))
+                bind ti = ti + 1.0
+            }
+        }
+        if frame == 8.0 && p_arg("switch", "") != "" { tab_switch(to_number(p_arg("switch", "0"))) }
+        # --clickat x,y: one click there once the page is laid out (for tests)
+        if frame == 20.0 && p_arg("clickat", "") != "" && st_get("clicked_at", 0.0) < 0.5 {
+            st_set("clicked_at", 1.0)
+            bind cxy = str_split(p_arg("clickat", ""), ",")
+            bind cx = to_number(list_get(cxy, 0.0))
+            bind cyy = to_number(list_get(cxy, 1.0))
+            page_click(cx, cyy, link_at(cx, cyy))
+            st_set("frame", 1.0)
+            bind frame = 1.0
+        }
+        # --select x1,y1,x2,y2 / --rclick x,y / --save url: a drag, a right-click, a download (tests)
+        if frame == 20.0 && p_arg("select", "") != "" {
+            bind sq = str_split(p_arg("select", ""), ",")
+            sel_press(to_number(list_get(sq, 0.0)), to_number(list_get(sq, 1.0)), 0.0 - 1.0)
+            sel_update(to_number(list_get(sq, 2.0)), to_number(list_get(sq, 3.0)), true, h)
+            sel_update(to_number(list_get(sq, 2.0)), to_number(list_get(sq, 3.0)), false, h)
+            println("selected: [", sel_text(), "]")
+        }
+        if frame == 20.0 && p_arg("rclick", "") != "" {
+            bind rq = str_split(p_arg("rclick", ""), ",")
+            cm_open(to_number(list_get(rq, 0.0)), to_number(list_get(rq, 1.0)), link_at(to_number(list_get(rq, 0.0)), to_number(list_get(rq, 1.0))))
+        }
+        if frame == 20.0 && p_arg("save", "") != "" { dl_start(p_arg("save", "")) }
+        # --vault-do fill|card|otp|manage: ask the vault at frame 20 (focusing the first field it can fill),
+        # then type --vault-pw at frame 30 (tests, with --vault-test)
+        # --vault-save "site,user,password": save a login as the Save bar would (tests)
+        if frame == 15.0 && p_arg("vault-save", "") != "" { vault_request("save_login", str_replace(p_arg("vault-save", ""), ",", "	"), 0.0 - 1.0) }
+        if frame == 20.0 && p_arg("vault-do", "") != "" {
+            vault_test_do(p_arg("vault-do", ""))
+        }
+        if frame == 30.0 && p_arg("vault-pw", "") != "" && vd_on() { p_text_set(p_arg("vault-pw", "") + "\n") }
+        if frame == 40.0 && p_arg("vault-pick", "") != "" && vc_on() { vc_choose(to_number(p_arg("vault-pick", "0"))) }
+        if frame == 50.0 && p_arg("vault-submit", "") != "" && st_get("ffocus", 0.0 - 1.0) >= 0.0 { f_submit(f_form_of(st_get("ffocus", 0.0 - 1.0)), 0.0 - 1.0, false) }
+        if p_arg("save", "") != "" && frame > 20.0 && st_llen("dl_jobs") < 0.5 && st_get("save_said", 0.0) < 0.5 {
+            st_set("save_said", 1.0)
+            println("status: ", st_get("status", ""))
+        }
+        # --play: click the page's first video once it is laid out (for tests)
+        if frame == 5.0 && p_arg("play", "") != "" {
+            bind vk = 0.0
+            while vk < st_get("d_count", 0.0) && st_lget("d_k", vk) != 11.0 {
+                bind vk = vk + 1.0
+            }
+            if vk < st_get("d_count", 0.0) { video_click(vk, 0.0, 0.0) }
+        }
+        if shot_at > 0.0 && frame == shot_at {
+            screenshot("horizon")
+            p_quit()
+        }
+    }
+    # the window closed: the apps sign out (with Sign out on close) and leave nothing behind;
+    # the keychain is sealed one last time and its key wiped
+    apps_shutdown()
+    kc_shutdown()
+    return 0.0
+}
+
+# the width --dump lays pages out at (--width N, else 800)
+fn dump_w() { return to_number(p_arg("width", "800")) }

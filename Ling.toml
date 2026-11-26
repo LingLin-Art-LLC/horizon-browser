@@ -1,0 +1,20 @@
+[package]
+name = "horizon-browser"
+version = "0.1.0"
+description = "Horizon: a real box-model HTML/CSS layout engine with a Canvas 2D surface, no_std + alloc, zero dependencies -- LingOS's next-generation browser engine, sibling to bring-browser"
+license = "LicenseRef-Ling-Harmony-1.0"
+authors = ["Ling Lin <taellinglin@gmail.com>"]
+keywords = ["browser", "html", "css", "layout", "canvas", "no_std", "lingos"]
+
+# ling build: the browser itself (ling/). Windows:
+#   LING_APP_FEATURES=web ling build . --platform win --out dist
+# (web gives the app its http_get; without it every page reads as "no response").
+# Not a portable build on purpose: the portable launcher runs the tree-walking interpreter, whose
+# stack is too small for the script sandbox; this build embeds ling/main.ling and runs it on the JIT.
+# The exe looks for its .ling modules and assets/ in its working directory (the folder it sits in).
+entry = "ling/main.ling"
+entry_os = "ling/main_os.ling"
+includes_os = ["assets/font.ttf", "assets/home.html", "assets/fonts/DaemonSans.ttf"]
+kind = "ui"
+graphics = true
+includes = ["assets/font.ttf", "assets/home.html", "assets/test/*", "assets/fonts/*"]

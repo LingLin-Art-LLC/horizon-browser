@@ -1,0 +1,239 @@
+{
+ "op": 0,
+ "t": "READY",
+ "d": {
+  "user": {
+   "id": "100000000000000001",
+   "username": "ling",
+   "global_name": "Ling",
+   "avatar": null
+  },
+  "session_id": "fixture",
+  "users": [
+   {
+    "id": "100000000000000002",
+    "username": "ana",
+    "global_name": "Ana",
+    "avatar": null
+   },
+   {
+    "id": "100000000000000003",
+    "username": "bo",
+    "global_name": null,
+    "avatar": null
+   }
+  ],
+  "guilds": [
+   {
+    "id": "200000000000000001",
+    "name": "Ling Country",
+    "icon": null,
+    "channels": [
+     {
+      "id": "300000000000000001",
+      "type": 4,
+      "name": "Text",
+      "position": 0
+     },
+     {
+      "id": "300000000000000002",
+      "type": 0,
+      "name": "general",
+      "position": 0,
+      "parent_id": "300000000000000001",
+      "topic": "Say hello"
+     },
+     {
+      "id": "300000000000000003",
+      "type": 0,
+      "name": "horizon",
+      "position": 1,
+      "parent_id": "300000000000000001"
+     },
+     {
+      "id": "300000000000000004",
+      "type": 4,
+      "name": "Voice",
+      "position": 1
+     },
+     {
+      "id": "300000000000000005",
+      "type": 2,
+      "name": "Lounge",
+      "position": 0,
+      "parent_id": "300000000000000004"
+     },
+     {
+      "id": "300000000000000006",
+      "type": 0,
+      "name": "rules",
+      "position": 0
+     }
+    ]
+   },
+   {
+    "id": "200000000000000002",
+    "name": "Rust Devs",
+    "icon": null,
+    "channels": [
+     {
+      "id": "300000000000000010",
+      "type": 0,
+      "name": "help",
+      "position": 0
+     }
+    ]
+   }
+  ],
+  "private_channels": [
+   {
+    "id": "400000000000000001",
+    "type": 1,
+    "last_message_id": "500000000000000009",
+    "recipient_ids": [
+     "100000000000000002"
+    ]
+   },
+   {
+    "id": "400000000000000002",
+    "type": 3,
+    "name": "",
+    "last_message_id": "500000000000000001",
+    "recipient_ids": [
+     "100000000000000002",
+     "100000000000000003"
+    ]
+   }
+  ]
+ },
+ "messages": {
+  "300000000000000002": [
+   {
+    "id": "500000000000000006",
+    "channel_id": "300000000000000002",
+    "author": {
+     "id": "100000000000000002",
+     "username": "ana",
+     "global_name": "Ana",
+     "avatar": null
+    },
+    "content": "Here is the map",
+    "timestamp": "2026-11-10T09:12:00.000000+00:00",
+    "attachments": [
+     {
+      "proxy_url": "https://i.ytimg.com/vi/aqz-KE-bpKQ/mqdefault.jpg",
+      "url": "https://upload.wikimedia.org/wikipedia/commons/3/3f/Placeholder_view_vector.svg",
+      "content_type": "image/png",
+      "width": 320,
+      "height": 240,
+      "filename": "map.png"
+     }
+    ],
+    "embeds": [],
+    "type": 0
+   },
+   {
+    "id": "500000000000000005",
+    "channel_id": "300000000000000002",
+    "author": {
+     "id": "100000000000000001",
+     "username": "ling",
+     "global_name": "Ling",
+     "avatar": null
+    },
+    "content": "Looks **great**. Docs: https://ling-lang.org and `ling run`",
+    "timestamp": "2026-11-10T09:11:00.000000+00:00",
+    "attachments": [],
+    "embeds": [],
+    "type": 0,
+    "referenced_message": {
+     "author": {
+      "id": "100000000000000002",
+      "username": "ana",
+      "global_name": "Ana",
+      "avatar": null
+     },
+     "content": "Did the new layout land?"
+    }
+   },
+   {
+    "id": "500000000000000004",
+    "channel_id": "300000000000000002",
+    "author": {
+     "id": "100000000000000002",
+     "username": "ana",
+     "global_name": "Ana",
+     "avatar": null
+    },
+    "content": "Did the new layout land?",
+    "timestamp": "2026-11-10T09:05:00.000000+00:00",
+    "attachments": [],
+    "embeds": [],
+    "type": 0
+   },
+   {
+    "id": "500000000000000003",
+    "channel_id": "300000000000000002",
+    "author": {
+     "id": "100000000000000003",
+     "username": "bo",
+     "global_name": null,
+     "avatar": null
+    },
+    "content": "```ling\nbind x = 1\nprintln(x)\n```",
+    "timestamp": "2026-11-10T09:01:30.000000+00:00",
+    "attachments": [],
+    "embeds": [],
+    "type": 0
+   },
+   {
+    "id": "500000000000000002",
+    "channel_id": "300000000000000002",
+    "author": {
+     "id": "100000000000000003",
+     "username": "bo",
+     "global_name": null,
+     "avatar": null
+    },
+    "content": "hey <@100000000000000002>, see <#300000000000000003> ~~old~~ *new* __under__",
+    "timestamp": "2026-11-10T09:01:00.000000+00:00",
+    "attachments": [],
+    "embeds": [],
+    "type": 0,
+    "edited_timestamp": "2026-11-10T09:02:00+00:00"
+   },
+   {
+    "id": "500000000000000001",
+    "channel_id": "300000000000000002",
+    "author": {
+     "id": "100000000000000002",
+     "username": "ana",
+     "global_name": "Ana",
+     "avatar": null
+    },
+    "content": "Welcome to **Ling Country**!\n> be kind",
+    "timestamp": "2026-11-10T08:00:00.000000+00:00",
+    "attachments": [],
+    "embeds": [],
+    "type": 0
+   }
+  ],
+  "400000000000000001": [
+   {
+    "id": "500000000000000009",
+    "channel_id": "400000000000000001",
+    "author": {
+     "id": "100000000000000002",
+     "username": "ana",
+     "global_name": "Ana",
+     "avatar": null
+    },
+    "content": "see you in Lounge",
+    "timestamp": "2026-11-10T10:00:00.000000+00:00",
+    "attachments": [],
+    "embeds": [],
+    "type": 0
+   }
+  ]
+ }
+}

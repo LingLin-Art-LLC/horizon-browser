@@ -1,0 +1,3295 @@
+# discord.ling - Horizon's Discord app (about:discord), one of the apps in apps.ling.
+# A Discord client drawn as a Horizon page: servers, channels, direct messages, the chat with its
+# pictures, sending, and sign-in (a QR code to scan with the phone app, an email and password with
+# 2FA, or a pasted token). It talks to Discord's own HTTP API and its gateway (a WebSocket) through
+# the runtime's http_request_async / ws_* builtins; nothing of Discord's web app is run.
+#
+# Nothing is written anywhere: the token and every message live in this window's memory. With the
+# "Sign out on close" extension on (apps.ling) the token is revoked at Discord when Horizon closes,
+# so even a copy of the memory is worth nothing afterwards.
+#
+# Pages:  about:discord  (the chat, or the sign-in)   about:discord/g/<guild>   about:discord/c/<channel>
+# Actions (each answers with the page again):  /send /login /mfa /token /qr /logout /up /down /voice/<ch>
+
+fn DC_API() { return "https://discord.com/api/v9" }
+fn DC_GW() { return "wss://gateway.discord.gg/?v=9&encoding=json" }
+fn DC_RA() { return "wss://remote-auth-gateway.discord.gg/?v=2" }
+fn DC_UA() { return "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Horizon/0.1" }
+fn DC_CDN() { return "https://cdn.discordapp.com" }
+# Twemoji's pictures (CC-BY 4.0), the same emoji art Discord draws
+fn DC_TWEMOJI() { return "https://cdn.jsdelivr.net/gh/jdecked/twemoji@15.1.0/assets/72x72/" }
+
+fn dc_q(s) { return "\"" + json_escape(s) + "\"" }
+fn dc_attr(s) { return str_replace(html_text(s), "\"", "&quot;") }
+fn dc_token() { return st_get("dc_token", "") }
+fn dc_on() { return dc_token() != "" }
+
+fn dc_super() {
+    bind sp = "{\"os\":\"Windows\",\"browser\":\"Horizon\",\"device\":\"\",\"system_locale\":\"en-US\",\"browser_user_agent\":" + dc_q(DC_UA()) + ",\"browser_version\":\"0.1\",\"os_version\":\"10\",\"referrer\":\"\",\"referring_domain\":\"\",\"release_channel\":\"stable\",\"client_build_number\":0,\"client_event_source\":null}"
+    return p_b64(sp)
+}
+
+fn dc_headers() {
+    bind h = "Content-Type: application/json\nUser-Agent: " + DC_UA() + "\nX-Super-Properties: " + dc_super() + "\nX-Discord-Locale: en-US\nOrigin: https://discord.com"
+    if dc_on() { bind h = h + "\nAuthorization: " + dc_token() }
+    return h
+}
+
+# ── requests: started now, answered in dc_reply when they land (polled every frame) ──
+
+fn dc_req(kind, method, path, body, arg) { return dc_req_x(kind, method, path, body, arg, "") }
+
+# `xh`: extra header lines (the solved captcha on a sign-in retry)
+fn dc_req_x(kind, method, path, body, arg, xh) {
+    if dc_token() == "fixture" { return dc_fixture_req(kind, path, arg) }
+    # a sign-in is remembered so it can be sent again once a captcha is solved on the phone
+    if kind == "login" || kind == "mfa" || kind == "qr_login" {
+        st_set("dc_lr_m:" + kind, method)
+        st_set("dc_lr_p:" + kind, path)
+        st_set("dc_lr_b:" + kind, body)
+    }
+    bind u = sel(str_starts_with(path, "https://"), path, DC_API() + path)
+    bind hd = dc_headers()
+    if xh != "" { bind hd = hd + "\n" + xh }
+    bind id = p_req_start(method, u, hd, body)
+    if id == "" { return 0.0 }
+    st_lpush("dcj_id", id)
+    st_lpush("dcj_kind", kind)
+    st_lpush("dcj_arg", arg)
+    return 0.0
+}
+
+fn dc_jobs_tick() {
+    bind n = st_llen("dcj_id")
+    if n < 0.5 { return 0.0 }
+    bind keep_id = []
+    bind keep_kind = []
+    bind keep_arg = []
+    bind done = []
+    bind k = 0.0
+    while k < n {
+        bind id = st_lget("dcj_id", k)
+        bind res = p_req_poll(id)
+        if res == "" {
+            bind keep_id = list_push(keep_id, id)
+            bind keep_kind = list_push(keep_kind, st_lget("dcj_kind", k))
+            bind keep_arg = list_push(keep_arg, st_lget("dcj_arg", k))
+        } else {
+            bind done = list_push(done, [st_lget("dcj_kind", k), st_lget("dcj_arg", k), res])
+        }
+        bind k = k + 1.0
+    }
+    st_lclear("dcj_id")
+    st_lclear("dcj_kind")
+    st_lclear("dcj_arg")
+    bind k = 0.0
+    while k < len(keep_id) {
+        st_lpush("dcj_id", list_get(keep_id, k))
+        st_lpush("dcj_kind", list_get(keep_kind, k))
+        st_lpush("dcj_arg", list_get(keep_arg, k))
+        bind k = k + 1.0
+    }
+    bind k = 0.0
+    while k < len(done) {
+        bind d = list_get(done, k)
+        bind res = list_get(d, 2.0)
+        bind nl = str_find(res, "\n")
+        bind code = to_number(str_slice(res, 0.0, nl))
+        bind body = str_slice(res, nl + 1.0, str_len(res) - nl - 1.0)
+        dc_reply(list_get(d, 0.0), list_get(d, 1.0), code, body)
+        bind k = k + 1.0
+    }
+    return 0.0
+}
+
+# a short reason out of an error answer ({"message": ...} or the captcha / field errors)
+fn dc_err_text(code, body) {
+    if code == 0.0 { return "Discord could not be reached (" + str_trim(str_replace(body, "ERROR:", "")) + ")" }
+    # one line in the system log (never the request, which holds the password): what came back
+    println("discord: HTTP ", code, " ", str_replace(str_replace(str_slice(body, 0.0, min(str_len(body), 160.0)), "\n", " "), "\r", ""))
+    bind h = p_json_open(body)
+    bind why = ""
+    if h >= 0.0 {
+        # hCaptcha needs iframes, canvas and page scripts Horizon does not run: said plainly
+        # instead of a widget that can not be completed
+        if p_json_type(h, "captcha_key") != "" { bind why = "Discord asked for a captcha (hCaptcha) before it would finish this sign-in, and it could not be handed to a phone (" + st_get("dc_cap_why", "no network address") + "). Waiting a while and trying again sometimes works; signing in with a token needs no captcha." }
+        if why == "" { bind why = p_json_get(h, "errors.login.errors.0.message") }
+        if why == "" { bind why = p_json_get(h, "errors.password.errors.0.message") }
+        if why == "" { bind why = p_json_get(h, "errors.content._errors.0.message") }
+        if why == "" { bind why = p_json_get(h, "message") }
+        p_json_close(h)
+    }
+    if why == "" && h < 0.0 { bind why = dc_cf_text(code, body) }
+    if why == "" { bind why = "HTTP " + num_str(code) }
+    return why
+}
+
+# Cloudflare (in front of discord.com) answering with its own HTML page instead of Discord's JSON:
+# a browser check ("Just a moment..."), a block, or its rate limit (error 1015). The browser check
+# needs a full browser and is bound to that browser, so it can not be passed here or on a phone.
+fn dc_cf_text(code, body) {
+    bind lb = str_lower(str_slice(body, 0.0, min(str_len(body), 60000.0)))
+    bind cf = str_find(lb, "cloudflare") >= 0.0 || str_find(lb, "cf-chl") >= 0.0 || str_find(lb, "challenge-platform") >= 0.0 || str_find(lb, "cf-ray") >= 0.0
+    if !cf { return "" }
+    bind ray = ""
+    bind r = str_find(lb, "ray id:")
+    if r >= 0.0 {
+        bind ray = str_trim(str_replace(str_replace(str_slice(body, r + 7.0, 40.0), "<strong>", ""), "<strong class=\"font-semibold\">", ""))
+        bind lt = str_find(ray, "<")
+        if lt >= 0.0 { bind ray = str_trim(str_slice(ray, 0.0, lt)) }
+    }
+    bind tail = " (HTTP " + num_str(code) + sel(ray != "", ", Cloudflare Ray ID " + ray, "") + ")"
+    if str_find(lb, "1015") >= 0.0 || code == 429.0 {
+        return "Cloudflare, in front of Discord, is rate-limiting this network after too many sign-in attempts" + tail + ". Wait 15-30 minutes before trying again; signing in with a token is not affected."
+    }
+    if str_find(lb, "just a moment") >= 0.0 || str_find(lb, "cf-chl") >= 0.0 || str_find(lb, "challenge-platform") >= 0.0 {
+        return "Cloudflare, in front of Discord, answered with its browser check instead of Discord" + tail + ". That check only passes in a full browser (Chrome, Firefox, the phone app) and the pass is tied to that browser, so it can not be solved in Horizon or handed to the phone. It usually clears after waiting a while; signing in with a token avoids it."
+    }
+    return "Cloudflare, in front of Discord, blocked this request" + tail + ". Waiting a while usually helps; signing in with a token avoids it."
+}
+
+fn dc_reply(kind, arg, code, body) {
+    if kind == "login" || kind == "mfa" {
+        bind h = p_json_open(body)
+        if code == 200.0 && h >= 0.0 && p_json_get(h, "token") != "" {
+            dc_signed_in(p_json_get(h, "token"))
+        } else if code == 200.0 && h >= 0.0 && p_json_get(h, "mfa") == "true" {
+            st_set("dc_mfa_ticket", p_json_get(h, "ticket"))
+            st_set("dc_login_msg", "Enter the 6-digit code from your authenticator app.")
+        } else if dc_cap_begin(kind, body) {
+            st_set("dc_login_msg", "")
+        } else {
+            st_set("dc_login_msg", dc_err_text(code, body))
+        }
+        if h >= 0.0 { p_json_close(h) }
+        st_set("dc_busy", "")
+        dc_dirty()
+    } else if kind == "token" {
+        st_set("dc_busy", "")
+        if code == 200.0 {
+            dc_signed_in(arg)
+        } else {
+            st_set("dc_token", "")
+            st_set("dc_login_msg", sel(code == 401.0, "Discord did not accept that token.", dc_err_text(code, body)))
+        }
+        dc_dirty()
+    } else if kind == "qr_login" {
+        bind h = p_json_open(body)
+        bind enc = sel(h >= 0.0, p_json_get(h, "encrypted_token"), "")
+        bind wants_cap = false
+        if h >= 0.0 {
+            if p_json_type(h, "captcha_key") != "" { bind wants_cap = true }
+            p_json_close(h)
+        }
+        if enc == "" && wants_cap {
+            if dc_cap_begin("qr_login", body) {
+                # the phone approved; only the captcha is left -- keep the RSA key for the retry
+                bind ws = st_get("dc_qr_ws", 0.0 - 1.0)
+                if ws >= 0.0 { p_ws_close(ws) }
+                st_set("dc_qr_ws", 0.0 - 1.0)
+                st_set("dc_qr_state", "captcha")
+                dc_dirty()
+                return 0.0
+            }
+        }
+        bind plain = sel(enc != "", p_b64_text(p_rsa_decrypt(st_get("dc_qr_key", 0.0 - 1.0), enc)), "")
+        dc_qr_stop()
+        if plain != "" {
+            dc_signed_in(plain)
+        } else {
+            st_set("dc_login_msg", "The QR code was confirmed on the phone, but Discord did not hand over the session: " + dc_err_text(code, body))
+        }
+        dc_dirty()
+    } else if kind == "history" {
+        if arg != st_get("dc_chan", "") { return 0.0 }
+        dc_msgs_clear()
+        if code == 200.0 {
+            bind h = p_json_open(body)
+            bind n = p_json_len(h, "")
+            bind k = n - 1.0
+            while k >= 0.0 {
+                dc_msg_add(h, num_str(k))
+                bind k = k - 1.0
+            }
+            p_json_close(h)
+            st_set("dc_chan_msg", "")
+        } else if code == 403.0 {
+            st_set("dc_chan_msg", "You can not see the messages in this channel.")
+        } else {
+            st_set("dc_chan_msg", dc_err_text(code, body))
+        }
+        st_set("dc_hist_loading", 0.0)
+        st_set("dc_to_bottom", 1.0)
+        dc_dirty()
+    } else if kind == "up_slot" {
+        dc_up_slot(arg, code, body)
+    } else if kind == "dm_open" {
+        dc_dm_opened(arg, code, body)
+    } else if kind == "send" {
+        if code != 200.0 {
+            bind i = dc_msg_find("pending:" + arg)
+            if i >= 0.0 {
+                st_lset("dcm_text", i, st_lget("dcm_text", i))
+                st_lset("dcm_note", i, "Not sent: " + dc_err_text(code, body))
+            }
+            dc_dirty()
+        }
+    }
+    return 0.0
+}
+
+# ── signing in / out ──
+
+fn dc_signed_in(tok) {
+    st_set("dc_token", tok)
+    # remembered in the keychain (when one is unlocked) unless Sign out on close is on
+    if tok != "fixture" && !app_on("notrace") { kc_app_set("discord", tok) }
+    st_set("dc_login_msg", "")
+    st_set("dc_mfa_ticket", "")
+    st_set("dc_cap_tries", 0.0)
+    dc_cap_cancel("")
+    st_set("dc_login_msg", "")
+    dc_qr_stop()
+    dc_connect()
+    dc_dirty()
+    return 0.0
+}
+
+# forget everything; `revoke`: tell Discord to end this session (the token stops working)
+fn dc_sign_out(revoke) {
+    # a real sign-out (not Horizon closing) also forgets the session kept in the keychain
+    if revoke { kc_app_set("discord", "") }
+    if revoke && dc_on() {
+        dc_req("logout", "POST", "/auth/logout", "{\"provider\":null,\"voip_provider\":null}", "")
+    }
+    dcv_shutdown()
+    dc_audio_shutdown()
+    st_lclear("dcml")
+    st_set("dcml_g", "")
+    st_set("dc_draft", "")
+    bind ws = st_get("dc_ws", 0.0 - 1.0)
+    if ws >= 0.0 { p_ws_close(ws) }
+    st_set("dc_ws", 0.0 - 1.0)
+    st_set("dc_token", "")
+    st_set("dc_ready", 0.0)
+    st_set("dc_seq", "null")
+    st_set("dc_hb", 0.0)
+    st_set("dc_chan", "")
+    st_set("dc_guild", "@me")
+    st_set("dc_me", "")
+    st_lclear("dcg_id")
+    st_lclear("dcdm")
+    st_lclear("dcfr")
+    st_set("dc_side", "")
+    dc_msgs_clear()
+    dc_qr_stop()
+    dc_dirty()
+    return 0.0
+}
+
+# Horizon is closing: revoke the session and wait (at most 4 s) for Discord to hear it
+fn dc_shutdown(revoke) {
+    dc_cap_cancel("")
+    if !dc_on() {
+        dc_qr_stop()
+        return 0.0
+    }
+    if revoke {
+        st_lclear("dcj_id")
+        st_lclear("dcj_kind")
+        st_lclear("dcj_arg")
+        dc_sign_out(true)
+        bind t0 = p_now()
+        while st_llen("dcj_id") > 0.5 && p_now() - t0 < 4.0 {
+            dc_jobs_tick()
+            sleep(0.05)
+        }
+    } else {
+        dc_sign_out(false)
+    }
+    return 0.0
+}
+
+# ── the QR sign-in (Discord's remote-auth gateway): the phone app scans, the token comes back
+# sealed to an RSA key made here for this one sign-in ──
+
+fn dc_qr_start() {
+    dc_qr_stop()
+    bind k = p_rsa_new()
+    if k < 0.0 { return 0.0 }
+    st_set("dc_qr_key", k)
+    st_set("dc_qr_ws", p_ws_open(DC_RA(), "Origin: https://discord.com\nUser-Agent: " + DC_UA()))
+    st_set("dc_qr_state", "connecting")
+    st_set("dc_qr_url", "")
+    st_set("dc_qr_user", "")
+    st_set("dc_qr_hb", 0.0)
+    return 0.0
+}
+
+fn dc_qr_stop() {
+    bind ws = st_get("dc_qr_ws", 0.0 - 1.0)
+    if ws >= 0.0 { p_ws_close(ws) }
+    bind k = st_get("dc_qr_key", 0.0 - 1.0)
+    if k >= 0.0 && st_get("dc_qr_keep", 0.0) < 0.5 { p_rsa_free(k) }
+    st_set("dc_qr_ws", 0.0 - 1.0)
+    st_set("dc_qr_state", "")
+    return 0.0
+}
+
+# ── a captcha solved on the phone: Horizon can not run hCaptcha (iframes, canvas, its
+# proof-of-work scripts), so when Discord asks for one LingOS serves a one-page site on the
+# local network (the kernel's capsrv, a random path per sign-in), shows it as a QR code, a
+# person solves the real hCaptcha in the phone's browser, the page hands the answer back and
+# the same sign-in is sent again with it ──
+
+fn dc_js_str(s) { return str_replace(dc_q(s), "</", "<\\/") }
+
+fn dc_cap_page(sitekey, rqdata) {
+    bind css = "body{background:#313338;color:#dbdee1;font-family:system-ui,sans-serif;margin:0;padding:24px;text-align:center}h1{font-size:20px;color:#fff}p{line-height:1.45}#c{display:inline-block;margin:18px 0}#s{font-weight:600}.ok{color:#23a55a}.bad{color:#f23f43}"
+    bind js = "var SK=" + dc_js_str(sitekey) + ",RQ=" + dc_js_str(rqdata) + ";" +
+        "function say(t,c){var e=document.getElementById('s');e.textContent=t;e.className=c||'';}" +
+        "function done(t){say('Sending the answer to LingOS...');" +
+        "fetch('{ANSWER_PATH}',{method:'POST',headers:{'Content-Type':'text/plain'},body:t})" +
+        ".then(function(r){if(r.ok){say('Done. Go back to LingOS: Horizon is signing you in.','ok');}else{say('LingOS did not take the answer (HTTP '+r.status+').','bad');}})" +
+        ".catch(function(e){say('Could not reach LingOS: '+e,'bad');});}" +
+        "function go(){try{var id=hcaptcha.render('c',{sitekey:SK,theme:'dark',callback:done," +
+        "'expired-callback':function(){say('The captcha expired; solve it again.','bad');}," +
+        "'error-callback':function(e){say('hCaptcha error: '+e,'bad');}});" +
+        "if(RQ){hcaptcha.setData(id,{rqdata:RQ});}say('Solve the captcha.');}catch(e){say('hCaptcha did not start: '+e,'bad');}}"
+    return "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>Discord captcha for LingOS</title><style>" + css + "</style></head><body>" +
+        "<h1>Discord sign-in on LingOS</h1><p>Discord wants a captcha before it signs Horizon in. Solve it here; the answer goes back to your LingOS computer, nowhere else.</p>" +
+        "<div id=\"c\"></div><p id=\"s\">Loading hCaptcha...</p>" +
+        "<script>" + js + "</script><script src=\"https://js.hcaptcha.com/1/api.js?onload=go&render=explicit\" async defer></script></body></html>"
+}
+
+# Discord's answer `resp` asked for a captcha on sign-in request `kind`: start the phone page.
+# false when it can not be done (no sitekey, not hCaptcha, no server on this platform)
+fn dc_cap_begin(kind, resp) {
+    bind h = p_json_open(resp)
+    if h < 0.0 { return false }
+    bind sk = p_json_get(h, "captcha_sitekey")
+    bind svc = p_json_get(h, "captcha_service")
+    bind rq = p_json_get(h, "captcha_rqdata")
+    bind rqt = p_json_get(h, "captcha_rqtoken")
+    bind sid = p_json_get(h, "captcha_session_id")
+    p_json_close(h)
+    if sk == "" {
+        st_set("dc_cap_why", "Discord sent no captcha key")
+        return false
+    }
+    if svc != "" && svc != "hcaptcha" {
+        st_set("dc_cap_why", "Discord wants a " + svc + " captcha, not hCaptcha")
+        return false
+    }
+    if st_get("dc_cap_tries", 0.0) >= 3.0 {
+        st_set("dc_cap_why", "three captchas in a row were not accepted")
+        st_set("dc_cap_tries", 0.0)
+        return false
+    }
+    bind url = p_capsrv_start(dc_cap_page(sk, rq))
+    if url == "" {
+        st_set("dc_cap_why", sel(p_net_apps(), "LingOS has no network address yet", "this needs Horizon on LingOS"))
+        return false
+    }
+    st_set("dc_cap_url", url)
+    st_set("dc_cap_kind", kind)
+    st_set("dc_cap_rqt", rqt)
+    st_set("dc_cap_sid", sid)
+    st_set("dc_cap_hits", 0.0)
+    st_set("dc_cap_until", p_now() + 600.0)
+    st_set("dc_cap_tries", st_get("dc_cap_tries", 0.0) + 1.0)
+    dc_dirty()
+    return true
+}
+
+fn dc_cap_cancel(msg) {
+    if st_get("dc_cap_url", "") != "" { p_capsrv_stop() }
+    st_set("dc_cap_url", "")
+    if st_get("dc_qr_state", "") == "captcha" { st_set("dc_qr_state", "") }
+    if msg != "" { st_set("dc_login_msg", msg) }
+    dc_dirty()
+    return 0.0
+}
+
+fn dc_cap_tick() {
+    if st_get("dc_cap_url", "") == "" { return 0.0 }
+    # signed in some other way (QR code, token, a second try) while the phone page was up:
+    # the captcha server on port 8642 is not needed any more
+    if dc_on() && st_get("dc_ready", 0.0) > 0.5 {
+        dc_cap_cancel("")
+        return 0.0
+    }
+    bind tok = p_capsrv_poll()
+    bind hits = p_capsrv_hits()
+    if hits != st_get("dc_cap_hits", 0.0) {
+        st_set("dc_cap_hits", hits)
+        dc_dirty()
+    }
+    if tok != "" {
+        p_capsrv_stop()
+        st_set("dc_cap_url", "")
+        bind kind = st_get("dc_cap_kind", "login")
+        bind xh = "X-Captcha-Key: " + str_replace(str_replace(tok, "\n", ""), "\r", "")
+        if st_get("dc_cap_rqt", "") != "" { bind xh = xh + "\nX-Captcha-Rqtoken: " + st_get("dc_cap_rqt", "") }
+        if st_get("dc_cap_sid", "") != "" { bind xh = xh + "\nX-Captcha-Session-Id: " + st_get("dc_cap_sid", "") }
+        st_set("dc_busy", "Captcha solved on the phone. Signing in...")
+        st_set("dc_login_msg", "")
+        dc_req_x(kind, st_get("dc_lr_m:" + kind, "POST"), st_get("dc_lr_p:" + kind, "/auth/login"), st_get("dc_lr_b:" + kind, ""), "", xh)
+        dc_dirty()
+    } else if p_now() > st_get("dc_cap_until", 0.0) {
+        dc_cap_cancel("The captcha page on the phone timed out. Sign in again to get a new one.")
+    }
+    return 0.0
+}
+
+fn dc_cap_html() {
+    bind url = st_get("dc_cap_url", "")
+    bind out = "<div class=\"box\" style=\"flex:0 0 300px;text-align:center\"><h2>Solve the captcha on your phone</h2>"
+    bind out = out + "<div class=\"qr\">" + p_qr_svg(url) + "</div>"
+    bind out = out + "<p class=\"tip\">Discord wants a captcha that Horizon can not show. Scan this with your phone's camera (the phone must be on the same network as this computer), solve the captcha there, and Horizon finishes signing in.</p>"
+    bind out = out + "<p class=\"tip\" style=\"word-break:break-all\">" + html_text(url) + "</p>"
+    if st_get("dc_cap_hits", 0.0) > 0.5 { bind out = out + "<p class=\"ok\">Opened on the phone. Waiting for the captcha...</p>" }
+    return out + "<p><a href=\"about:discord/capcancel\">Cancel</a></p></div>"
+}
+
+fn dc_qr_tick() {
+    bind ws = st_get("dc_qr_ws", 0.0 - 1.0)
+    if ws < 0.0 { return 0.0 }
+    bind state = p_ws_state(ws)
+    if str_starts_with(state, "closed") || str_starts_with(state, "error") {
+        p_ws_close(ws)
+        st_set("dc_qr_ws", 0.0 - 1.0)
+        if st_get("dc_qr_state", "") != "login" {
+            st_set("dc_qr_state", "expired")
+            dc_dirty()
+        }
+        return 0.0
+    }
+    bind hb = st_get("dc_qr_hb", 0.0)
+    if hb > 0.0 && p_now() >= st_get("dc_qr_hb_at", 0.0) {
+        p_ws_send(ws, "{\"op\":\"heartbeat\"}")
+        st_set("dc_qr_hb_at", p_now() + hb)
+    }
+    bind m = p_ws_recv(ws)
+    bind guard = 0.0
+    while m != "" && guard < 20.0 {
+        bind h = p_json_open(m)
+        bind op = p_json_get(h, "op")
+        if op == "hello" {
+            st_set("dc_qr_hb", p_json_num(h, "heartbeat_interval") / 1000.0)
+            st_set("dc_qr_hb_at", p_now() + st_get("dc_qr_hb", 30.0))
+            p_ws_send(ws, "{\"op\":\"init\",\"encoded_public_key\":" + dc_q(p_rsa_public(st_get("dc_qr_key", 0.0 - 1.0))) + "}")
+        } else if op == "nonce_proof" {
+            bind nonce = p_rsa_decrypt(st_get("dc_qr_key", 0.0 - 1.0), p_json_get(h, "encrypted_nonce"))
+            p_ws_send(ws, "{\"op\":\"nonce_proof\",\"proof\":" + dc_q(p_sha256_b64url(nonce)) + "}")
+        } else if op == "pending_remote_init" {
+            st_set("dc_qr_url", "https://discord.com/ra/" + p_json_get(h, "fingerprint"))
+            st_set("dc_qr_state", "scan")
+            dc_dirty()
+        } else if op == "pending_ticket" {
+            bind who = p_b64_text(p_rsa_decrypt(st_get("dc_qr_key", 0.0 - 1.0), p_json_get(h, "encrypted_user_payload")))
+            bind parts = str_split(who, ":")
+            st_set("dc_qr_user", sel(len(parts) >= 4.0, list_get(parts, 3.0), "you"))
+            st_set("dc_qr_state", "confirm")
+            dc_dirty()
+        } else if op == "pending_login" {
+            st_set("dc_qr_state", "login")
+            st_set("dc_qr_keep", 1.0)
+            dc_req("qr_login", "POST", "/users/@me/remote-auth/login", "{\"ticket\":" + dc_q(p_json_get(h, "ticket")) + "}", "")
+            dc_dirty()
+        } else if op == "cancel" {
+            st_set("dc_qr_state", "cancelled")
+            dc_dirty()
+        }
+        p_json_close(h)
+        bind m = p_ws_recv(ws)
+        bind guard = guard + 1.0
+    }
+    return 0.0
+}
+
+# ── the gateway: READY gives the servers, channels and DMs; events keep them current ──
+
+fn dc_connect() {
+    bind ws = st_get("dc_ws", 0.0 - 1.0)
+    if ws >= 0.0 { p_ws_close(ws) }
+    st_set("dc_ws", p_ws_open(DC_GW(), "User-Agent: " + DC_UA() + "\nOrigin: https://discord.com"))
+    st_set("dc_seq", "null")
+    st_set("dc_hb", 0.0)
+    st_set("dc_gw_at", p_now())
+    return 0.0
+}
+
+fn dc_identify() {
+    bind ws = st_get("dc_ws", 0.0 - 1.0)
+    bind props = "{\"os\":\"Windows\",\"browser\":\"Horizon\",\"device\":\"\",\"system_locale\":\"en-US\",\"browser_user_agent\":" + dc_q(DC_UA()) + ",\"browser_version\":\"0.1\",\"os_version\":\"10\",\"referrer\":\"\",\"referring_domain\":\"\",\"release_channel\":\"stable\",\"client_build_number\":0}"
+    p_ws_send(ws, "{\"op\":2,\"d\":{\"token\":" + dc_q(dc_token()) + ",\"capabilities\":0,\"properties\":" + props + ",\"presence\":{\"status\":\"online\",\"since\":0,\"activities\":[],\"afk\":false},\"compress\":false,\"client_state\":{\"guild_versions\":{}}}}")
+    return 0.0
+}
+
+fn dc_gw_tick() {
+    bind ws = st_get("dc_ws", 0.0 - 1.0)
+    if ws < 0.0 || !dc_on() { return 0.0 }
+    bind state = p_ws_state(ws)
+    if str_starts_with(state, "closed") || str_starts_with(state, "error") {
+        p_ws_close(ws)
+        st_set("dc_ws", 0.0 - 1.0)
+        if str_find(state, "4004") >= 0.0 {
+            dc_sign_out(false)
+            kc_app_set("discord", "")
+            st_set("dc_login_msg", "Discord ended this session (the token is no longer valid). Sign in again.")
+            return 0.0
+        }
+        # anything else: connect again in a few seconds
+        st_set("dc_gw_note", "reconnecting (" + state + ")")
+        st_set("dc_reconnect_at", p_now() + 4.0)
+        dc_dirty()
+        return 0.0
+    }
+    bind hb = st_get("dc_hb", 0.0)
+    if hb > 0.0 && p_now() >= st_get("dc_hb_at", 0.0) {
+        p_ws_send(ws, "{\"op\":1,\"d\":" + st_get("dc_seq", "null") + "}")
+        st_set("dc_hb_at", p_now() + hb)
+    }
+    bind m = p_ws_recv(ws)
+    bind guard = 0.0
+    while m != "" && guard < 60.0 {
+        dc_gw_msg(m)
+        bind m = sel(guard < 59.0, p_ws_recv(ws), "")
+        bind guard = guard + 1.0
+    }
+    return 0.0
+}
+
+fn dc_gw_msg(m) {
+    bind h = p_json_open(m)
+    if h < 0.0 { return 0.0 }
+    bind op = p_json_num(h, "op")
+    bind s = p_json_get(h, "s")
+    if s != "" { st_set("dc_seq", s) }
+    if op == 10.0 {
+        bind iv = p_json_num(h, "d.heartbeat_interval") / 1000.0
+        st_set("dc_hb", iv)
+        st_set("dc_hb_at", p_now() + iv * 0.5)
+        dc_identify()
+    } else if op == 1.0 {
+        p_ws_send(st_get("dc_ws", 0.0 - 1.0), "{\"op\":1,\"d\":" + st_get("dc_seq", "null") + "}")
+    } else if op == 7.0 || op == 9.0 {
+        dc_connect()
+    } else if op == 0.0 {
+        dc_event(p_json_get(h, "t"), h)
+    }
+    p_json_close(h)
+    return 0.0
+}
+
+fn dc_user_put(h, base) {
+    bind id = p_json_get(h, base + ".id")
+    if id == "" { return "" }
+    bind name = p_json_get(h, base + ".global_name")
+    if name == "" { bind name = p_json_get(h, base + ".username") }
+    st_set("dcu_n:" + id, name)
+    st_set("dcu_a:" + id, p_json_get(h, base + ".avatar"))
+    return id
+}
+
+fn dc_guild_add(h, base) {
+    bind gid = p_json_get(h, base + ".id")
+    if gid == "" || st_get("dcg_has:" + gid, 0.0) > 0.5 { return 0.0 }
+    bind name = p_json_get(h, base + ".name")
+    if name == "" { bind name = p_json_get(h, base + ".properties.name") }
+    bind icon = p_json_get(h, base + ".icon")
+    if icon == "" { bind icon = p_json_get(h, base + ".properties.icon") }
+    st_set("dcg_has:" + gid, 1.0)
+    st_set("dcg_n:" + gid, name)
+    st_set("dcg_i:" + gid, icon)
+    # the server's boost level raises its upload limit (dc_up_limit)
+    bind tier = p_json_get(h, base + ".premium_tier")
+    if tier == "" { bind tier = p_json_get(h, base + ".properties.premium_tier") }
+    st_set("dcg_tier:" + gid, to_number(sel(tier == "", "0", tier)))
+    st_lpush("dcg_id", gid)
+    st_lclear("dcgc:" + gid)
+    bind n = p_json_len(h, base + ".channels")
+    bind k = 0.0
+    while k < n {
+        dc_chan_put(h, base + ".channels." + num_str(k), gid)
+        bind k = k + 1.0
+    }
+    bind n = p_json_len(h, base + ".voice_states")
+    bind k = 0.0
+    while k < n {
+        dcv_vs_put(h, base + ".voice_states." + num_str(k))
+        bind k = k + 1.0
+    }
+    # the server's own emoji (for the picker) and the presences it came with
+    st_lclear("dcge:" + gid)
+    bind n = p_json_len(h, base + ".emojis")
+    bind k = 0.0
+    while k < n && k < 60.0 {
+        bind e = base + ".emojis." + num_str(k)
+        st_lpush("dcge:" + gid, sel(p_json_get(h, e + ".animated") == "true", "a", "") + ":" + p_json_get(h, e + ".name") + ":" + p_json_get(h, e + ".id"))
+        bind k = k + 1.0
+    }
+    bind n = p_json_len(h, base + ".roles")
+    bind k = 0.0
+    while k < n {
+        st_set("dcr_n:" + p_json_get(h, base + ".roles." + num_str(k) + ".id"), p_json_get(h, base + ".roles." + num_str(k) + ".name"))
+        bind k = k + 1.0
+    }
+    bind n = p_json_len(h, base + ".presences")
+    bind k = 0.0
+    while k < n {
+        bind pu = p_json_get(h, base + ".presences." + num_str(k) + ".user.id")
+        if pu != "" { st_set("dcp:" + pu, p_json_get(h, base + ".presences." + num_str(k) + ".status")) }
+        bind k = k + 1.0
+    }
+    return 0.0
+}
+
+# ── presence: who is online, idle, busy (dnd) or offline ──
+
+fn dc_ready_presences(h) {
+    bind n = p_json_len(h, "d.presences")
+    bind k = 0.0
+    while k < n {
+        bind b = "d.presences." + num_str(k)
+        bind uid = p_json_get(h, b + ".user.id")
+        if uid == "" { bind uid = p_json_get(h, b + ".user_id") }
+        if uid != "" { st_set("dcp:" + uid, p_json_get(h, b + ".status")) }
+        bind k = k + 1.0
+    }
+    bind n = p_json_len(h, "d.merged_presences.friends")
+    bind k = 0.0
+    while k < n {
+        bind b = "d.merged_presences.friends." + num_str(k)
+        st_set("dcp:" + p_json_get(h, b + ".user_id"), p_json_get(h, b + ".status"))
+        bind k = k + 1.0
+    }
+    bind gn = p_json_len(h, "d.merged_presences.guilds")
+    bind g = 0.0
+    while g < gn {
+        bind n = p_json_len(h, "d.merged_presences.guilds." + num_str(g))
+        bind k = 0.0
+        while k < n {
+            bind b = "d.merged_presences.guilds." + num_str(g) + "." + num_str(k)
+            st_set("dcp:" + p_json_get(h, b + ".user_id"), p_json_get(h, b + ".status"))
+            bind k = k + 1.0
+        }
+        bind g = g + 1.0
+    }
+    return 0.0
+}
+
+fn dc_status(uid) {
+    bind s = st_get("dcp:" + uid, "")
+    if s == "online" || s == "idle" || s == "dnd" { return s }
+    return "offline"
+}
+
+fn dc_status_word(s) {
+    if s == "dnd" { return "Do not disturb" }
+    if s == "idle" { return "Idle" }
+    if s == "online" { return "Online" }
+    return "Offline"
+}
+
+# an avatar with its presence dot
+fn dc_av_dot(uid, cls) {
+    bind s = dc_status(uid)
+    return "<span class=\"avw " + cls + "\" title=\"" + dc_status_word(s) + "\"><img src=\"" + dc_avatar(uid) + "\" alt=\"\"><span class=\"dot " + s + "\"></span></span>"
+}
+
+# the member list of a server's channel: Discord sends it only when asked (op 14, the visible range)
+fn dc_members_ask(gid, cid) {
+    if gid == "" || gid == "@me" { return 0.0 }
+    if st_get("dcml_g", "") != gid {
+        st_set("dcml_g", gid)
+        st_lclear("dcml")
+    }
+    dc_gw_send("{\"op\":14,\"d\":{\"guild_id\":" + dc_q(gid) + ",\"typing\":true,\"threads\":false,\"activities\":true,\"members\":[],\"channels\":{" + dc_q(cid) + ":[[0,99]]}}}")
+    return 0.0
+}
+
+# one row of the list from an item: "g|name|count" or "m|uid|nick"
+fn dc_ml_item(h, b) {
+    if p_json_type(h, b + ".group") == "obj" {
+        bind id = p_json_get(h, b + ".group.id")
+        bind name = sel(id == "online", "Online", sel(id == "offline", "Offline", st_get("dcr_n:" + id, "Members")))
+        return "g|" + name + "|" + p_json_get(h, b + ".group.count")
+    }
+    bind uid = dc_user_put(h, b + ".member.user")
+    if uid == "" { return "" }
+    bind ps = p_json_get(h, b + ".member.presence.status")
+    if ps != "" { st_set("dcp:" + uid, ps) }
+    return "m|" + uid + "|" + p_json_get(h, b + ".member.nick")
+}
+
+fn dc_ml_list() {
+    bind out = []
+    bind n = st_llen("dcml")
+    bind k = 0.0
+    while k < n {
+        bind out = list_push(out, st_lget("dcml", k))
+        bind k = k + 1.0
+    }
+    return out
+}
+
+fn dc_ml_store(rows) {
+    st_lclear("dcml")
+    bind k = 0.0
+    while k < len(rows) {
+        st_lpush("dcml", list_get(rows, k))
+        bind k = k + 1.0
+    }
+    return 0.0
+}
+
+fn dc_member_list(h) {
+    bind gid = p_json_get(h, "d.guild_id")
+    if gid != st_get("dcml_g", "") {
+        if gid != st_get("dc_guild", "") { return 0.0 }
+        st_set("dcml_g", gid)
+        st_lclear("dcml")
+    }
+    # group names (roles shown apart)
+    bind n = p_json_len(h, "d.groups")
+    bind rows = dc_ml_list()
+    bind on = p_json_len(h, "d.ops")
+    bind o = 0.0
+    while o < on {
+        bind b = "d.ops." + num_str(o)
+        bind op = p_json_get(h, b + ".op")
+        if op == "SYNC" {
+            bind start = p_json_num(h, b + ".range.0")
+            bind items = p_json_len(h, b + ".items")
+            # rows before the range stay, the range is replaced
+            bind keep = []
+            bind k = 0.0
+            while k < start && k < len(rows) {
+                bind keep = list_push(keep, list_get(rows, k))
+                bind k = k + 1.0
+            }
+            bind k = 0.0
+            while k < items {
+                bind r = dc_ml_item(h, b + ".items." + num_str(k))
+                if r != "" { bind keep = list_push(keep, r) }
+                bind k = k + 1.0
+            }
+            bind rows = keep
+        } else if op == "INSERT" || op == "UPDATE" {
+            bind at = p_json_num(h, b + ".index")
+            bind r = dc_ml_item(h, b + ".item")
+            if r != "" {
+                bind out = []
+                bind k = 0.0
+                while k < len(rows) {
+                    if k == at {
+                        bind out = list_push(out, r)
+                        if op == "INSERT" { bind out = list_push(out, list_get(rows, k)) }
+                    } else {
+                        bind out = list_push(out, list_get(rows, k))
+                    }
+                    bind k = k + 1.0
+                }
+                if at >= len(rows) { bind out = list_push(out, r) }
+                bind rows = out
+            }
+        } else if op == "DELETE" {
+            bind at = p_json_num(h, b + ".index")
+            bind out = []
+            bind k = 0.0
+            while k < len(rows) {
+                if k != at { bind out = list_push(out, list_get(rows, k)) }
+                bind k = k + 1.0
+            }
+            bind rows = out
+        }
+        bind o = o + 1.0
+    }
+    dc_ml_store(rows)
+    return 0.0
+}
+
+fn dc_members_html() {
+    bind n = st_llen("dcml")
+    bind out = "<div class=\"mem\"><div class=\"memh\">Members</div>"
+    if n < 0.5 { return out + "<div class=\"tip\" style=\"padding:8px 14px\">Asking Discord who is here...</div></div>" }
+    bind rows = dc_rows() + 4.0
+    bind k = 0.0
+    bind shown = 0.0
+    while k < n && shown < rows {
+        bind f = str_split(st_lget("dcml", k), "|")
+        if list_get(f, 0.0) == "g" {
+            bind out = out + "<div class=\"cat\">" + html_text(list_get(f, 1.0)) + " &mdash; " + html_text(list_get(f, 2.0)) + "</div>"
+        } else {
+            bind uid = list_get(f, 1.0)
+            bind nick = sel(len(f) > 2.0, list_get(f, 2.0), "")
+            if nick == "" { bind nick = st_get("dcu_n:" + uid, "someone") }
+            bind s = dc_status(uid)
+            bind out = out + "<div class=\"mrow" + sel(s == "offline", " offl", "") + "\">" + dc_av_dot(uid, "sm") + "<span>" + html_text(nick) + "</span></div>"
+        }
+        bind shown = shown + 1.0
+        bind k = k + 1.0
+    }
+    return out + "</div>"
+}
+
+fn dc_chan_put(h, base, gid) {
+    bind cid = p_json_get(h, base + ".id")
+    if cid == "" { return 0.0 }
+    if st_get("dcc_t:" + cid, "") == "" && gid != "" { st_lpush("dcgc:" + gid, cid) }
+    st_set("dcc_n:" + cid, p_json_get(h, base + ".name"))
+    st_set("dcc_t:" + cid, num_str(p_json_num(h, base + ".type")))
+    st_set("dcc_p:" + cid, p_json_num(h, base + ".position"))
+    st_set("dcc_par:" + cid, p_json_get(h, base + ".parent_id"))
+    st_set("dcc_g:" + cid, gid)
+    st_set("dcc_topic:" + cid, p_json_get(h, base + ".topic"))
+    return 0.0
+}
+
+# a DM or group DM: its label is the group's name or the people in it
+fn dc_dm_add(h, base, front) {
+    bind cid = p_json_get(h, base + ".id")
+    if cid == "" || st_get("dcdm_has:" + cid, 0.0) > 0.5 { return 0.0 }
+    st_set("dcdm_has:" + cid, 1.0)
+    st_set("dcc_t:" + cid, num_str(p_json_num(h, base + ".type")))
+    st_set("dcc_g:" + cid, "@me")
+    bind label = p_json_get(h, base + ".name")
+    bind av = ""
+    bind n = p_json_len(h, base + ".recipients")
+    bind names = ""
+    bind k = 0.0
+    while k < n {
+        bind uid = dc_user_put(h, base + ".recipients." + num_str(k))
+        bind names = names + sel(names == "", "", ", ") + st_get("dcu_n:" + uid, "")
+        if k == 0.0 { bind av = uid }
+        bind k = k + 1.0
+    }
+    bind n = p_json_len(h, base + ".recipient_ids")
+    bind k = 0.0
+    while k < n {
+        bind uid = p_json_get(h, base + ".recipient_ids." + num_str(k))
+        bind names = names + sel(names == "", "", ", ") + st_get("dcu_n:" + uid, "someone")
+        if k == 0.0 { bind av = uid }
+        bind k = k + 1.0
+    }
+    if label == "" { bind label = names }
+    if label == "" { bind label = "Direct message" }
+    st_set("dcc_n:" + cid, label)
+    st_set("dcdm_av:" + cid, av)
+    st_set("dcdm_last:" + cid, p_json_get(h, base + ".last_message_id"))
+    if front {
+        dc_dm_front(cid)
+    } else {
+        st_lpush("dcdm", cid)
+    }
+    return 0.0
+}
+
+# snowflakes are compared as text: a longer one is newer, then the larger
+fn dc_newer(a, b) {
+    if str_len(a) != str_len(b) { return str_len(a) > str_len(b) }
+    return a > b
+}
+
+fn dc_dm_front(cid) {
+    bind out = [cid]
+    bind n = st_llen("dcdm")
+    bind k = 0.0
+    while k < n {
+        if st_lget("dcdm", k) != cid { bind out = list_push(out, st_lget("dcdm", k)) }
+        bind k = k + 1.0
+    }
+    st_lclear("dcdm")
+    bind k = 0.0
+    while k < len(out) {
+        st_lpush("dcdm", list_get(out, k))
+        bind k = k + 1.0
+    }
+    return 0.0
+}
+
+# ── friends: Discord's relationships of type 1 (READY d.relationships, RELATIONSHIP_ADD /
+# _UPDATE / _REMOVE). The sidebar's Friends tab lists them online first (online, idle, busy,
+# then offline), A-Z within each; sorted again only when a friend or a presence changes. ──
+
+fn dc_friend_put(h, base) {
+    bind uid = p_json_get(h, base + ".user_id")
+    if uid == "" { bind uid = p_json_get(h, base + ".id") }
+    if p_json_get(h, base + ".user.id") != "" { bind uid = dc_user_put(h, base + ".user") }
+    if uid == "" { return 0.0 }
+    bind nick = p_json_get(h, base + ".nickname")
+    st_set("dcfr_nick:" + uid, sel(nick == "null", "", nick))
+    if p_json_num(h, base + ".type") != 1.0 {
+        dc_friend_drop(uid)
+        return 0.0
+    }
+    if st_get("dcfr_has:" + uid, 0.0) < 0.5 {
+        st_set("dcfr_has:" + uid, 1.0)
+        st_lpush("dcfr", uid)
+    }
+    st_set("dcfr_dirty", 1.0)
+    return 0.0
+}
+
+fn dc_friend_drop(uid) {
+    if st_get("dcfr_has:" + uid, 0.0) < 0.5 { return 0.0 }
+    st_set("dcfr_has:" + uid, 0.0)
+    bind keep = []
+    bind n = st_llen("dcfr")
+    bind k = 0.0
+    while k < n {
+        if st_lget("dcfr", k) != uid { bind keep = list_push(keep, st_lget("dcfr", k)) }
+        bind k = k + 1.0
+    }
+    st_lclear("dcfr")
+    bind k = 0.0
+    while k < len(keep) {
+        st_lpush("dcfr", list_get(keep, k))
+        bind k = k + 1.0
+    }
+    return 0.0
+}
+
+fn dc_friend_name(uid) {
+    bind nick = st_get("dcfr_nick:" + uid, "")
+    if nick != "" { return nick }
+    return st_get("dcu_n:" + uid, "someone")
+}
+
+fn dc_status_rank(uid) {
+    bind s = dc_status(uid)
+    if s == "online" { return 0.0 }
+    if s == "idle" { return 1.0 }
+    if s == "dnd" { return 2.0 }
+    return 3.0
+}
+
+# a character's place for sorting names: printable ASCII in code order, anything else
+# (accents, CJK, emoji) after it, in the order of first appearance kept by the caller
+fn dc_ord(ch) {
+    bind p = str_find(" !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~", ch)
+    if p >= 0.0 { return p }
+    return 200.0
+}
+
+# text order: < 0 when a sorts first (Ling's own < on strings compares numbers)
+fn dc_cmp(a, b) {
+    if a == b { return 0.0 }
+    bind n = min(str_len(a), str_len(b))
+    bind k = 0.0
+    while k < n {
+        bind ca = dc_ord(str_slice(a, k, 1.0))
+        bind cb = dc_ord(str_slice(b, k, 1.0))
+        if ca != cb { return ca - cb }
+        bind k = k + 1.0
+    }
+    return str_len(a) - str_len(b)
+}
+
+# a before b: by status, then by name (case left out), then by id so the order is stable
+fn dc_friend_before(a, b) {
+    bind ra = dc_status_rank(a)
+    bind rb = dc_status_rank(b)
+    if ra != rb { return ra < rb }
+    bind c = dc_cmp(str_lower(dc_friend_name(a)), str_lower(dc_friend_name(b)))
+    if c != 0.0 { return c < 0.0 }
+    return dc_cmp(a, b) < 0.0
+}
+
+fn dc_friends() {
+    bind ids = []
+    bind n = st_llen("dcfr")
+    bind k = 0.0
+    while k < n {
+        bind ids = list_push(ids, st_lget("dcfr", k))
+        bind k = k + 1.0
+    }
+    if st_get("dcfr_dirty", 0.0) < 0.5 { return ids }
+    st_set("dcfr_dirty", 0.0)
+    # insertion sort: a few hundred friends at most, and the list is nearly sorted already
+    bind i = 1.0
+    while i < len(ids) {
+        bind cur = list_get(ids, i)
+        bind j = i
+        while j > 0.0 && dc_friend_before(cur, list_get(ids, j - 1.0)) {
+            bind ids = list_set(ids, j, list_get(ids, j - 1.0))
+            bind j = j - 1.0
+        }
+        bind ids = list_set(ids, j, cur)
+        bind i = i + 1.0
+    }
+    st_lclear("dcfr")
+    bind k = 0.0
+    while k < len(ids) {
+        st_lpush("dcfr", list_get(ids, k))
+        bind k = k + 1.0
+    }
+    return ids
+}
+
+fn dc_friends_online() {
+    bind c = 0.0
+    bind n = st_llen("dcfr")
+    bind k = 0.0
+    while k < n {
+        if dc_status(st_lget("dcfr", k)) != "offline" { bind c = c + 1.0 }
+        bind k = k + 1.0
+    }
+    return c
+}
+
+# a friend clicked: the DM with them, opened by Discord first if there is none yet
+fn dc_friend_open(uid) {
+    bind n = st_llen("dcdm")
+    bind k = 0.0
+    while k < n {
+        bind cid = st_lget("dcdm", k)
+        if st_get("dcc_t:" + cid, "") == "1" && st_get("dcdm_av:" + cid, "") == uid {
+            dc_open_chan(cid)
+            return 0.0
+        }
+        bind k = k + 1.0
+    }
+    st_set("dc_chan_msg", "Opening a conversation with " + dc_friend_name(uid) + "...")
+    dc_req("dm_open", "POST", "/users/@me/channels", "{\"recipients\":[" + dc_q(uid) + "]}", uid)
+    return 0.0
+}
+
+fn dc_dm_opened(uid, code, body) {
+    bind h = p_json_open(body)
+    bind cid = ""
+    if h >= 0.0 {
+        bind cid = p_json_get(h, "id")
+        p_json_close(h)
+    }
+    if code != 200.0 || cid == "" {
+        st_set("dc_chan_msg", "Could not open the conversation: " + dc_err_text(code, body))
+        dc_dirty()
+        return 0.0
+    }
+    if st_get("dcdm_has:" + cid, 0.0) < 0.5 {
+        st_set("dcdm_has:" + cid, 1.0)
+        st_set("dcc_t:" + cid, "1")
+        st_set("dcc_g:" + cid, "@me")
+        st_set("dcc_n:" + cid, dc_friend_name(uid))
+        st_set("dcdm_av:" + cid, uid)
+        st_lpush("dcdm", cid)
+        dc_dm_front(cid)
+    }
+    dc_open_chan(cid)
+    dc_dirty()
+    return 0.0
+}
+
+# the mouse wheel over Discord's server column or sidebar scrolls that list, not the page
+fn dc_wheel(mx, my, wheel) {
+    if !dc_showing() || !dc_on() || my < page_top() { return false }
+    if mx >= 64.0 && mx < 300.0 {
+        st_set("dc_cs", max(0.0, st_get("dc_cs", 0.0) - wheel * 3.0))
+        dc_dirty()
+        return true
+    }
+    if mx >= 0.0 && mx < 64.0 {
+        st_set("dc_gs", max(0.0, st_get("dc_gs", 0.0) - wheel * 2.0))
+        dc_dirty()
+        return true
+    }
+    return false
+}
+
+# newest conversation first
+fn dc_dm_sort() {
+    bind ids = []
+    bind n = st_llen("dcdm")
+    bind k = 0.0
+    while k < n {
+        bind ids = list_push(ids, st_lget("dcdm", k))
+        bind k = k + 1.0
+    }
+    bind i = 1.0
+    while i < len(ids) {
+        bind j = i
+        while j > 0.0 && dc_newer(st_get("dcdm_last:" + list_get(ids, j), ""), st_get("dcdm_last:" + list_get(ids, j - 1.0), "")) {
+            bind t = list_get(ids, j)
+            bind ids = list_set(ids, j, list_get(ids, j - 1.0))
+            bind ids = list_set(ids, j - 1.0, t)
+            bind j = j - 1.0
+        }
+        bind i = i + 1.0
+    }
+    st_lclear("dcdm")
+    bind k = 0.0
+    while k < len(ids) {
+        st_lpush("dcdm", list_get(ids, k))
+        bind k = k + 1.0
+    }
+    return 0.0
+}
+
+fn dc_event(t, h) {
+    if t == "READY" {
+        st_set("dc_me", dc_user_put(h, "d.user"))
+        # Nitro level (0 none, 1 Classic, 2 Nitro, 3 Basic): the account's own upload limit
+        bind pt = p_json_get(h, "d.user.premium_type")
+        st_set("dc_premium", to_number(sel(pt == "", "0", pt)))
+        st_set("dc_session", p_json_get(h, "d.session_id"))
+        bind n = p_json_len(h, "d.users")
+        bind k = 0.0
+        while k < n {
+            dc_user_put(h, "d.users." + num_str(k))
+            bind k = k + 1.0
+        }
+        bind n = p_json_len(h, "d.guilds")
+        bind k = 0.0
+        while k < n {
+            dc_guild_add(h, "d.guilds." + num_str(k))
+            bind k = k + 1.0
+        }
+        bind n = p_json_len(h, "d.private_channels")
+        bind k = 0.0
+        while k < n {
+            dc_dm_add(h, "d.private_channels." + num_str(k), false)
+            bind k = k + 1.0
+        }
+        dc_dm_sort()
+        st_lclear("dcfr")
+        bind n = p_json_len(h, "d.relationships")
+        bind k = 0.0
+        while k < n {
+            dc_friend_put(h, "d.relationships." + num_str(k))
+            bind k = k + 1.0
+        }
+        dc_ready_presences(h)
+        st_set("dcfr_dirty", 1.0)
+        st_set("dcp:" + st_get("dc_me", ""), "online")
+        st_set("dc_ready", 1.0)
+        st_set("dc_gw_note", "")
+        # back on the channel that was open before a reconnect
+        if st_get("dc_chan", "") != "" { dc_open_chan(st_get("dc_chan", "")) }
+        dc_dirty()
+    } else if t == "RESUMED" {
+        st_set("dc_gw_note", "")
+    } else if t == "GUILD_CREATE" {
+        dc_guild_add(h, "d")
+        dc_dirty()
+    } else if t == "GUILD_DELETE" {
+        bind gid = p_json_get(h, "d.id")
+        if p_json_get(h, "d.unavailable") != "true" { dc_guild_drop(gid) }
+        dc_dirty()
+    } else if t == "CHANNEL_CREATE" || t == "CHANNEL_UPDATE" {
+        bind ty = p_json_num(h, "d.type")
+        if ty == 1.0 || ty == 3.0 {
+            dc_dm_add(h, "d", true)
+        } else {
+            dc_chan_put(h, "d", p_json_get(h, "d.guild_id"))
+        }
+        dc_dirty()
+    } else if t == "MESSAGE_CREATE" {
+        bind cid = p_json_get(h, "d.channel_id")
+        dc_user_put(h, "d.author")
+        if st_get("dcdm_has:" + cid, 0.0) > 0.5 {
+            st_set("dcdm_last:" + cid, p_json_get(h, "d.id"))
+            dc_dm_front(cid)
+        }
+        if cid == st_get("dc_chan", "") {
+            bind nonce = p_json_get(h, "d.nonce")
+            bind pi = sel(nonce != "", dc_msg_find("pending:" + nonce), 0.0 - 1.0)
+            if pi >= 0.0 {
+                dc_msg_set(pi, h, "d")
+            } else if dc_msg_find(p_json_get(h, "d.id")) < 0.0 {
+                dc_msg_add(h, "d")
+                if st_get("dc_stick", 1.0) > 0.5 { st_set("dc_to_bottom", 1.0) }
+            }
+            st_set("dc_typing", "")
+        }
+        if p_json_get(h, "d.author.id") != st_get("dc_me", "") { dc_maybe_chime(h, cid) }
+        if cid != st_get("dc_chan", "") && p_json_get(h, "d.author.id") != st_get("dc_me", "") {
+            st_set("dc_unread:" + cid, st_get("dc_unread:" + cid, 0.0) + 1.0)
+            bind gid = p_json_get(h, "d.guild_id")
+            if gid == "" { bind gid = "@me" }
+            st_set("dc_unread_g:" + gid, st_get("dc_unread_g:" + gid, 0.0) + 1.0)
+        }
+        dc_dirty()
+    } else if t == "MESSAGE_UPDATE" {
+        if p_json_get(h, "d.channel_id") == st_get("dc_chan", "") {
+            bind i = dc_msg_find(p_json_get(h, "d.id"))
+            if i >= 0.0 && p_json_type(h, "d.content") == "str" {
+                st_lset("dcm_text", i, p_json_get(h, "d.content"))
+                st_lset("dcm_note", i, "(edited)")
+                dc_dirty()
+            }
+        }
+    } else if t == "MESSAGE_DELETE" {
+        if p_json_get(h, "d.channel_id") == st_get("dc_chan", "") {
+            bind i = dc_msg_find(p_json_get(h, "d.id"))
+            if i >= 0.0 {
+                dc_msg_remove(i)
+                dc_dirty()
+            }
+        }
+    } else if t == "PRESENCE_UPDATE" {
+        bind uid = p_json_get(h, "d.user.id")
+        if uid != "" {
+            if p_json_get(h, "d.user.username") != "" { dc_user_put(h, "d.user") }
+            bind old = st_get("dcp:" + uid, "")
+            st_set("dcp:" + uid, p_json_get(h, "d.status"))
+            if old != st_get("dcp:" + uid, "") {
+                if st_get("dcfr_has:" + uid, 0.0) > 0.5 { st_set("dcfr_dirty", 1.0) }
+                dc_dirty()
+            }
+        }
+    } else if t == "RELATIONSHIP_ADD" || t == "RELATIONSHIP_UPDATE" {
+        dc_friend_put(h, "d")
+        dc_dirty()
+    } else if t == "RELATIONSHIP_REMOVE" {
+        bind ru = p_json_get(h, "d.user_id")
+        if ru == "" { bind ru = p_json_get(h, "d.id") }
+        dc_friend_drop(ru)
+        dc_dirty()
+    } else if t == "GUILD_MEMBER_LIST_UPDATE" {
+        dc_member_list(h)
+        dc_dirty()
+    } else if t == "VOICE_STATE_UPDATE" {
+        dcv_vs_put(h, "d")
+        dc_dirty()
+    } else if t == "VOICE_SERVER_UPDATE" {
+        if dcv_on() {
+            st_set("dcv_token", p_json_get(h, "d.token"))
+            st_set("dcv_endpoint", p_json_get(h, "d.endpoint"))
+            bind sv = p_json_get(h, "d.guild_id")
+            if sv == "" { bind sv = p_json_get(h, "d.channel_id") }
+            st_set("dcv_server", sv)
+            # a new voice server for the same call (Discord moved it): the helper joins again
+            st_set("dcv_sent", 0.0)
+        }
+    } else if t == "CALL_CREATE" || t == "CALL_UPDATE" {
+        bind cid = p_json_get(h, "d.channel_id")
+        bind n = p_json_len(h, "d.ringing")
+        bind rings = false
+        bind k = 0.0
+        while k < n {
+            if p_json_get(h, "d.ringing." + num_str(k)) == st_get("dc_me", "") { bind rings = true }
+            bind k = k + 1.0
+        }
+        if rings && st_get("dcv_chan", "") != cid { st_set("dcv_ring", cid) }
+        if !rings && st_get("dcv_ring", "") == cid { st_set("dcv_ring", "") }
+        bind n = p_json_len(h, "d.voice_states")
+        bind k = 0.0
+        while k < n {
+            dcv_vs_put(h, "d.voice_states." + num_str(k))
+            bind k = k + 1.0
+        }
+        dc_dirty()
+    } else if t == "CALL_DELETE" {
+        if st_get("dcv_ring", "") == p_json_get(h, "d.channel_id") { st_set("dcv_ring", "") }
+        dc_dirty()
+    } else if t == "TYPING_START" {
+        if p_json_get(h, "d.channel_id") == st_get("dc_chan", "") && p_json_get(h, "d.user_id") != st_get("dc_me", "") {
+            bind uid = p_json_get(h, "d.user_id")
+            bind who = p_json_get(h, "d.member.nick")
+            if who == "" { bind who = p_json_get(h, "d.member.user.global_name") }
+            if who == "" { bind who = p_json_get(h, "d.member.user.username") }
+            if who == "" { bind who = st_get("dcu_n:" + uid, "Someone") }
+            st_set("dc_typing", who)
+            st_set("dc_typing_until", p_now() + 9.0)
+            dc_dirty()
+        }
+    }
+    return 0.0
+}
+
+fn dc_guild_drop(gid) {
+    bind out = []
+    bind n = st_llen("dcg_id")
+    bind k = 0.0
+    while k < n {
+        if st_lget("dcg_id", k) != gid { bind out = list_push(out, st_lget("dcg_id", k)) }
+        bind k = k + 1.0
+    }
+    st_lclear("dcg_id")
+    bind k = 0.0
+    while k < len(out) {
+        st_lpush("dcg_id", list_get(out, k))
+        bind k = k + 1.0
+    }
+    st_set("dcg_has:" + gid, 0.0)
+    if st_get("dc_guild", "") == gid { st_set("dc_guild", "@me") }
+    return 0.0
+}
+
+# ── the open channel's messages (only that channel's are kept) ──
+
+fn dc_msg_cols() { return ["dcm_id", "dcm_uid", "dcm_name", "dcm_av", "dcm_text", "dcm_time", "dcm_att", "dcm_ref", "dcm_note"] }
+
+fn dc_msgs_clear() {
+    bind cols = dc_msg_cols()
+    bind k = 0.0
+    while k < len(cols) {
+        st_lclear(list_get(cols, k))
+        bind k = k + 1.0
+    }
+    return 0.0
+}
+
+fn dc_msg_find(id) {
+    bind n = st_llen("dcm_id")
+    bind k = n - 1.0
+    while k >= 0.0 {
+        if st_lget("dcm_id", k) == id { return k }
+        bind k = k - 1.0
+    }
+    return 0.0 - 1.0
+}
+
+fn dc_msg_remove(i) {
+    bind cols = dc_msg_cols()
+    bind c = 0.0
+    while c < len(cols) {
+        bind col = list_get(cols, c)
+        bind keep = []
+        bind n = st_llen(col)
+        bind k = 0.0
+        while k < n {
+            if k != i { bind keep = list_push(keep, st_lget(col, k)) }
+            bind k = k + 1.0
+        }
+        st_lclear(col)
+        bind k = 0.0
+        while k < len(keep) {
+            st_lpush(col, list_get(keep, k))
+            bind k = k + 1.0
+        }
+        bind c = c + 1.0
+    }
+    return 0.0
+}
+
+# a message's pictures and files: "url|content type|width|height|name" lines
+fn dc_msg_atts(h, base) {
+    bind out = ""
+    bind n = p_json_len(h, base + ".attachments")
+    bind k = 0.0
+    while k < n {
+        bind a = base + ".attachments." + num_str(k)
+        bind out = out + sel(out == "", "", "\n") + p_json_get(h, a + ".proxy_url") + "|" + p_json_get(h, a + ".content_type") + "|" + p_json_get(h, a + ".width") + "|" + p_json_get(h, a + ".height") + "|" + p_json_get(h, a + ".filename") + "|" + p_json_get(h, a + ".url") + "|" + p_json_get(h, a + ".size") + "|" + p_json_get(h, a + ".duration_secs")
+        bind k = k + 1.0
+    }
+    # embeds with a picture (links to images, gifs) and stickers show as pictures too
+    bind n = p_json_len(h, base + ".embeds")
+    bind k = 0.0
+    while k < n {
+        bind e = base + ".embeds." + num_str(k)
+        bind img = p_json_get(h, e + ".thumbnail.proxy_url")
+        if img == "" { bind img = p_json_get(h, e + ".image.proxy_url") }
+        if img != "" {
+            bind et = p_json_get(h, e + ".title")
+            bind out = out + sel(out == "", "", "\n") + img + "|image/embed|" + p_json_get(h, e + ".thumbnail.width") + "|" + p_json_get(h, e + ".thumbnail.height") + "|" + et + "|" + p_json_get(h, e + ".url")
+        }
+        bind k = k + 1.0
+    }
+    bind n = p_json_len(h, base + ".sticker_items")
+    bind k = 0.0
+    while k < n {
+        bind sid = p_json_get(h, base + ".sticker_items." + num_str(k) + ".id")
+        bind out = out + sel(out == "", "", "\n") + "https://media.discordapp.net/stickers/" + sid + ".png?size=160|image/png|160|160|sticker|"
+        bind k = k + 1.0
+    }
+    return out
+}
+
+fn dc_msg_vals(h, base) {
+    bind uid = dc_user_put(h, base + ".author")
+    bind name = p_json_get(h, base + ".member.nick")
+    if name == "" { bind name = st_get("dcu_n:" + uid, "?") }
+    bind ref = ""
+    if p_json_type(h, base + ".referenced_message") == "obj" {
+        bind rn = p_json_get(h, base + ".referenced_message.author.global_name")
+        if rn == "" { bind rn = p_json_get(h, base + ".referenced_message.author.username") }
+        bind rt = p_json_get(h, base + ".referenced_message.content")
+        if str_len(rt) > 90.0 { bind rt = str_slice(rt, 0.0, 90.0) + "..." }
+        bind ref = rn + ": " + rt
+    }
+    bind text = p_json_get(h, base + ".content")
+    bind ty = p_json_num(h, base + ".type")
+    if ty == 7.0 { bind text = "_joined the server._" }
+    if ty == 6.0 { bind text = "_pinned a message._" }
+    if ty == 3.0 { bind text = "_started a call._" }
+    return [p_json_get(h, base + ".id"), uid, name, st_get("dcu_a:" + uid, ""), text, p_json_get(h, base + ".timestamp"), dc_msg_atts(h, base), ref, sel(p_json_get(h, base + ".edited_timestamp") != "", "(edited)", "")]
+}
+
+fn dc_msg_add(h, base) {
+    bind v = dc_msg_vals(h, base)
+    bind cols = dc_msg_cols()
+    bind k = 0.0
+    while k < len(cols) {
+        st_lpush(list_get(cols, k), list_get(v, k))
+        bind k = k + 1.0
+    }
+    return 0.0
+}
+
+fn dc_msg_set(i, h, base) {
+    bind v = dc_msg_vals(h, base)
+    bind cols = dc_msg_cols()
+    bind k = 0.0
+    while k < len(cols) {
+        st_lset(list_get(cols, k), i, list_get(v, k))
+        bind k = k + 1.0
+    }
+    return 0.0
+}
+
+fn dc_open_chan(cid) {
+    st_set("dc_chan", cid)
+    bind g = st_get("dcc_g:" + cid, "@me")
+    st_set("dc_guild", sel(g == "", "@me", g))
+    bind un = st_get("dc_unread:" + cid, 0.0)
+    if un > 0.0 {
+        st_set("dc_unread:" + cid, 0.0)
+        st_set("dc_unread_g:" + st_get("dc_guild", "@me"), max(0.0, st_get("dc_unread_g:" + st_get("dc_guild", "@me"), 0.0) - un))
+    }
+    st_set("dc_typing", "")
+    st_set("dc_chan_msg", "")
+    dc_msgs_clear()
+    st_set("dc_hist_loading", 1.0)
+    dc_req("history", "GET", "/channels/" + cid + "/messages?limit=50", "", cid)
+    dc_members_ask(st_get("dc_guild", "@me"), cid)
+    return 0.0
+}
+
+# ── uploads: Discord's attachment flow -- ask for an upload address (POST .../attachments), PUT
+# the file's bytes there, then send the message naming the uploaded file ──
+
+fn dc_ext_type(name) {
+    bind ln = str_lower(name)
+    if str_ends_with(ln, ".mp3") { return "audio/mpeg" }
+    if str_ends_with(ln, ".ogg") || str_ends_with(ln, ".oga") { return "audio/ogg" }
+    if str_ends_with(ln, ".opus") { return "audio/opus" }
+    if str_ends_with(ln, ".wav") { return "audio/wav" }
+    if str_ends_with(ln, ".flac") { return "audio/flac" }
+    if str_ends_with(ln, ".m4a") || str_ends_with(ln, ".aac") { return "audio/mp4" }
+    if str_ends_with(ln, ".png") { return "image/png" }
+    if str_ends_with(ln, ".jpg") || str_ends_with(ln, ".jpeg") { return "image/jpeg" }
+    if str_ends_with(ln, ".gif") { return "image/gif" }
+    if str_ends_with(ln, ".webp") { return "image/webp" }
+    if str_ends_with(ln, ".mp4") || str_ends_with(ln, ".webm") || str_ends_with(ln, ".mov") { return "video/" + sel(str_ends_with(ln, ".webm"), "webm", "mp4") }
+    return "application/octet-stream"
+}
+
+fn dc_base_name(path) {
+    bind parts = str_split(str_replace(path, "\\", "/"), "/")
+    return list_get(parts, len(parts) - 1.0)
+}
+
+fn dc_dir_of(path) {
+    bind p = str_replace(path, "\\", "/")
+    bind k = str_len(p) - 1.0
+    while k >= 0.0 && str_slice(p, k, 1.0) != "/" { bind k = k - 1.0 }
+    return sel(k > 0.0, str_slice(p, 0.0, k), "")
+}
+
+# Discord's upload limit for a file sent in channel `cid`, in bytes: the larger of the account's
+# (10 MB without Nitro, 50 MB Nitro Basic / Classic, 500 MB Nitro) and the server's boost level
+# (50 MB at level 2, 100 MB at level 3). Discord's own numbers in MB (10^6), as it checks them.
+fn dc_up_limit(cid) {
+    bind pt = st_get("dc_premium", 0.0)
+    bind mine = 10.0
+    if pt > 0.5 && pt < 1.5 { bind mine = 50.0 }
+    if pt > 1.5 && pt < 2.5 { bind mine = 500.0 }
+    if pt > 2.5 { bind mine = 50.0 }
+    bind gid = st_get("dcc_g:" + cid, "@me")
+    bind tier = sel(gid == "@me", 0.0, st_get("dcg_tier:" + gid, 0.0))
+    bind srv = 10.0
+    if tier > 1.5 && tier < 2.5 { bind srv = 50.0 }
+    if tier > 2.5 { bind srv = 100.0 }
+    return max(mine, srv) * 1000000.0
+}
+
+fn dc_mb(n) { return num_str(floor(n / 100000.0) / 10.0) + " MB" }
+
+fn dc_upload(path) {
+    bind cid = st_get("dc_chan", "")
+    if cid == "" || path == "" { return 0.0 }
+    bind size = p_file_size(path)
+    bind name = dc_base_name(path)
+    bind lim = dc_up_limit(cid)
+    if size > lim {
+        # said before anything is sent: Discord would only refuse it after the whole upload
+        st_set("dc_comp_msg", name + " is " + dc_mb(size) + "; Discord takes up to " + dc_mb(lim) + " here" + sel(st_get("dc_premium", 0.0) < 0.5, " (more with Nitro, or in a boosted server)", "") + ". Not sent.")
+        dc_dirty()
+        return 0.0
+    }
+    st_set("dc_comp_msg", "")
+    st_set("dc_up_dir", dc_dir_of(path))
+    bind text = st_get("dc_draft", "")
+    st_set("dc_draft", "")
+    bind nonce = num_str(floor(p_now() * 1000.0)) + num_str(st_get("dc_nonce_n", 0.0))
+    st_set("dc_nonce_n", st_get("dc_nonce_n", 0.0) + 1.0)
+    bind me = st_get("dc_me", "")
+    # shown at once with the file as it is here (a sound can already be played)
+    bind att = path + "|" + dc_ext_type(name) + "|||" + name + "|" + path + "|" + num_str(max(size, 0.0)) + "|"
+    bind v = ["pending:" + nonce, me, st_get("dcu_n:" + me, "you"), st_get("dcu_a:" + me, ""), text, "", att, "", "uploading " + name + "..."]
+    bind cols = dc_msg_cols()
+    bind k = 0.0
+    while k < len(cols) {
+        st_lpush(list_get(cols, k), list_get(v, k))
+        bind k = k + 1.0
+    }
+    st_set("dc_to_bottom", 1.0)
+    if size < 0.0 {
+        dc_up_fail(nonce, "the file could not be read")
+        return 0.0
+    }
+    st_set("dcup_path:" + nonce, path)
+    st_set("dcup_name:" + nonce, name)
+    st_set("dcup_text:" + nonce, text)
+    st_set("dcup_chan:" + nonce, cid)
+    dc_req("up_slot", "POST", "/channels/" + cid + "/attachments", "{\"files\":[{\"filename\":" + dc_q(name) + ",\"file_size\":" + num_str(size) + ",\"id\":\"0\",\"is_clip\":false}]}", nonce)
+    return 0.0
+}
+
+fn dc_up_fail(nonce, why) {
+    bind i = dc_msg_find("pending:" + nonce)
+    if i >= 0.0 { st_lset("dcm_note", i, "Not sent: " + why) }
+    dc_dirty()
+    return 0.0
+}
+
+fn dc_up_slot(nonce, code, body) {
+    bind h = p_json_open(body)
+    bind u = ""
+    bind upfn = ""
+    if h >= 0.0 {
+        bind u = p_json_get(h, "attachments.0.upload_url")
+        bind upfn = p_json_get(h, "attachments.0.upload_filename")
+        p_json_close(h)
+    }
+    if code != 200.0 || u == "" {
+        dc_up_fail(nonce, dc_err_text(code, body))
+        return 0.0
+    }
+    st_set("dcup_upfn:" + nonce, upfn)
+    # the raw file to Google Cloud Storage's signed URL, exactly as Discord gave it (its query is
+    # the signature): no Discord Authorization header, the file's own type, the exact length
+    # (the kernel streams it from disk and sends Content-Length itself)
+    bind job = p_upload_start("PUT", u, "Content-Type: " + dc_ext_type(st_get("dcup_name:" + nonce, "")) + "\nUser-Agent: " + DC_UA(), st_get("dcup_path:" + nonce, ""))
+    if job == "" {
+        dc_up_fail(nonce, "the upload could not start")
+        return 0.0
+    }
+    st_lpush("dcup_job", job)
+    st_lpush("dcup_nonce", nonce)
+    st_set("dcup_t0:" + nonce, p_now())
+    return 0.0
+}
+
+# ── a pasted attachment: Ctrl+V (or Paste) in the message box takes what was copied last --
+#   a picture (PrtSc, an app's Copy image): saved as a PNG under the person's home (deleted
+#     again if it is removed or once sent), or, copied in Files, that very file;
+#   a file copied in Files (the text clipboard then holds its path): that file.
+# It waits above the box and goes up with the typed text on Send / Enter, or is removed.
+# (LingOS has no drag-and-drop between apps: Copy in Files + Ctrl+V here is the way.) ──
+
+fn dc_paste_dir() { return p_home_dir() + "/.horizon-paste" }
+
+# the text clipboard as a file path a Files Copy left there, or "" (ordinary text)
+fn dc_clip_file() {
+    bind t = str_trim(str_replace(clipboard_get(), "\r", ""))
+    if t == "" || str_find(t, "\n") >= 0.0 || str_find(t, "/") < 0.0 || str_len(t) > 400.0 { return "" }
+    return sel(p_file_size(t) >= 0.0, t, "")
+}
+
+# select.ling's Ctrl+V asks first: true when this paste is an attachment for Discord's message box
+fn dc_paste_wanted(node) {
+    if !str_starts_with(st_get("url", ""), "about:discord") { return false }
+    if h_attr(node, "id") != "dc-msg" || st_get("dc_chan", "") == "" || !p_can_upload() { return false }
+    return p_clip_image_latest() || dc_clip_file() != ""
+}
+
+fn dc_paste_image(node) {
+    st_set("dc_draft", f_value(node))
+    # one attachment waiting at a time: a new paste replaces the last one
+    dc_paste_forget()
+    bind path = ""
+    bind tmp = false
+    bind w = 0.0
+    bind h = 0.0
+    if p_clip_image_latest() {
+        bind wh = p_clip_image_wh()
+        bind w = list_get(wh, 0.0)
+        bind h = list_get(wh, 1.0)
+        # copied from a file (Files, a saved screenshot): send that file as it is
+        bind src = p_clip_image_src()
+        if src != "" && p_file_size(src) >= 0.0 {
+            bind path = src
+        } else {
+            bind path = p_clip_image_save(dc_paste_dir() + "/Pasted image.png")
+            bind tmp = path != ""
+        }
+    } else {
+        bind path = dc_clip_file()
+    }
+    if path == "" {
+        st_set("dc_comp_msg", "What is on the clipboard could not be attached.")
+    } else {
+        st_set("dc_paste", path)
+        st_set("dc_paste_tmp", sel(tmp, 1.0, 0.0))
+        st_set("dc_paste_w", w)
+        st_set("dc_paste_h", h)
+        st_set("dc_paste_size", p_file_size(path))
+        st_set("dc_comp_msg", "")
+    }
+    dc_dirty()
+    return 0.0
+}
+
+# a saved-for-the-paste PNG goes when it is no longer wanted (the person's own files never)
+fn dc_paste_forget() {
+    bind path = st_get("dc_paste", "")
+    if path != "" && st_get("dc_paste_tmp", 0.0) > 0.5 { p_fs_delete(path) }
+    st_set("dc_paste", "")
+    st_set("dc_paste_tmp", 0.0)
+    return 0.0
+}
+
+fn dc_paste_send() {
+    bind path = st_get("dc_paste", "")
+    if path == "" { return 0.0 }
+    st_set("dc_paste", "")
+    st_set("dc_paste_tmp", 0.0)
+    dc_upload(path)
+    return 0.0
+}
+
+fn dc_paste_drop() {
+    dc_paste_forget()
+    dc_dirty()
+    return 0.0
+}
+
+# the panel above the message box: the pasted picture with Send / Remove, or a notice (too big)
+fn dc_compose_note_html() {
+    bind path = st_get("dc_paste", "")
+    bind msg = st_get("dc_comp_msg", "")
+    if path == "" && msg == "" { return "" }
+    bind out = "<div class=\"cpre\">"
+    if path != "" {
+        # at most 320 x 180, in proportion
+        bind w = st_get("dc_paste_w", 0.0)
+        bind h = st_get("dc_paste_h", 0.0)
+        bind s = sel(w > 0.0 && h > 0.0, min(1.0, min(320.0 / max(w, 1.0), 180.0 / max(h, 1.0))), 1.0)
+        bind dw = max(1.0, floor(w * s))
+        bind dh = max(1.0, floor(h * s))
+        bind name = dc_base_name(path)
+        bind acts = " -- <a href=\"about:discord/paste-send\">Send</a><a href=\"about:discord/paste-drop\">Remove</a><span class=\"tip\">(Enter sends it with your text)</span>"
+        if w > 0.0 && h > 0.0 {
+            bind out = out + "<img src=\"vfs:" + dc_attr(path) + "\" width=\"" + num_str(dw) + "\" height=\"" + num_str(dh) + "\" alt=\"pasted picture\">"
+            bind out = out + "<div>" + html_text(name) + ", " + num_str(w) + " x " + num_str(h) + acts + "</div>"
+        } else {
+            # a file copied in Files: its card, as it will appear in the channel
+            bind out = out + "<div class=\"file\">" + dc_file_icon() + "<span><b>" + html_text(name) + "</b><br><span class=\"tip\">" + dc_size_text(num_str(st_get("dc_paste_size", 0.0))) + "</span></span></div><div>" + acts + "</div>"
+        }
+    }
+    if msg != "" { bind out = out + "<div class=\"bad\">" + html_text(msg) + "</div>" }
+    return out + "</div>"
+}
+
+# the pending message's note while its file goes up: the stage and how long it has taken
+# (the kernel sends the bytes in one request, so there is no percentage to show)
+fn dc_up_progress(job, nonce) {
+    bind i = dc_msg_find("pending:" + nonce)
+    if i < 0.0 { return 0.0 }
+    bind secs = floor(p_now() - st_get("dcup_t0:" + nonce, p_now()))
+    bind stage = p_upload_stage(job)
+    bind name = st_get("dcup_name:" + nonce, "file")
+    bind note = "uploading " + name + "..."
+    if str_starts_with(stage, "reading") { bind note = "reading " + name + "..." }
+    if str_starts_with(stage, "sending ") {
+        # "sending <sent> <total>"
+        bind f = str_split(stage, " ")
+        bind done = to_number(sel(len(f) >= 2.0, list_get(f, 1.0), "0"))
+        bind total = to_number(sel(len(f) >= 3.0, list_get(f, 2.0), "0"))
+        bind pct = sel(total > 0.0, floor(done * 100.0 / total), 0.0)
+        bind note = "uploading " + name + ": " + num_str(pct) + "% of " + dc_mb(total) + " -- " + num_str(secs) + " s"
+    }
+    if st_lget("dcm_note", i) != note {
+        st_lset("dcm_note", i, note)
+        dc_dirty()
+    }
+    return 0.0
+}
+
+# why the storage PUT failed, for the message's note: Google Cloud Storage answers in XML
+# (<Error><Code>SignatureDoesNotMatch</Code><Message>...</Message>), the kernel with "ERROR: ..."
+fn dc_xml_tag(x, tag) {
+    bind a = str_find(x, "<" + tag + ">")
+    if a < 0.0 { return "" }
+    bind a = a + str_len(tag) + 2.0
+    bind b = str_find(str_slice(x, a, str_len(x) - a), "</" + tag + ">")
+    if b < 0.0 { return "" }
+    return str_trim(str_slice(x, a, b))
+}
+
+fn dc_up_err(code, body) {
+    if code < 0.5 { return "the upload did not go through (" + str_trim(str_replace(str_slice(body, 0.0, min(str_len(body), 200.0)), "ERROR: ", "")) + ")" }
+    bind c = dc_xml_tag(body, "Code")
+    bind m = dc_xml_tag(body, "Message")
+    if c != "" { return "the file storage refused it: HTTP " + num_str(code) + " " + c + sel(m == "", "", " -- " + str_slice(m, 0.0, min(str_len(m), 180.0))) }
+    return "the file storage refused it: HTTP " + num_str(code) + sel(str_trim(body) == "", "", " -- " + str_trim(str_slice(body, 0.0, min(str_len(body), 180.0))))
+}
+
+fn dc_uploads_tick() {
+    bind n = st_llen("dcup_job")
+    if n < 0.5 { return 0.0 }
+    bind keep_j = []
+    bind keep_n = []
+    bind k = 0.0
+    while k < n {
+        bind job = st_lget("dcup_job", k)
+        bind nonce = st_lget("dcup_nonce", k)
+        bind res = p_upload_poll(job)
+        if res == "" {
+            bind keep_j = list_push(keep_j, job)
+            bind keep_n = list_push(keep_n, nonce)
+            dc_up_progress(job, nonce)
+        } else {
+            bind nl = str_find(res, "\n")
+            bind code = to_number(str_slice(res, 0.0, nl))
+            # a picture saved just for a paste has served its purpose (the upload read it)
+            bind upath = st_get("dcup_path:" + nonce, "")
+            if upath != "" && str_starts_with(upath, dc_paste_dir() + "/") { p_fs_delete(upath) }
+            if code >= 200.0 && code < 300.0 {
+                bind name = st_get("dcup_name:" + nonce, "file")
+                bind i = dc_msg_find("pending:" + nonce)
+                if i >= 0.0 { st_lset("dcm_note", i, "sending...") }
+                dc_req("send", "POST", "/channels/" + st_get("dcup_chan:" + nonce, "") + "/messages", "{\"content\":" + dc_q(st_get("dcup_text:" + nonce, "")) + ",\"nonce\":" + dc_q(nonce) + ",\"channel_id\":" + dc_q(st_get("dcup_chan:" + nonce, "")) + ",\"type\":0,\"sticker_ids\":[],\"attachments\":[{\"id\":\"0\",\"filename\":" + dc_q(name) + ",\"uploaded_filename\":" + dc_q(st_get("dcup_upfn:" + nonce, "")) + "}]}", nonce)
+            } else {
+                dc_up_fail(nonce, dc_up_err(code, str_slice(res, nl + 1.0, str_len(res) - nl - 1.0)))
+            }
+        }
+        bind k = k + 1.0
+    }
+    st_lclear("dcup_job")
+    st_lclear("dcup_nonce")
+    bind k = 0.0
+    while k < len(keep_j) {
+        st_lpush("dcup_job", list_get(keep_j, k))
+        st_lpush("dcup_nonce", list_get(keep_n, k))
+        bind k = k + 1.0
+    }
+    if len(keep_j) < n { dc_dirty() }
+    return 0.0
+}
+
+# ── inline sound: a sound attachment is fetched and decoded by the platform (LingOS: the kernel's
+# hxmedia.rs) the first time it is played, then plays on the music voice with play / pause and a
+# bar to seek on. Handles are kept by address while the window is open. ──
+
+fn dc_is_audio(ct, name) {
+    if str_starts_with(ct, "audio/") { return true }
+    return str_starts_with(dc_ext_type(name), "audio/")
+}
+
+# the index of a sound's address in this window's list (the routes name sounds by it)
+fn dc_aud_key(u) {
+    bind n = st_llen("dca_url")
+    bind k = 0.0
+    while k < n {
+        if st_lget("dca_url", k) == u { return k }
+        bind k = k + 1.0
+    }
+    st_lpush("dca_url", u)
+    return n
+}
+
+fn dc_aud_h(i) { return st_get("dca_h:" + num_str(i), 0.0 - 1.0) }
+
+fn dc_clock(t) {
+    bind s = floor(max(0.0, t))
+    bind sec = s % 60.0
+    return num_str(floor(s / 60.0)) + ":" + sel(sec < 10.0, "0", "") + num_str(sec)
+}
+
+fn dc_aud_action(i, what, arg) {
+    bind u = st_lget("dca_url", i)
+    if u == "" { return 0.0 }
+    bind h = dc_aud_h(i)
+    if what == "play" {
+        # one sound at a time: the one playing stops
+        bind n = st_llen("dca_url")
+        bind k = 0.0
+        while k < n {
+            if k != i && dc_aud_h(k) >= 0.0 && p_audio_playing(dc_aud_h(k)) { p_audio_pause(dc_aud_h(k)) }
+            bind k = k + 1.0
+        }
+        if h < 0.0 {
+            # Discord's CDN wants no sign-in for attachments; a local file (our own upload) opens as a path
+            bind h = p_audio_open(u, "User-Agent: " + DC_UA())
+            st_set("dca_h:" + num_str(i), h)
+        }
+        if h >= 0.0 {
+            if p_audio_state(h) == "ready" {
+                p_audio_play(h)
+            } else {
+                st_set("dca_want:" + num_str(i), 1.0)
+            }
+        }
+    } else if what == "pause" {
+        st_set("dca_want:" + num_str(i), 0.0)
+        if h >= 0.0 { p_audio_pause(h) }
+    } else if what == "seek" && h >= 0.0 {
+        p_audio_seek(h, p_audio_duration(h) * to_number(arg) / 24.0)
+    }
+    return 0.0
+}
+
+# every frame: sounds that finished loading start, and the bars move (a redraw every half second)
+fn dc_audio_tick() {
+    bind n = st_llen("dca_url")
+    bind live = false
+    bind k = 0.0
+    while k < n {
+        bind h = dc_aud_h(k)
+        if h >= 0.0 {
+            bind s = p_audio_state(h)
+            if s == "loading" || s == "decoding" { bind live = true }
+            if st_get("dca_want:" + num_str(k), 0.0) > 0.5 && s != "loading" && s != "decoding" {
+                st_set("dca_want:" + num_str(k), 0.0)
+                if s == "ready" { p_audio_play(h) }
+                dc_dirty()
+            }
+            if p_audio_playing(h) { bind live = true }
+            # the last redraw saw it playing: once more when it stops (the button turns back)
+            if st_get("dca_was:" + num_str(k), 0.0) > 0.5 && !p_audio_playing(h) { bind live = true }
+            st_set("dca_was:" + num_str(k), sel(p_audio_playing(h), 1.0, 0.0))
+        }
+        bind k = k + 1.0
+    }
+    if live && dc_showing() && p_now() - st_get("dca_drawn", 0.0) > 0.5 {
+        st_set("dca_drawn", p_now())
+        dc_dirty()
+    }
+    return 0.0
+}
+
+fn dc_audio_shutdown() {
+    bind n = st_llen("dca_url")
+    bind k = 0.0
+    while k < n {
+        if dc_aud_h(k) >= 0.0 { p_audio_close(dc_aud_h(k)) }
+        st_set("dca_h:" + num_str(k), 0.0 - 1.0)
+        bind k = k + 1.0
+    }
+    st_lclear("dca_url")
+    return 0.0
+}
+
+fn dc_icon_play() { return "<svg viewBox=\"0 0 16 16\" width=\"16\" height=\"16\"><path d=\"M4 2.5L14 8L4 13.5Z\" fill=\"#ffffff\"/></svg>" }
+fn dc_icon_pause() { return "<svg viewBox=\"0 0 16 16\" width=\"16\" height=\"16\"><rect x=\"3.5\" y=\"2.5\" width=\"3\" height=\"11\" fill=\"#ffffff\"/><rect x=\"9.5\" y=\"2.5\" width=\"3\" height=\"11\" fill=\"#ffffff\"/></svg>" }
+
+fn dc_file_icon() { return "<svg viewBox=\"0 0 24 30\" width=\"24\" height=\"30\"><path d=\"M2 1h13l7 7v21H2z\" fill=\"#5865f2\"/><path d=\"M15 1v7h7\" fill=\"#a7aef7\"/><path d=\"M6 15h12M6 19h12M6 23h8\" stroke=\"#ffffff\" stroke-width=\"1.6\"/></svg>" }
+
+fn dc_size_text(b) {
+    bind n = to_number(b)
+    if n <= 0.0 { return "" }
+    if n < 1024.0 { return num_str(n) + " B" }
+    if n < 1048576.0 { return num_str(floor(n / 102.4) / 10.0) + " KB" }
+    return num_str(floor(n / 104857.6) / 10.0) + " MB"
+}
+
+fn dc_audio_html(u, name, size, dur_hint) {
+    bind i = dc_aud_key(u)
+    bind h = dc_aud_h(i)
+    bind state = sel(h >= 0.0, p_audio_state(h), "")
+    bind playing = h >= 0.0 && p_audio_playing(h)
+    bind dur = sel(state == "ready", p_audio_duration(h), to_number(dur_hint))
+    bind pos = sel(state == "ready", p_audio_pos(h), 0.0)
+    bind voice = str_ends_with(str_lower(name), ".ogg") && str_starts_with(name, "voice-message")
+    bind out = "<div class=\"aud\"><div class=\"audt\"><b>" + html_text(sel(voice, "Voice message", name)) + "</b><span>" + dc_size_text(size) + sel(state == "ready" && p_audio_info(h) != "", " &middot; " + html_text(p_audio_info(h)), "") + "</span></div><div class=\"audr\">"
+    bind act = sel(playing || st_get("dca_want:" + num_str(i), 0.0) > 0.5, "pause", "play")
+    bind out = out + "<a class=\"audb\" href=\"about:discord/au/" + num_str(i) + "/" + act + "\" title=\"" + sel(act == "pause", "Pause", "Play") + "\">" + sel(act == "pause", dc_icon_pause(), dc_icon_play()) + "</a>"
+    bind frac = sel(dur > 0.0, min(1.0, pos / dur), 0.0)
+    bind out = out + "<span class=\"audbar\">"
+    bind k = 0.0
+    while k < 24.0 {
+        bind out = out + "<a class=\"" + sel((k + 0.5) / 24.0 <= frac, "on", "") + "\" href=\"about:discord/au/" + num_str(i) + "/seek/" + num_str(k) + "\"></a>"
+        bind k = k + 1.0
+    }
+    bind out = out + "</span><span class=\"audtm\">" + dc_clock(pos) + " / " + sel(dur > 0.0, dc_clock(dur), "-:--") + "</span>"
+    bind out = out + "<a class=\"audd\" href=\"" + dc_attr(u) + "\" title=\"Open\"><svg viewBox=\"0 0 16 16\" width=\"14\" height=\"14\"><rect x=\"7\" y=\"2\" width=\"2\" height=\"6\" fill=\"#9a9eab\"/><path d=\"M4 7L12 7L8 11.5Z\" fill=\"#9a9eab\"/><rect x=\"3\" y=\"13\" width=\"10\" height=\"1.6\" fill=\"#9a9eab\"/></svg></a></div>"
+    if state == "loading" || state == "decoding" || (h >= 0.0 && st_get("dca_want:" + num_str(i), 0.0) > 0.5 && state == "") { bind out = out + "<div class=\"audn\">" + sel(state == "decoding", "Decoding...", "Loading...") + "</div>" }
+    if str_starts_with(state, "error") { bind out = out + "<div class=\"audn err\">" + html_text(str_slice(state, 7.0, str_len(state) - 7.0)) + "</div>" }
+    return out + "</div>"
+}
+
+fn dc_send(text) {
+    bind cid = st_get("dc_chan", "")
+    if cid == "" || str_trim(text) == "" { return 0.0 }
+    bind nonce = num_str(floor(p_now() * 1000.0)) + num_str(st_get("dc_nonce_n", 0.0))
+    st_set("dc_nonce_n", st_get("dc_nonce_n", 0.0) + 1.0)
+    bind me = st_get("dc_me", "")
+    bind v = ["pending:" + nonce, me, st_get("dcu_n:" + me, "you"), st_get("dcu_a:" + me, ""), text, "", "", "", "sending..."]
+    bind cols = dc_msg_cols()
+    bind k = 0.0
+    while k < len(cols) {
+        st_lpush(list_get(cols, k), list_get(v, k))
+        bind k = k + 1.0
+    }
+    st_set("dc_to_bottom", 1.0)
+    dc_req("send", "POST", "/channels/" + cid + "/messages", "{\"content\":" + dc_q(text) + ",\"nonce\":" + dc_q(nonce) + ",\"tts\":false,\"flags\":0}", nonce)
+    return 0.0
+}
+
+# ── every frame (apps_tick) ──
+
+fn dc_dirty() { st_set("dc_dirty", 1.0) }
+
+# ── the message chime: a direct message, or a server message that mentions us (or @everyone, or
+# replies to us) -- not one in the conversation that is on screen. Off with "Sound" by your name
+# (kept as discord_sound=off in horizon_apps.txt). It sounds while Horizon is minimised or behind
+# another app too: Horizon asks to keep running in the background while Discord is signed in. ──
+
+fn dc_sound_on() { return st_get("dc_sound_off", 0.0) < 0.5 }
+
+fn dc_maybe_chime(h, cid) {
+    if !dc_sound_on() { return 0.0 }
+    bind me = st_get("dc_me", "")
+    bind gid = p_json_get(h, "d.guild_id")
+    bind worth = gid == "" || p_json_get(h, "d.mention_everyone") == "true" || p_json_get(h, "d.referenced_message.author.id") == me
+    bind n = p_json_len(h, "d.mentions")
+    bind k = 0.0
+    while k < n {
+        if p_json_get(h, "d.mentions." + num_str(k) + ".id") == me { bind worth = true }
+        bind k = k + 1.0
+    }
+    if !worth { return 0.0 }
+    # the conversation being read right now: no sound (it shows up there)
+    if cid == st_get("dc_chan", "") && dc_showing() && p_app_visible() { return 0.0 }
+    if p_now() - st_get("dc_chimed_at", 0.0 - 10.0) < 1.2 { return 0.0 }
+    st_set("dc_chimed_at", p_now())
+    p_chime(0.9)
+    return 0.0
+}
+
+# Horizon keeps a few turns a second while parked as long as Discord is signed in (the gateway is
+# read, the chime can sound); signed out it freezes when hidden like any app
+fn dc_background_tick() {
+    bind want = sel(dc_on(), "monitor", "none")
+    if st_get("dc_bg_mode", "none") != want {
+        st_set("dc_bg_mode", want)
+        p_background(want)
+    }
+    return 0.0
+}
+
+# --dc-fixture's "later" events: each {"after": seconds, "t": ..., "d": ...} arrives that long
+# after the fixture was loaded (tests: a message while Horizon is minimised)
+fn dc_fixture_later() {
+    bind h = st_get("dc_fx", 0.0 - 1.0)
+    if h < 0.0 { return 0.0 }
+    bind i = st_get("dc_fx_li", 0.0)
+    if i >= p_json_len(h, "later") { return 0.0 }
+    bind b = "later." + num_str(i)
+    if p_now() - st_get("dc_fx_t0", 0.0) < p_json_num(h, b + ".after") { return 0.0 }
+    st_set("dc_fx_li", i + 1.0)
+    bind eh = p_json_open(p_json_get(h, b))
+    if eh >= 0.0 {
+        dc_event(p_json_get(eh, "t"), eh)
+        p_json_close(eh)
+    }
+    return 0.0
+}
+
+fn dc_tick() {
+    dcv_tick()
+    # --dc-say TEXT (tests): type TEXT into the composer at frame 30 and send it
+    if p_arg("dc-say", "") != "" && st_get("frame", 0.0) == 30.0 && st_get("dc_said", 0.0) < 0.5 {
+        st_set("dc_said", 1.0)
+        bind node = js_by_id("dc-msg")
+        if node >= 0.0 {
+            f_set_value(node, p_arg("dc-say", ""))
+            load("about:discord/send", false)
+        }
+    }
+    dc_background_tick()
+    if dc_token() == "fixture" { dc_fixture_later() }
+    dc_jobs_tick()
+    dc_uploads_tick()
+    dc_audio_tick()
+    dc_qr_tick()
+    dc_cap_tick()
+    dc_gw_tick()
+    if dc_on() && st_get("dc_ws", 0.0 - 1.0) < 0.0 && st_get("dc_reconnect_at", 0.0) > 0.0 && p_now() >= st_get("dc_reconnect_at", 0.0) {
+        st_set("dc_reconnect_at", 0.0)
+        dc_connect()
+    }
+    if st_get("dc_typing", "") != "" && p_now() > st_get("dc_typing_until", 0.0) {
+        st_set("dc_typing", "")
+        dc_dirty()
+    }
+    # the sign-in page keeps a fresh QR code while it is open
+    if !dc_on() && dc_showing() && st_get("dc_qr_ws", 0.0 - 1.0) < 0.0 && st_get("dc_qr_state", "") == "" && p_net_apps() && st_get("dc_qr_auto", 0.0) < 3.0 {
+        st_set("dc_qr_auto", st_get("dc_qr_auto", 0.0) + 1.0)
+        dc_qr_start()
+    }
+    return 0.0
+}
+
+fn dc_showing() { return str_starts_with(st_get("url", ""), "about:discord") }
+
+# ── routes (apps.ling hands about:discord... here) ──
+
+fn dc_field(id) {
+    bind node = js_by_id(id)
+    if node < 0.0 { return "" }
+    return f_value(node)
+}
+
+fn dc_route(url) {
+    bind p = str_slice(url, 13.0, str_len(url) - 13.0)
+    st_set("app_final", "about:discord")
+    if !p_net_apps() { return dc_page() }
+    # what is typed in the composer survives the page being drawn again
+    if js_by_id("dc-msg") >= 0.0 { st_set("dc_draft", dc_field("dc-msg")) }
+    # the player's buttons, the emoji picker: the same page, scrolled where it was
+    bind stay = str_starts_with(p, "/au/") || str_starts_with(p, "/emo")
+    if stay {
+        st_set("dc_keep_scroll", st_get("scroll", 0.0) + 1.0)
+        st_set("keep_media", 1.0)
+    } else if dc_showing() && dc_on() {
+        # a click inside Discord (a server, a channel, a friend): the same app with other
+        # content -- the avatars and server icons stay instead of going blank and popping
+        # back in (the flicker). Every 25th such click lets the pictures go, so the ones of
+        # channels left behind do not pile up.
+        bind nk = st_get("dc_nav_keep", 0.0) + 1.0
+        st_set("dc_nav_keep", sel(nk >= 25.0, 0.0, nk))
+        if nk < 25.0 { st_set("keep_media", 1.0) }
+    }
+    if p == "/fixture-later" && dc_token() == "fixture" {
+        # the fixture's "later" events count from now (a test parks Horizon right after)
+        st_set("dc_fx_t0", p_now())
+        st_set("dc_fx_li", 0.0)
+    }
+    if str_starts_with(p, "/fixture/") && !dc_on() {
+        # tests without an account: a READY payload and messages from a file (see dc_fixture_load)
+        dc_fixture_load(str_slice(p, 9.0, str_len(p) - 9.0))
+    }
+    if p == "/send" {
+        # Enter with a pasted picture waiting: the text goes with it (dc_upload takes dc_draft)
+        if st_get("dc_paste", "") != "" { dc_paste_send() } else { dc_send(dc_field("dc-msg")) }
+        st_set("dc_draft", "")
+        st_set("dc_emo_open", 0.0)
+        st_set("dc_refocus", 1.0)
+    } else if p == "/attach" {
+        if st_get("dc_chan", "") != "" && p_can_upload() {
+            bind start = st_get("dc_up_dir", "")
+            # (the dialog reads a relative folder from the app's own; the drives are at the root)
+            if str_starts_with(start, "media/") { bind start = "/" + start }
+            bind picked = p_pick_file("Upload a file to Discord", start)
+            if picked != "" { dc_upload(picked) }
+        }
+        st_set("dc_refocus", 1.0)
+    } else if p == "/paste-send" {
+        dc_paste_send()
+        st_set("dc_refocus", 1.0)
+    } else if p == "/paste-drop" {
+        dc_paste_drop()
+        st_set("dc_refocus", 1.0)
+    } else if p == "/sound" {
+        st_set("dc_sound_off", sel(dc_sound_on(), 1.0, 0.0))
+        apps_save()
+        # a sample of what it sounds like when it is turned on
+        if dc_sound_on() { p_chime(0.9) }
+    } else if p == "/emo" {
+        st_set("dc_emo_open", sel(st_get("dc_emo_open", 0.0) > 0.5, 0.0, 1.0))
+    } else if str_starts_with(p, "/emo/") {
+        dc_emoji_pick(str_slice(p, 5.0, str_len(p) - 5.0))
+        st_set("dc_refocus", 1.0)
+    } else if str_starts_with(p, "/au/") {
+        bind parts = str_split(p, "/")
+        if len(parts) >= 4.0 { dc_aud_action(to_number(list_get(parts, 2.0)), list_get(parts, 3.0), sel(len(parts) >= 5.0, list_get(parts, 4.0), "")) }
+    } else if p == "/login" {
+        bind who = str_trim(dc_field("dc-email"))
+        bind pw = dc_field("dc-pw")
+        if who != "" && pw != "" {
+            st_set("dc_busy", "Signing in...")
+            st_set("dc_login_msg", "")
+            dc_req("login", "POST", "/auth/login", "{\"login\":" + dc_q(who) + ",\"password\":" + dc_q(pw) + ",\"undelete\":false,\"login_source\":null,\"gift_code_sku_id\":null}", "")
+        }
+    } else if p == "/mfa" {
+        bind code = str_replace(str_trim(dc_field("dc-code")), " ", "")
+        if code != "" {
+            st_set("dc_busy", "Checking the code...")
+            dc_req("mfa", "POST", "/auth/mfa/totp", "{\"code\":" + dc_q(code) + ",\"ticket\":" + dc_q(st_get("dc_mfa_ticket", "")) + ",\"login_source\":null,\"gift_code_sku_id\":null}", "")
+        }
+    } else if p == "/token" {
+        bind tok = str_replace(str_trim(dc_field("dc-tok")), "\"", "")
+        if tok != "" {
+            st_set("dc_busy", "Checking the token...")
+            # asked with this token only (not yet kept as the session's)
+            st_set("dc_token", tok)
+            dc_req("token", "GET", "/users/@me", "", tok)
+            st_set("dc_token", "")
+        }
+    } else if p == "/capcancel" {
+        dc_cap_cancel("")
+    } else if p == "/qr" {
+        st_set("dc_qr_auto", 0.0)
+        dc_qr_start()
+    } else if p == "/logout" {
+        dc_sign_out(true)
+    } else if p == "/friends" || p == "/dms" {
+        st_set("dc_guild", "@me")
+        st_set("dc_side", sel(p == "/friends", "friends", ""))
+        st_set("dc_cs", 0.0)
+    } else if str_starts_with(p, "/f/") {
+        dc_friend_open(str_slice(p, 3.0, str_len(p) - 3.0))
+    } else if p == "/up" {
+        st_set("dc_cs", max(0.0, st_get("dc_cs", 0.0) - 10.0))
+    } else if p == "/down" {
+        st_set("dc_cs", st_get("dc_cs", 0.0) + 10.0)
+    } else if p == "/gup" {
+        st_set("dc_gs", max(0.0, st_get("dc_gs", 0.0) - 6.0))
+    } else if p == "/gdown" {
+        st_set("dc_gs", st_get("dc_gs", 0.0) + 6.0)
+    } else if str_starts_with(p, "/g/") {
+        bind gid = str_slice(p, 3.0, str_len(p) - 3.0)
+        st_set("dc_guild", gid)
+        st_set("dc_cs", 0.0)
+        # the server's first text channel opens with it
+        bind first = dc_first_text(gid)
+        if first != "" { dc_open_chan(first) }
+        if first == "" { st_set("dc_chan", "") }
+    } else if str_starts_with(p, "/c/") {
+        dc_open_chan(str_slice(p, 3.0, str_len(p) - 3.0))
+    } else if str_starts_with(p, "/voice/") {
+        bind vc = str_slice(p, 7.0, str_len(p) - 7.0)
+        dcv_join(vc)
+        dc_open_chan(vc)
+    } else if str_starts_with(p, "/call/join/") {
+        bind vc = str_slice(p, 11.0, str_len(p) - 11.0)
+        dcv_join(vc)
+        dc_open_chan(vc)
+    } else if p == "/call/start" {
+        if st_get("dc_chan", "") != "" { dcv_join(st_get("dc_chan", "")) }
+    } else if p == "/call/leave" {
+        dcv_leave()
+    } else if p == "/call/ignore" {
+        st_set("dcv_ring", "")
+    } else if p == "/call/mute" || p == "/call/deaf" || p == "/call/cam" {
+        if dcv_on() { dcv_toggle(str_slice(p, 6.0, 4.0)) }
+    }
+    if str_starts_with(p, "/c/") || str_starts_with(p, "/g/") { st_set("dc_draft", "") }
+    if st_get("dc_chan", "") != "" { st_set("app_final", "about:discord/c/" + st_get("dc_chan", "")) }
+    st_set("dc_dirty", 0.0)
+    st_set("dc_to_bottom", sel(stay, 0.0, 1.0))
+    return dc_page()
+}
+
+# the page was shown again: the composer gets the keyboard back, the chat is scrolled to the newest
+fn dc_after_show() {
+    if !dc_showing() { return 0.0 }
+    if st_get("dc_draft", "") != "" {
+        bind dn = js_by_id("dc-msg")
+        # (always: a page drawn again keeps its fields' old values under the same node numbers)
+        if dn >= 0.0 { f_set_value(dn, st_get("dc_draft", "")) }
+    }
+    if st_get("dc_keep_scroll", 0.0) > 0.5 {
+        st_set("scroll", st_get("dc_keep_scroll", 0.0) - 1.0)
+        st_set("dc_keep_scroll", 0.0)
+    }
+    if st_get("dc_refocus", 0.0) > 0.5 {
+        st_set("dc_refocus", 0.0)
+        bind node = js_by_id("dc-msg")
+        if node >= 0.0 { f_focus(node) }
+    }
+    bind vh = page_h(get_height())
+    if st_get("dc_to_bottom", 0.0) > 0.5 {
+        st_set("dc_to_bottom", 0.0)
+        st_set("scroll", max(0.0, st_get("page_h", 0.0) - vh + 20.0))
+    }
+    return 0.0
+}
+
+# a live change (a message came in): the page again, keeping what is typed and where it is scrolled
+fn dc_rerender() {
+    bind vh = page_h(get_height())
+    bind old = st_get("scroll", 0.0)
+    bind at_end = old >= st_get("page_h", 0.0) - vh - 60.0
+    st_set("dc_stick", sel(at_end, 1.0, 0.0))
+    bind node = js_by_id("dc-msg")
+    bind draft = sel(node >= 0.0, f_value(node), "")
+    st_set("dc_draft", draft)
+    bind had = node >= 0.0 && st_get("ffocus", 0.0 - 1.0) == node
+    bind keep_bar = st_get("bar_focus", 0.0) > 0.5
+    bind cm = st_get("cm_on", 0.0)
+    st_set("keep_media", 1.0)
+    show_page(dc_page(), st_get("url", "about:discord"), false)
+    bind node = js_by_id("dc-msg")
+    if node >= 0.0 && draft != "" { f_set_value(node, draft) }
+    if node >= 0.0 && had { f_focus(node) }
+    if keep_bar { st_set("bar_focus", 1.0) }
+    st_set("cm_on", cm)
+    st_set("scroll", old)
+    if at_end { st_set("dc_to_bottom", 1.0) }
+    dc_after_show()
+    return 0.0
+}
+
+# ── the page ──
+
+fn dc_css() {
+    return "<style>body{margin:0;background:#15161b;color:#d9dbe2;font-size:15px}a{color:#9fb4ff;text-decoration:none}" +
+        ".rail{position:fixed;left:0;top:0;width:64px;height:100vh;background:#0e0f13;padding-top:8px}" +
+        ".gi{display:block;width:44px;height:44px;margin:0 10px 8px 10px;border-radius:14px;background:#262833;color:#e6e8ee;text-align:center;line-height:44px;font-size:14px;overflow:hidden}" +
+        ".gi img{width:44px;height:44px;border-radius:14px}.gi.on{border-radius:10px;background:#4e5bd8}.gi .b{background:#e0464b;color:#fff;font-size:10px;border-radius:7px;padding:0 4px;position:absolute;margin-left:-14px;margin-top:30px;line-height:14px}" +
+        ".gnav{display:block;color:#7d8190;text-align:center;font-size:12px;margin-bottom:6px}" +
+        ".side{position:fixed;left:64px;top:0;width:236px;height:100vh;background:#1a1b21;overflow:hidden}" +
+        ".sh{padding:14px 14px 10px 14px;font-weight:bold;color:#f1f2f5;border-bottom:1px solid #0e0f13}" +
+        ".ch{display:block;padding:5px 10px;margin:1px 8px;border-radius:5px;color:#9a9eab}.ch.on{background:#2b2d38;color:#fff}.ch.un{color:#f1f2f5;font-weight:bold}" +
+        ".dtabs{display:flex;margin:8px 8px 4px 8px}.dtabs a{flex:1;text-align:center;padding:5px 0;border-radius:5px;color:#9a9eab;font-size:13px}.dtabs a.on{background:#2b2d38;color:#fff}" +
+        ".cat{padding:14px 12px 4px 14px;color:#7d8190;font-size:11px;text-transform:uppercase}" +
+        ".dm{display:flex;align-items:center;padding:5px 10px;margin:1px 8px;border-radius:5px;color:#9a9eab}.dm img{width:28px;height:28px;border-radius:14px;margin-right:9px}.dm.on{background:#2b2d38;color:#fff}" +
+        ".me{position:fixed;left:64px;bottom:0;width:236px;background:#121318;padding:9px 12px;font-size:13px;color:#b9bcc8}" +
+        ".main{margin-left:300px;padding:0 18px 90px 18px;min-height:100vh}" +
+        ".top{padding:14px 0 10px 0;border-bottom:1px solid #22242c;margin-bottom:10px;color:#f1f2f5;font-weight:bold}.top span{color:#7d8190;font-weight:normal;font-size:13px;margin-left:10px}" +
+        ".m{display:flex;padding:6px 0 2px 0}.m.c{padding-top:0}.av{width:40px;height:40px;border-radius:20px;margin-right:14px;flex-shrink:0}.sp{width:40px;margin-right:14px;flex-shrink:0}" +
+        ".mb{flex:1;min-width:0}.mh b{color:#f1f2f5}.mh span{color:#6f7382;font-size:12px;margin-left:8px}.mt{color:#d9dbe2;line-height:1.4}.note{color:#7d8190;font-size:12px}" +
+        ".ref{color:#8d91a0;font-size:13px;border-left:2px solid #3a3d4a;padding-left:8px;margin-bottom:2px}" +
+        ".att img{max-width:420px;max-height:320px;border-radius:6px;margin-top:4px}.file{display:inline-block;background:#1f2129;border:1px solid #2c2e38;border-radius:6px;padding:8px 12px;margin-top:4px}" +
+        "code{background:#23252e;padding:1px 4px;border-radius:3px;font-size:14px}pre{background:#1d1f26;border:1px solid #2a2c35;border-radius:5px;padding:8px;white-space:pre-wrap}.mention{background:#2f3566;color:#c9d1ff;border-radius:3px;padding:0 2px}" +
+        ".emo{width:22px;height:22px;vertical-align:middle}" +
+        ".comp{position:fixed;left:300px;right:0;bottom:0;background:#15161b;padding:10px 18px 14px 18px}" +
+        ".comp input{width:100%;box-sizing:border-box;background:#22242c;color:#e6e8ee;border:1px solid #2e313c;border-radius:8px;padding:11px 14px;font-size:15px}" +
+        ".typing{position:fixed;left:318px;bottom:58px;color:#8d91a0;font-size:12px}" +
+        ".cpre{position:fixed;left:318px;bottom:64px;background:#22242c;border:1px solid #2e313c;border-radius:8px;padding:8px 10px;color:#d9dbe2;font-size:13px}.cpre img{display:block;border-radius:4px;margin-bottom:6px}.cpre a{color:#c9d1ff;margin-right:14px}.cpre .bad{color:#f23f43}" +
+        ".empty{color:#7d8190;padding:40px 0}" +
+        ".login{max-width:860px;margin:40px auto;display:flex;gap:28px}.box{flex:1;background:#1c1d24;border-radius:10px;padding:22px}" +
+        ".box h2{margin-top:0;color:#f1f2f5}.box label{display:block}.box input{width:100%;box-sizing:border-box;background:#121318;color:#e6e8ee;border:1px solid #2e313c;border-radius:6px;padding:9px 12px;margin:4px 0 12px 0}" +
+        ".box button{background:#4e5bd8;background-color:#4e5bd8;color:#fff;border:0;border-radius:6px;padding:9px 18px}.qr{background:#fff;padding:10px;border-radius:8px;width:200px;height:200px}" +
+        ".msg{background:#3a2326;color:#ffc9cc;border-radius:6px;padding:9px 12px;margin-bottom:12px}.tip{color:#7d8190;font-size:13px}.ok{color:#9fe0b0}" +
+        "</style>"
+}
+
+# presence dots, the member list, the composer's buttons, the emoji picker, sound players, file cards
+fn dcx_css() {
+    return "<style>.avw{position:relative;display:inline-block;flex-shrink:0;vertical-align:middle}.avw img{border-radius:50%}" +
+        ".dm .avw{width:28px;height:28px;margin-right:9px}.dm .avw img{margin-right:0}.avw.sm{width:24px;height:24px;margin-right:8px}.avw.sm img{width:24px;height:24px}" +
+        ".dot{position:absolute;right:-3px;bottom:-3px;width:8px;height:8px;border-radius:7px;border:3px solid #1a1b21;background:#80848e;background-color:#80848e}" +
+        ".dot.online{background:#23a55a;background-color:#23a55a}.dot.idle{background:#f0b232;background-color:#f0b232}.dot.dnd{background:#f23f43;background-color:#f23f43}" +
+        ".me .dot{border-color:#121318}.main.wm{margin-right:240px}.comp.wm{right:240px}" +
+        ".mem{position:fixed;right:0;top:0;width:240px;height:100vh;background:#1a1b21;background-color:#1a1b21;overflow:hidden}.memh{padding:14px 14px 10px 14px;font-weight:bold;color:#f1f2f5;border-bottom:1px solid #0e0f13}" +
+        ".mrow{display:flex;align-items:center;padding:4px 10px;margin:1px 8px;border-radius:5px;color:#d9dbe2;font-size:14px}.mrow.offl{color:#6f7382}" +
+        ".cbox{position:relative;background:#22242c;background-color:#22242c;border:1px solid #2e313c;border-radius:8px;padding:0 46px}" +
+        ".comp .cbox input{width:100%;border:0;border-radius:0;padding:11px 2px;background:#22242c;background-color:#22242c}" +
+        ".cbtn{position:absolute;left:12px;top:11px;width:20px;height:20px}.cbtn.r{left:auto;right:12px}" +
+        ".pick{position:fixed;right:18px;bottom:66px;width:372px;background:#1c1d24;background-color:#1c1d24;border:1px solid #2e313c;border-radius:10px;padding:8px}.pick.wm{right:258px}" +
+        ".pickh{display:flex;justify-content:space-between;color:#7d8190;font-size:12px;text-transform:uppercase;padding:4px 6px}.pickg{display:flex;flex-wrap:wrap}" +
+        ".pickg a{display:block;width:30px;height:30px;padding:7px;border-radius:6px}.pickg img{width:30px;height:30px}.emo.jumbo{width:44px;height:44px}" +
+        ".aud{display:inline-block;width:440px;background:#1f2129;background-color:#1f2129;border:1px solid #2c2e38;border-radius:8px;padding:10px 12px;margin-top:4px}" +
+        ".audt b{color:#f1f2f5}.audt span{color:#7d8190;font-size:12px;margin-left:8px}.audr{display:flex;align-items:center;gap:10px;margin-top:8px}" +
+        ".audb{display:flex;align-items:center;justify-content:center;width:32px;height:32px;border-radius:16px;background:#4e5bd8;background-color:#4e5bd8;flex-shrink:0}" +
+        ".audbar{flex:1;display:flex;height:6px}.audbar a{display:block;flex:1;height:6px;background:#3a3d4a;background-color:#3a3d4a}.audbar a.on{background:#9fb4ff;background-color:#9fb4ff}" +
+        ".audtm{color:#b9bcc8;font-size:12px;flex-shrink:0}.audd{display:flex;align-items:center;flex-shrink:0}.audn{color:#7d8190;font-size:12px;margin-top:6px}.audn.err{color:#ffc9cc}" +
+        ".file{display:inline-flex;align-items:center;gap:10px}.file b{color:#9fb4ff;font-weight:normal}</style>"
+}
+
+fn dc_page() {
+    bind head = "<!DOCTYPE html><html><head><title>Discord</title>" + ext_meta() + ext_theme(dc_css() + dcv_css() + dcx_css()) + "</head><body>"
+    if !p_net_apps() { return head + "<div class=\"main\" style=\"margin-left:0\"><h1>Discord</h1><p>The Discord app needs Horizon's PC build for now: LingOS has no WebSocket client yet.</p></div></body></html>" }
+    if !dc_on() { return head + dc_login_html() + "</body></html>" }
+    if st_get("dc_ready", 0.0) < 0.5 {
+        bind note = st_get("dc_gw_note", "")
+        return head + "<div class=\"main\" style=\"margin-left:0\"><div class=\"empty\">Connecting to Discord" + sel(note != "", " - " + html_text(note), "...") + "</div><p><a href=\"about:discord/logout\">Sign out</a></p></div></body></html>"
+    }
+    return head + dc_rail_html() + dc_side_html() + dc_main_html() + "</body></html>"
+}
+
+fn dc_login_html() {
+    bind msg = st_get("dc_login_msg", "")
+    bind busy = st_get("dc_busy", "")
+    bind out = "<div class=\"login\"><div class=\"box\"><h2>Sign in to Discord</h2>"
+    if msg != "" { bind out = out + "<div class=\"msg\">" + html_text(msg) + "</div>" }
+    if busy != "" { bind out = out + "<p class=\"ok\">" + html_text(busy) + "</p>" }
+    if st_get("dc_mfa_ticket", "") != "" {
+        bind out = out + "<form method=\"post\" action=\"about:discord/mfa\"><label>Two-factor code</label><input id=\"dc-code\" type=\"text\" autocomplete=\"one-time-code\" placeholder=\"123456\"><button type=\"submit\">Check</button></form>"
+    } else {
+        bind out = out + "<form method=\"post\" action=\"about:discord/login\"><label>Email or phone number</label><input id=\"dc-email\" type=\"email\" autocomplete=\"username\"><label>Password</label><input id=\"dc-pw\" type=\"password\" autocomplete=\"current-password\"><button type=\"submit\">Sign in</button></form>"
+    }
+    bind out = out + "<p class=\"tip\" style=\"margin-top:22px\">Or paste a token:</p><form method=\"post\" action=\"about:discord/token\"><input id=\"dc-tok\" type=\"password\" placeholder=\"token\"></form>"
+    bind out = out + "<p class=\"tip\">Horizon keeps the session in memory only" + sel(app_on("notrace"), " and signs it out at Discord when the window closes", "") + ". Discord does not allow third-party clients, so an account used here could be limited.</p></div>"
+    if st_get("dc_cap_url", "") != "" { return out + dc_cap_html() + "</div>" }
+    bind out = out + "<div class=\"box\" style=\"flex:0 0 260px;text-align:center\"><h2>Scan with your phone</h2>"
+    bind qs = st_get("dc_qr_state", "")
+    bind qu = st_get("dc_qr_url", "")
+    if (qs == "scan") && qu != "" {
+        bind out = out + "<div class=\"qr\">" + p_qr_svg(qu) + "</div><p class=\"tip\">Open the Discord app, go to Settings, Scan QR Code.</p>"
+    } else if qs == "confirm" {
+        bind out = out + "<p class=\"ok\">" + html_text(st_get("dc_qr_user", "")) + ": confirm on your phone.</p>"
+    } else if qs == "login" || qs == "captcha" {
+        bind out = out + "<p class=\"ok\">Signing in...</p>"
+    } else if qs == "connecting" {
+        bind out = out + "<p class=\"tip\">Getting a code...</p>"
+    } else {
+        bind out = out + "<p class=\"tip\">" + sel(qs == "cancelled", "Cancelled on the phone.", "The code expired.") + "</p><p><a href=\"about:discord/qr\">Get a new code</a></p>"
+    }
+    return out + "</div></div>"
+}
+
+fn dc_initials(name) {
+    bind words = str_split(str_trim(name), " ")
+    bind out = ""
+    bind k = 0.0
+    while k < len(words) && str_len(out) < 3.0 {
+        if list_get(words, k) != "" { bind out = out + str_slice(list_get(words, k), 0.0, 1.0) }
+        bind k = k + 1.0
+    }
+    return html_text(out)
+}
+
+fn dc_avatar(uid) {
+    bind a = st_get("dcu_a:" + uid, "")
+    if a == "" { return DC_CDN() + "/embed/avatars/" + num_str(floor(to_number(str_slice(uid, max(0.0, str_len(uid) - 3.0), 3.0))) % 5.0) + ".png" }
+    return DC_CDN() + "/avatars/" + uid + "/" + a + ".png?size=64"
+}
+
+fn dc_badge(n) {
+    if n < 0.5 { return "" }
+    return "<span class=\"b\">" + sel(n > 99.0, "99+", num_str(n)) + "</span>"
+}
+
+fn dc_rows() { return max(6.0, floor((page_h(get_height()) - 110.0) / 30.0)) }
+
+fn dc_rail_html() {
+    bind cur = st_get("dc_guild", "@me")
+    bind out = "<div class=\"rail\"><a class=\"gi" + sel(cur == "@me", " on", "") + "\" href=\"about:discord/g/@me\" title=\"Direct messages\">DM" + dc_badge(st_get("dc_unread_g:@me", 0.0)) + "</a>"
+    bind n = st_llen("dcg_id")
+    bind fit = max(3.0, floor((page_h(get_height()) - 120.0) / 52.0))
+    bind gs = min(st_get("dc_gs", 0.0), max(0.0, n - fit))
+    st_set("dc_gs", gs)
+    if gs > 0.0 { bind out = out + "<a class=\"gnav\" href=\"about:discord/gup\">more</a>" }
+    bind k = gs
+    while k < n && k < gs + fit {
+        bind gid = st_lget("dcg_id", k)
+        bind name = st_get("dcg_n:" + gid, "")
+        bind icon = st_get("dcg_i:" + gid, "")
+        bind inner = sel(icon != "", "<img src=\"" + DC_CDN() + "/icons/" + gid + "/" + icon + ".png?size=64\" alt=\"\">", dc_initials(name))
+        bind out = out + "<a class=\"gi" + sel(cur == gid, " on", "") + "\" href=\"about:discord/g/" + gid + "\" title=\"" + dc_attr(name) + "\">" + inner + dc_badge(st_get("dc_unread_g:" + gid, 0.0)) + "</a>"
+        bind k = k + 1.0
+    }
+    if gs + fit < n { bind out = out + "<a class=\"gnav\" href=\"about:discord/gdown\">more</a>" }
+    return out + "</div>"
+}
+
+# a server's channels in Discord's order: the ones outside categories, then each category's
+fn dc_pos_key(cid) {
+    bind t = st_get("dcc_t:" + cid, "0")
+    return st_get("dcc_p:" + cid, 0.0) + sel(t == "2" || t == "13", 100000.0, 0.0)
+}
+
+fn dc_sort(ids) {
+    bind i = 1.0
+    while i < len(ids) {
+        bind j = i
+        while j > 0.0 && dc_pos_key(list_get(ids, j)) < dc_pos_key(list_get(ids, j - 1.0)) {
+            bind t = list_get(ids, j)
+            bind ids = list_set(ids, j, list_get(ids, j - 1.0))
+            bind ids = list_set(ids, j - 1.0, t)
+            bind j = j - 1.0
+        }
+        bind i = i + 1.0
+    }
+    return ids
+}
+
+fn dc_visible_type(t) { return t == "0" || t == "5" || t == "2" || t == "13" || t == "15" }
+
+fn dc_ordered(gid) {
+    bind cats = []
+    bind loose = []
+    bind n = st_llen("dcgc:" + gid)
+    bind k = 0.0
+    while k < n {
+        bind cid = st_lget("dcgc:" + gid, k)
+        bind t = st_get("dcc_t:" + cid, "0")
+        if t == "4" {
+            bind cats = list_push(cats, cid)
+        } else if st_get("dcc_par:" + cid, "") == "" && dc_visible_type(t) {
+            bind loose = list_push(loose, cid)
+        }
+        bind k = k + 1.0
+    }
+    bind out = dc_sort(loose)
+    bind cats = dc_sort(cats)
+    bind c = 0.0
+    while c < len(cats) {
+        bind cat = list_get(cats, c)
+        bind kids = []
+        bind k = 0.0
+        while k < n {
+            bind cid = st_lget("dcgc:" + gid, k)
+            if st_get("dcc_par:" + cid, "") == cat && dc_visible_type(st_get("dcc_t:" + cid, "0")) { bind kids = list_push(kids, cid) }
+            bind k = k + 1.0
+        }
+        if len(kids) > 0.0 {
+            bind out = list_push(out, cat)
+            bind kids = dc_sort(kids)
+            bind k = 0.0
+            while k < len(kids) {
+                bind out = list_push(out, list_get(kids, k))
+                bind k = k + 1.0
+            }
+        }
+        bind c = c + 1.0
+    }
+    return out
+}
+
+fn dc_first_text(gid) {
+    if gid == "@me" { return sel(st_llen("dcdm") > 0.0, st_lget("dcdm", 0.0), "") }
+    bind ids = dc_ordered(gid)
+    bind k = 0.0
+    while k < len(ids) {
+        bind t = st_get("dcc_t:" + list_get(ids, k), "")
+        if t == "0" || t == "5" { return list_get(ids, k) }
+        bind k = k + 1.0
+    }
+    return ""
+}
+
+fn dc_side_html() {
+    bind gid = st_get("dc_guild", "@me")
+    bind cur = st_get("dc_chan", "")
+    bind rows = dc_rows()
+    bind out = "<div class=\"side\"><div class=\"sh\">" + html_text(sel(gid == "@me", "Direct messages", st_get("dcg_n:" + gid, ""))) + "</div>"
+    bind ids = []
+    bind fr = gid == "@me" && st_get("dc_side", "") == "friends"
+    if gid == "@me" {
+        bind out = out + "<div class=\"dtabs\"><a class=\"" + sel(fr, "", "on") + "\" href=\"about:discord/dms\">Messages</a><a class=\"" + sel(fr, "on", "") + "\" href=\"about:discord/friends\">Friends" + sel(st_llen("dcfr") > 0.0, " <span class=\"tip\">" + num_str(dc_friends_online()) + "/" + num_str(st_llen("dcfr")) + "</span>", "") + "</a></div>"
+        bind rows = rows - 1.0
+    }
+    if fr {
+        bind ids = dc_friends()
+    } else if gid == "@me" {
+        bind n = st_llen("dcdm")
+        bind k = 0.0
+        while k < n {
+            bind ids = list_push(ids, st_lget("dcdm", k))
+            bind k = k + 1.0
+        }
+    } else {
+        bind ids = dc_ordered(gid)
+    }
+    bind cs = min(st_get("dc_cs", 0.0), max(0.0, len(ids) - rows))
+    st_set("dc_cs", cs)
+    if cs > 0.0 { bind out = out + "<a class=\"cat\" style=\"display:block\" href=\"about:discord/up\">more above</a>" }
+    bind k = cs
+    while k < len(ids) && k < cs + rows {
+        bind cid = list_get(ids, k)
+        bind t = st_get("dcc_t:" + cid, "0")
+        bind name = st_get("dcc_n:" + cid, "")
+        bind un = st_get("dc_unread:" + cid, 0.0)
+        if fr {
+            # a friend's row: `cid` is their user id
+            bind out = out + "<a class=\"dm\" href=\"about:discord/f/" + cid + "\" title=\"" + dc_status_word(dc_status(cid)) + "\">" + dc_av_dot(cid, "dmav") + html_text(dc_friend_name(cid)) + "</a>"
+        } else if gid == "@me" {
+            bind av = st_get("dcdm_av:" + cid, "")
+            bind pic = sel(t == "1", dc_av_dot(av, "dmav"), "<img src=\"" + dc_avatar(av) + "\" alt=\"\">")
+            bind out = out + "<a class=\"dm" + sel(cid == cur, " on", "") + sel(un > 0.0, " un", "") + "\" href=\"about:discord/c/" + cid + "\">" + pic + html_text(name) + sel(un > 0.0, " (" + num_str(un) + ")", "") + "</a>"
+        } else if t == "4" {
+            bind out = out + "<div class=\"cat\">" + html_text(name) + "</div>"
+        } else if t == "2" || t == "13" {
+            bind out = out + "<a class=\"ch" + sel(cid == st_get("dcv_chan", ""), " on", "") + "\" href=\"about:discord/voice/" + cid + "\"><svg viewBox=\"0 0 16 16\" width=\"13\" height=\"13\"><path d=\"M2 6h3l4-3v10l-4-3H2z\" fill=\"#9a9eab\"/><path d=\"M11 5.5a3.5 3.5 0 0 1 0 5\" stroke=\"#9a9eab\" stroke-width=\"1.5\" fill=\"none\"/></svg> " + html_text(name) + "</a>"
+            bind vp = dcv_people_in(cid)
+            bind vk = 0.0
+            while vk < len(vp) && vk < 12.0 {
+                bind vu = list_get(vp, vk)
+                bind out = out + "<div class=\"vm\"><img src=\"" + dc_avatar(vu) + "\" alt=\"\">" + html_text(st_get("dcu_n:" + vu, "someone")) + "</div>"
+                bind vk = vk + 1.0
+            }
+        } else {
+            bind out = out + "<a class=\"ch" + sel(cid == cur, " on", "") + sel(un > 0.0, " un", "") + "\" href=\"about:discord/c/" + cid + "\"># " + html_text(name) + "</a>"
+        }
+        bind k = k + 1.0
+    }
+    if cs + rows < len(ids) { bind out = out + "<a class=\"cat\" style=\"display:block\" href=\"about:discord/down\">more below</a>" }
+    bind out = out + dcv_bar_html()
+    bind me = st_get("dc_me", "")
+    bind out = out + "</div><div class=\"me\">" + dc_av_dot(me, "sm") + "<b>" + html_text(st_get("dcu_n:" + me, "")) + "</b> &middot; <a href=\"about:discord/sound\" title=\"The sound for a new message\">" + sel(dc_sound_on(), "Sound on", "Sound off") + "</a> &middot; <a href=\"about:discord/logout\">Sign out</a>" + sel(st_get("dc_gw_note", "") != "", "<br><span class=\"tip\">" + html_text(st_get("dc_gw_note", "")) + "</span>", "") + "</div>"
+    return out
+}
+
+# "2026-11-10T09:03:41.512000+00:00" -> "2026-11-10 09:03" (UTC)
+fn dc_time(ts) {
+    if str_len(ts) < 16.0 { return "" }
+    return str_slice(ts, 0.0, 10.0) + " " + str_slice(ts, 11.0, 5.0)
+}
+
+fn dc_minutes(ts) {
+    if str_len(ts) < 16.0 { return 0.0 }
+    return to_number(str_slice(ts, 8.0, 2.0)) * 1440.0 + to_number(str_slice(ts, 11.0, 2.0)) * 60.0 + to_number(str_slice(ts, 14.0, 2.0))
+}
+
+fn dc_main_html() {
+    bind cid = st_get("dc_chan", "")
+    bind gid = st_get("dc_guild", "@me")
+    bind out = "<div class=\"main\">"
+    if cid == "" {
+        bind out = out + dcv_ring_html()
+        bind out = out + "<div class=\"empty\">" + sel(gid == "@me", "Pick a conversation.", "Pick a channel.") + "</div>"
+        if st_get("dc_chan_msg", "") != "" { bind out = out + "<div class=\"msg\">" + html_text(st_get("dc_chan_msg", "")) + "</div>" }
+        return out + "</div>"
+    }
+    bind name = st_get("dcc_n:" + cid, "")
+    bind topic = st_get("dcc_topic:" + cid, "")
+    bind ctype = st_get("dcc_t:" + cid, "0")
+    # a server's text channel has its member list on the right
+    bind mem = gid != "@me" && (ctype == "0" || ctype == "5")
+    if mem { bind out = "<div class=\"main wm\">" }
+    if ctype == "1" { bind topic = dc_status_word(dc_status(st_get("dcdm_av:" + cid, ""))) }
+    bind callbtn = ""
+    if gid == "@me" && st_get("dcv_chan", "") != cid { bind callbtn = "<a class=\"callbtn\" href=\"about:discord/call/start\">Start a call</a>" }
+    if (ctype == "2" || ctype == "13") && st_get("dcv_chan", "") != cid { bind callbtn = "<a class=\"callbtn\" href=\"about:discord/voice/" + cid + "\">Join voice</a>" }
+    bind out = out + "<div class=\"top\">" + sel(gid == "@me", "@ ", sel(ctype == "2" || ctype == "13", "", "# ")) + html_text(name) + sel(topic != "", "<span>" + html_text(str_slice(topic, 0.0, 140.0)) + "</span>", "") + callbtn + "</div>"
+    bind out = out + dcv_ring_html()
+    if st_get("dcv_ended", "") != "" && st_get("dcv_ended", "") != "left" { bind out = out + "<div class=\"msg\">Call ended: " + html_text(st_get("dcv_ended", "")) + "</div>" }
+    if dcv_on() && st_get("dcv_chan", "") == cid { bind out = out + dcv_grid_html() }
+    if st_get("dc_chan_msg", "") != "" { bind out = out + "<div class=\"msg\">" + html_text(st_get("dc_chan_msg", "")) + "</div>" }
+    bind n = st_llen("dcm_id")
+    if n < 0.5 {
+        bind out = out + "<div class=\"empty\">" + sel(st_get("dc_hist_loading", 0.0) > 0.5, "Loading messages...", "No messages here yet.") + "</div>"
+    }
+    bind prev_uid = ""
+    bind prev_min = 0.0 - 100.0
+    bind k = 0.0
+    while k < n {
+        bind uid = st_lget("dcm_uid", k)
+        bind ts = st_lget("dcm_time", k)
+        bind mins = dc_minutes(ts)
+        bind ref = st_lget("dcm_ref", k)
+        bind cont = uid == prev_uid && mins - prev_min < 7.0 && mins >= prev_min && ref == ""
+        bind out = out + "<div class=\"m" + sel(cont, " c", "") + "\">"
+        if cont {
+            bind out = out + "<div class=\"sp\"></div>"
+        } else {
+            bind out = out + "<img class=\"av\" src=\"" + dc_avatar(uid) + "\" alt=\"\">"
+        }
+        bind out = out + "<div class=\"mb\">"
+        if ref != "" { bind out = out + "<div class=\"ref\">" + html_text(ref) + "</div>" }
+        if !cont { bind out = out + "<div class=\"mh\"><b>" + html_text(st_lget("dcm_name", k)) + "</b><span>" + dc_time(ts) + "</span></div>" }
+        bind text = st_lget("dcm_text", k)
+        if text != "" { bind out = out + "<div class=\"mt\">" + dc_md(text) + "</div>" }
+        bind out = out + dc_atts_html(st_lget("dcm_att", k))
+        bind note = st_lget("dcm_note", k)
+        if note != "" { bind out = out + "<div class=\"note\">" + html_text(note) + "</div>" }
+        bind out = out + "</div></div>"
+        bind prev_uid = uid
+        bind prev_min = mins
+        bind k = k + 1.0
+    }
+    bind out = out + "</div>"
+    if st_get("dc_typing", "") != "" { bind out = out + "<div class=\"typing\">" + html_text(st_get("dc_typing", "")) + " is typing...</div>" }
+    if st_get("dc_emo_open", 0.0) > 0.5 { bind out = out + dc_picker_html(gid, mem) }
+    bind attach = sel(p_can_upload(), "<a class=\"cbtn\" href=\"about:discord/attach\" title=\"Upload a file\"><svg viewBox=\"0 0 20 20\" width=\"20\" height=\"20\"><circle cx=\"10\" cy=\"10\" r=\"9\" fill=\"#b9bcc8\"/><rect x=\"8.9\" y=\"5\" width=\"2.2\" height=\"10\" fill=\"#15161b\"/><rect x=\"5\" y=\"8.9\" width=\"10\" height=\"2.2\" fill=\"#15161b\"/></svg></a>", "")
+    bind emo = "<a class=\"cbtn r\" href=\"about:discord/emo\" title=\"Emoji\"><svg viewBox=\"0 0 20 20\" width=\"20\" height=\"20\"><circle cx=\"10\" cy=\"10\" r=\"9\" fill=\"#f5c542\"/><circle cx=\"7\" cy=\"8\" r=\"1.4\" fill=\"#3b2a00\"/><circle cx=\"13\" cy=\"8\" r=\"1.4\" fill=\"#3b2a00\"/><path d=\"M5.5 11.5a4.6 4.6 0 0 0 9 0z\" fill=\"#3b2a00\"/></svg></a>"
+    bind out = out + dc_compose_note_html()
+    bind out = out + "<form class=\"comp" + sel(mem, " wm", "") + "\" method=\"post\" action=\"about:discord/send\"><div class=\"cbox\">" + attach + "<input id=\"dc-msg\" type=\"text\" autocomplete=\"off\" placeholder=\"Message " + sel(gid == "@me", "@", "#") + dc_attr(name) + "\">" + emo + "</div></form>"
+    if mem { bind out = out + dc_members_html() }
+    return out
+}
+
+# ── the emoji picker: common emoji, then this server's own; a pick goes into the message ──
+
+fn dc_emoji_codes() {
+    return ["1f600", "1f602", "1f923", "1f60a", "1f60d", "1f618", "1f60e", "1f914", "1f644", "1f62d", "1f621", "1f631", "1f973", "1f634", "1f607", "1f643",
+        "1f44d", "1f44e", "1f44f", "1f64f", "1f44b", "1f4aa", "1f91d", "270c-fe0f", "1f440", "2764-fe0f", "1f9e1", "1f49c", "1f494", "1f525", "2728", "1f389",
+        "1f381", "1f3b5", "1f3a7", "1f3ae", "1f4f7", "1f4bb", "2615", "1f355", "1f363", "1f370", "1f308", "2600-fe0f", "1f319", "2b50", "1f680", "1f4af",
+        "2705", "274c", "2753", "1f4a1", "1f4ac", "1f431", "1f436", "1f43c", "1f98a", "1f338", "1f340", "1f30f", "1f1f9-1f1ed", "1f3f3-fe0f-200d-1f308"]
+}
+
+fn dc_picker_html(gid, mem) {
+    bind out = "<div class=\"pick" + sel(mem, " wm", "") + "\"><div class=\"pickh\">Emoji<a href=\"about:discord/emo\">Close</a></div><div class=\"pickg\">"
+    bind codes = dc_emoji_codes()
+    bind k = 0.0
+    while k < len(codes) {
+        bind c = list_get(codes, k)
+        bind out = out + "<a href=\"about:discord/emo/u/" + c + "\"><img src=\"" + DC_TWEMOJI() + sel(str_find(c, "200d") >= 0.0, c, str_replace(c, "-fe0f", "")) + ".png\" alt=\"\"></a>"
+        bind k = k + 1.0
+    }
+    bind out = out + "</div>"
+    bind n = st_llen("dcge:" + gid)
+    if gid != "@me" && n > 0.0 {
+        bind out = out + "<div class=\"pickh\">" + html_text(st_get("dcg_n:" + gid, "This server")) + "</div><div class=\"pickg\">"
+        bind k = 0.0
+        while k < n && k < 32.0 {
+            bind f = str_split(st_lget("dcge:" + gid, k), ":")
+            bind out = out + "<a href=\"about:discord/emo/c/" + num_str(k) + "\" title=\":" + dc_attr(list_get(f, 1.0)) + ":\"><img src=\"" + DC_CDN() + "/emojis/" + list_get(f, 2.0) + ".png?size=44\" alt=\"\"></a>"
+            bind k = k + 1.0
+        }
+        bind out = out + "</div>"
+    }
+    return out + "</div>"
+}
+
+fn dc_emoji_pick(p) {
+    bind add = ""
+    if str_starts_with(p, "u/") { bind add = p_cp(str_slice(p, 2.0, str_len(p) - 2.0)) }
+    if str_starts_with(p, "c/") {
+        bind f = str_split(st_lget("dcge:" + st_get("dc_guild", "@me"), to_number(str_slice(p, 2.0, str_len(p) - 2.0))), ":")
+        if len(f) >= 3.0 { bind add = "<" + list_get(f, 0.0) + ":" + list_get(f, 1.0) + ":" + list_get(f, 2.0) + ">" }
+    }
+    st_set("dc_draft", st_get("dc_draft", "") + add)
+    return 0.0
+}
+
+fn dc_atts_html(att) {
+    if att == "" { return "" }
+    bind out = ""
+    bind lines = str_split(att, "\n")
+    bind k = 0.0
+    while k < len(lines) {
+        bind f = str_split(list_get(lines, k), "|")
+        if len(f) >= 5.0 {
+            bind u = list_get(f, 0.0)
+            bind ct = list_get(f, 1.0)
+            bind orig = sel(len(f) >= 6.0, list_get(f, 5.0), u)
+            if orig == "" { bind orig = u }
+            bind fname = list_get(f, 4.0)
+            bind fsize = sel(len(f) >= 7.0, list_get(f, 6.0), "")
+            if ct == "" { bind ct = dc_ext_type(fname) }
+            if dc_is_audio(ct, fname) && p_is_os() {
+                bind out = out + dc_audio_html(orig, fname, fsize, sel(len(f) >= 8.0, list_get(f, 7.0), ""))
+            } else if str_starts_with(ct, "image/") && !str_starts_with(u, "http") {
+                # our own upload of a picture, before Discord has it: the picture itself while the
+                # file is here (a pasted one is deleted once it is up), else its card
+                if p_is_os() && file_exists(u) {
+                    bind out = out + "<div class=\"att\"><img src=\"vfs:" + dc_attr(u) + "\" alt=\"" + dc_attr(fname) + "\"></div>"
+                } else {
+                    bind out = out + "<div class=\"file\">" + dc_file_icon() + "<span><b>" + html_text(fname) + "</b><br><span class=\"tip\">" + dc_size_text(fsize) + "</span></span></div>"
+                }
+            } else if str_starts_with(ct, "image/") {
+                bind out = out + "<div class=\"att\"><a href=\"" + dc_attr(orig) + "\"><img src=\"" + dc_attr(u) + "\" alt=\"" + dc_attr(list_get(f, 4.0)) + "\"></a></div>"
+            } else if str_starts_with(ct, "video/") {
+                bind out = out + "<div class=\"att\"><video controls src=\"" + dc_attr(orig) + "\"></video></div>"
+            } else if str_starts_with(ct, "audio/") {
+                bind out = out + "<div class=\"att\"><audio controls src=\"" + dc_attr(orig) + "\"></audio></div>"
+            } else {
+                bind out = out + "<div><a class=\"file\" href=\"" + dc_attr(orig) + "\">" + dc_file_icon() + "<span><b>" + html_text(fname) + "</b><br><span class=\"tip\">" + dc_size_text(fsize) + "</span></span></a></div>"
+            }
+        }
+        bind k = k + 1.0
+    }
+    return out
+}
+
+# ── Discord's markdown, the common parts: ```blocks```, `code`, **bold**, *italic* / _italic_,
+# __underline__, ~~strike~~, ||spoiler||, > quotes, links, @mentions, #channels, custom emoji ──
+
+fn dc_pairs(t, mark, open, close) {
+    bind parts = str_split(t, mark)
+    if len(parts) < 3.0 { return t }
+    bind out = ""
+    bind k = 0.0
+    while k < len(parts) {
+        bind p = list_get(parts, k)
+        if k == 0.0 {
+            bind out = p
+        } else if k % 2.0 == 1.0 && k + 1.0 < len(parts) {
+            bind out = out + open + p
+        } else if k % 2.0 == 0.0 {
+            bind out = out + close + p
+        } else {
+            bind out = out + mark + p
+        }
+        bind k = k + 1.0
+    }
+    return out
+}
+
+fn dc_md(text) {
+    bind parts = str_split(text, "```")
+    bind out = ""
+    bind k = 0.0
+    while k < len(parts) {
+        bind p = list_get(parts, k)
+        if k % 2.0 == 1.0 && k + 1.0 < len(parts) {
+            # a code block: the first line may name the language
+            bind nl = str_find(p, "\n")
+            if nl >= 0.0 && nl < 15.0 && str_find(str_slice(p, 0.0, nl), " ") < 0.0 { bind p = str_slice(p, nl + 1.0, str_len(p) - nl - 1.0) }
+            bind out = out + "<pre>" + html_text(p) + "</pre>"
+        } else {
+            bind out = out + dc_md_inline(sel(k % 2.0 == 1.0, "```" + p, p))
+        }
+        bind k = k + 1.0
+    }
+    return out
+}
+
+fn dc_md_inline(text) {
+    bind parts = str_split(text, "`")
+    bind out = ""
+    bind k = 0.0
+    while k < len(parts) {
+        bind p = list_get(parts, k)
+        if k % 2.0 == 1.0 && k + 1.0 < len(parts) {
+            bind out = out + "<code>" + html_text(p) + "</code>"
+        } else {
+            bind out = out + dc_md_text(sel(k % 2.0 == 1.0, "`" + p, p))
+        }
+        bind k = k + 1.0
+    }
+    return out
+}
+
+fn dc_md_text(raw) {
+    bind t = html_text(raw)
+    bind t = dc_links(t)
+    bind t = dc_tags(t)
+    bind t = dc_pairs(t, "**", "<b>", "</b>")
+    bind t = dc_pairs(t, "__", "<u>", "</u>")
+    bind t = dc_pairs(t, "~~", "<span style=\"text-decoration:line-through\">", "</span>")
+    bind t = dc_pairs(t, "||", "<span style=\"background:#2a2c35;color:#2a2c35\">", "</span>")
+    bind t = dc_pairs(t, "*", "<span style=\"font-style:italic;color:#eef0ff\">", "</span>")
+    bind t = dc_quotes(t)
+    # colour emoji: pictures (the platform knows which characters are emoji); last, so the
+    # pictures' addresses are not taken for links
+    bind t = p_emoji_html(t, DC_TWEMOJI(), "emo")
+    return str_replace(t, "\n", "<br>")
+}
+
+fn dc_quotes(t) {
+    bind lines = str_split(t, "\n")
+    bind out = ""
+    bind k = 0.0
+    while k < len(lines) {
+        bind l = list_get(lines, k)
+        if str_starts_with(l, "&gt; ") { bind l = "<span style=\"display:inline-block;border-left:3px solid #4a4d5a;padding-left:8px;color:#b9bcc8\">" + str_slice(l, 5.0, str_len(l) - 5.0) + "</span>" }
+        bind out = out + sel(k == 0.0, "", "\n") + l
+        bind k = k + 1.0
+    }
+    return out
+}
+
+fn dc_url_end(t, i) {
+    bind j = i
+    bind n = str_len(t)
+    while j < n {
+        bind c = str_slice(t, j, 1.0)
+        if c == " " || c == "\n" || c == "<" || c == "\"" { return j }
+        if c == "&" && str_slice(t, j, 4.0) == "&gt;" { return j }
+        if c == "&" && str_slice(t, j, 4.0) == "&lt;" { return j }
+        bind j = j + 1.0
+    }
+    return n
+}
+
+fn dc_links(t) {
+    bind out = ""
+    bind rest = t
+    bind guard = 0.0
+    while guard < 40.0 {
+        bind a = str_find(rest, "https://")
+        bind b = str_find(rest, "http://")
+        if a < 0.0 || (b >= 0.0 && b < a) { bind a = b }
+        if a < 0.0 { return out + rest }
+        bind e = dc_url_end(rest, a)
+        bind u = str_slice(rest, a, e - a)
+        # <https://...> (a link without a preview) arrives escaped as &lt;...&gt;
+        bind out = out + str_slice(rest, 0.0, a) + "<a href=\"" + str_replace(u, "&amp;", "&") + "\">" + u + "</a>"
+        bind rest = str_slice(rest, e, str_len(rest) - e)
+        bind guard = guard + 1.0
+    }
+    return out + rest
+}
+
+# &lt;@id&gt; people, &lt;#id&gt; channels, &lt;@&amp;id&gt; roles, &lt;:name:id&gt; emoji, &lt;t:unix&gt; times
+fn dc_tags(t) {
+    bind out = ""
+    bind rest = t
+    bind guard = 0.0
+    while guard < 60.0 {
+        bind a = str_find(rest, "&lt;")
+        if a < 0.0 { return out + rest }
+        bind e = str_find(str_slice(rest, a, min(str_len(rest) - a, 80.0)), "&gt;")
+        if e < 0.0 {
+            bind out = out + str_slice(rest, 0.0, a + 4.0)
+            bind rest = str_slice(rest, a + 4.0, str_len(rest) - a - 4.0)
+        } else {
+            bind inner = str_slice(rest, a + 4.0, e - 4.0)
+            bind out = out + str_slice(rest, 0.0, a) + dc_tag(inner)
+            bind rest = str_slice(rest, a + e + 4.0, str_len(rest) - a - e - 4.0)
+        }
+        bind guard = guard + 1.0
+    }
+    return out + rest
+}
+
+fn dc_tag(inner) {
+    if str_starts_with(inner, "@&amp;") { return "<span class=\"mention\">@role</span>" }
+    if str_starts_with(inner, "@") {
+        bind id = str_replace(str_slice(inner, 1.0, str_len(inner) - 1.0), "!", "")
+        return "<span class=\"mention\">@" + html_text(st_get("dcu_n:" + id, "someone")) + "</span>"
+    }
+    if str_starts_with(inner, "#") {
+        bind id = str_slice(inner, 1.0, str_len(inner) - 1.0)
+        return "<a class=\"mention\" href=\"about:discord/c/" + id + "\">#" + html_text(st_get("dcc_n:" + id, "channel")) + "</a>"
+    }
+    if str_starts_with(inner, ":") || str_starts_with(inner, "a:") {
+        bind f = str_split(inner, ":")
+        if len(f) >= 3.0 {
+            # animated ones too as their still PNG (LingOS decodes no GIF / WebP pictures yet)
+            bind anim = list_get(f, 0.0) == "a" && !p_is_os()
+            return "<img class=\"emo\" src=\"" + DC_CDN() + "/emojis/" + list_get(f, 2.0) + "." + sel(anim, "gif", "png") + "?size=44\" alt=\":" + list_get(f, 1.0) + ":\" title=\":" + list_get(f, 1.0) + ":\">"
+        }
+    }
+    if str_starts_with(inner, "t:") {
+        return "<code>" + html_text(str_slice(inner, 2.0, str_len(inner) - 2.0)) + "</code>"
+    }
+    if str_starts_with(inner, "http") { return inner }
+    return "&lt;" + inner + "&gt;"
+}
+
+# ── --dc-fixture FILE (tests, no account): a READY payload as {"d": {...}} plus "messages" by
+# channel id, so the signed-in pages can be laid out and checked without Discord ──
+
+fn dc_fixture_load(path) {
+    if !file_exists(path) { return 0.0 }
+    bind h = p_json_open(read_file(path))
+    if h < 0.0 { return 0.0 }
+    st_set("dc_fx", h)
+    st_set("dc_token", "fixture")
+    st_set("dc_fx_t0", p_now())
+    st_set("dc_fx_li", 0.0)
+    dc_event("READY", h)
+    if p_json_get(h, "open_channel") != "" { dc_open_chan(p_json_get(h, "open_channel")) }
+    # gateway events after READY ({"t": ..., "d": {...}}: presences, member lists)
+    bind n = p_json_len(h, "events")
+    bind k = 0.0
+    while k < n {
+        bind eh = p_json_open(p_json_get(h, "events." + num_str(k)))
+        if eh >= 0.0 {
+            dc_event(p_json_get(eh, "t"), eh)
+            p_json_close(eh)
+        }
+        bind k = k + 1.0
+    }
+    # where an upload goes (a local test server) and where the file dialog starts
+    if p_json_get(h, "upload_dir") != "" { st_set("dc_up_dir", p_json_get(h, "upload_dir")) }
+    return 0.0
+}
+
+fn dc_fixture_req(kind, path, arg) {
+    if kind == "history" {
+        bind h = st_get("dc_fx", 0.0 - 1.0)
+        bind body = p_json_get(h, "messages." + arg)
+        dc_reply("history", arg, sel(body == "", 403.0, 200.0), sel(body == "", "{\"message\":\"Missing Access\"}", body))
+    } else if kind == "up_slot" {
+        # the upload itself is real: a PUT of the file's bytes to the fixture's upload_url
+        bind fu = p_json_get(st_get("dc_fx", 0.0 - 1.0), "upload_url")
+        dc_reply("up_slot", arg, sel(fu == "", 400.0, 200.0), sel(fu == "", "{\"message\":\"no upload_url in the fixture\"}", "{\"attachments\":[{\"id\":0,\"upload_url\":" + dc_q(fu + "?n=" + arg) + ",\"upload_filename\":\"fixture/" + arg + "\"}]}"))
+    } else if kind == "send" {
+        bind i = dc_msg_find("pending:" + arg)
+        if i >= 0.0 {
+            st_lset("dcm_id", i, "sent:" + arg)
+            st_lset("dcm_note", i, "")
+            st_lset("dcm_time", i, "2026-11-10T12:00:00.000000+00:00")
+        }
+        dc_dirty()
+    }
+    return 0.0
+}
+
+# ── calls: voice channels, DM calls, cameras ──
+# Joining asks Discord's gateway (op 4); its answer (VOICE_STATE_UPDATE + VOICE_SERVER_UPDATE)
+# goes to the ling-discord helper, started for the call on a random local port with a random
+# key, which does the media itself (voice gateway, DAVE end-to-end encryption, Opus, the
+# microphone and speakers, H.264, the camera). Horizon only shows who is there and talking,
+# and the cameras' pictures, which it fetches from the helper.
+
+fn dcv_on() { return st_get("dcv_chan", "") != "" }
+
+fn dc_gw_send(t) {
+    bind ws = st_get("dc_ws", 0.0 - 1.0)
+    if ws >= 0.0 { p_ws_send(ws, t) }
+    return 0.0
+}
+
+# tell Discord where this account is (or is not) in voice, muted, deafened, with the camera on
+fn dcv_voice_state() {
+    bind cid = st_get("dcv_chan", "")
+    bind gid = st_get("dcv_guild", "@me")
+    bind g = sel(gid == "@me" || gid == "", "null", dc_q(gid))
+    bind c = sel(cid == "", "null", dc_q(cid))
+    dc_gw_send("{\"op\":4,\"d\":{\"guild_id\":" + g + ",\"channel_id\":" + c + ",\"self_mute\":" + sel(st_get("dcv_mute", 0.0) > 0.5, "true", "false") + ",\"self_deaf\":" + sel(st_get("dcv_deaf", 0.0) > 0.5, "true", "false") + ",\"self_video\":" + sel(st_get("dcv_cam", 0.0) > 0.5, "true", "false") + "}}")
+    return 0.0
+}
+
+fn dcv_join(cid) {
+    if st_get("dcv_chan", "") == cid { return 0.0 }
+    if dcv_on() { dcv_leave() }
+    if p_call_helper() == "" {
+        st_set("dc_chan_msg", "Calls need Horizon's PC build for now.")
+        return 0.0
+    }
+    bind gid = st_get("dcc_g:" + cid, "@me")
+    if gid == "" { bind gid = "@me" }
+    st_set("dcv_chan", cid)
+    st_set("dcv_guild", gid)
+    st_set("dcv_session", "")
+    st_set("dcv_token", "")
+    st_set("dcv_sent", 0.0)
+    st_set("dcv_state", "starting")
+    st_set("dcv_why", "")
+    st_set("dcv_ended", "")
+    st_set("dcv_cam", 0.0)
+    st_set("dcv_sig", "")
+    st_lclear("dcvp_id")
+    dcv_helper_start()
+    dcv_voice_state()
+    # --dc-fixture (tests): no gateway, so the call's server is made up (--dc-voice host:port)
+    if dc_token() == "fixture" {
+        st_set("dcv_session", "fixture")
+        st_set("dcv_token", "fixture")
+        st_set("dcv_endpoint", p_arg("dc-voice", "127.0.0.1:9"))
+        st_set("dcv_server", cid)
+    }
+    # a DM call rings the other people
+    if gid == "@me" { dc_req("ring", "POST", "/channels/" + cid + "/call/ring", "{\"recipients\":null}", "") }
+    if st_get("dcv_ring", "") == cid { st_set("dcv_ring", "") }
+    dc_dirty()
+    return 0.0
+}
+
+fn dcv_helper_start() {
+    bind port = 20000.0 + floor(rand() * 30000.0)
+    bind key = p_call_key()
+    st_set("dcv_port", port)
+    st_set("dcv_key", key)
+    bind argv = ["--port", num_str(port), "--key", key]
+    if p_arg("dc-fake-camera", "") != "" { bind argv = list_push(argv, "--fake-camera") }
+    st_set("dcv_proc", p_proc_start(p_call_helper(), argv, ""))
+    st_set("dcv_ws", 0.0 - 1.0)
+    st_set("dcv_ws_at", p_now() + 0.4)
+    st_set("dcv_tries", 0.0)
+    if st_get("dcv_proc", 0.0 - 1.0) < 0.0 {
+        st_set("dcv_state", "closed")
+        st_set("dcv_why", "ling-discord is not installed: run  cargo install --path ling-discord  (the folder next to horizon-browser)")
+    }
+    return 0.0
+}
+
+fn dcv_send(t) {
+    bind ws = st_get("dcv_ws", 0.0 - 1.0)
+    if ws >= 0.0 { p_ws_send(ws, t) }
+    return 0.0
+}
+
+fn dcv_leave() {
+    if !dcv_on() { return 0.0 }
+    dcv_send("{\"op\":\"leave\"}")
+    st_set("dcv_chan", "")
+    st_set("dcv_cam", 0.0)
+    dcv_voice_state()
+    dcv_helper_stop()
+    st_set("dcv_state", "")
+    st_lclear("dcvp_id")
+    dc_dirty()
+    return 0.0
+}
+
+# the helper ends by itself when its connection closes (it says goodbye to Discord first)
+fn dcv_helper_stop() {
+    bind ws = st_get("dcv_ws", 0.0 - 1.0)
+    if ws >= 0.0 { p_ws_close(ws) }
+    st_set("dcv_ws", 0.0 - 1.0)
+    bind pr = st_get("dcv_proc", 0.0 - 1.0)
+    if pr >= 0.0 { st_lpush("dcv_old_procs", pr) }
+    st_set("dcv_proc", 0.0 - 1.0)
+    st_set("dcv_stop_at", p_now() + 3.0)
+    # the cameras' pictures
+    bind n = st_llen("dcvf_ids")
+    bind k = 0.0
+    while k < n {
+        bind uid = st_lget("dcvf_ids", k)
+        bind h = st_get("dcvf_h:" + uid, 0.0 - 1.0)
+        if h >= 0.0 { image_free(h) }
+        st_set("dcvf_h:" + uid, 0.0 - 1.0)
+        st_set("dcvf_seq:" + uid, 0.0)
+        st_set("dcvf_job:" + uid, 0.0 - 1.0)
+        bind k = k + 1.0
+    }
+    st_lclear("dcvf_ids")
+    return 0.0
+}
+
+# Horizon is closing: no helper outlives it
+fn dcv_shutdown() {
+    dcv_leave()
+    bind k = 0.0
+    while k < st_llen("dcv_old_procs") {
+        p_proc_kill(st_lget("dcv_old_procs", k))
+        bind k = k + 1.0
+    }
+    st_lclear("dcv_old_procs")
+    return 0.0
+}
+
+fn dcv_frame_url(uid) { return "http://127.0.0.1:" + num_str(st_get("dcv_port", 0.0)) + "/" + st_get("dcv_key", "") + "/frame/" + uid }
+
+fn dcv_tick() {
+    # helpers of calls that ended: stopped for good a few seconds later
+    if st_llen("dcv_old_procs") > 0.0 && p_now() > st_get("dcv_stop_at", 0.0) {
+        bind k = 0.0
+        while k < st_llen("dcv_old_procs") {
+            p_proc_kill(st_lget("dcv_old_procs", k))
+            bind k = k + 1.0
+        }
+        st_lclear("dcv_old_procs")
+    }
+    if !dcv_on() { return 0.0 }
+    bind pr = st_get("dcv_proc", 0.0 - 1.0)
+    if pr < 0.0 { return 0.0 }
+    bind ws = st_get("dcv_ws", 0.0 - 1.0)
+    bind code = p_proc_poll(pr)
+    if code != 0.0 - 2.0 && ws < 0.0 {
+        # it stopped before we got in: a port someone else has (3) gets another try
+        if code == 3.0 && st_get("dcv_tries", 0.0) < 6.0 {
+            bind tries = st_get("dcv_tries", 0.0) + 1.0
+            dcv_helper_start()
+            st_set("dcv_tries", tries)
+            return 0.0
+        }
+        st_set("dcv_state", "closed")
+        st_set("dcv_why", "the call helper (ling-discord) stopped (" + num_str(code) + ")")
+        st_set("dcv_proc", 0.0 - 1.0)
+        dc_dirty()
+        return 0.0
+    }
+    if ws < 0.0 {
+        if p_now() >= st_get("dcv_ws_at", 0.0) {
+            st_set("dcv_ws", p_ws_open("ws://127.0.0.1:" + num_str(st_get("dcv_port", 0.0)) + "/" + st_get("dcv_key", ""), ""))
+        }
+        return 0.0
+    }
+    bind state = p_ws_state(ws)
+    if str_starts_with(state, "error") || str_starts_with(state, "closed") {
+        p_ws_close(ws)
+        st_set("dcv_ws", 0.0 - 1.0)
+        st_set("dcv_ws_at", p_now() + 0.4)
+        st_set("dcv_tries", st_get("dcv_tries", 0.0) + 1.0)
+        if st_get("dcv_tries", 0.0) > 20.0 {
+            st_set("dcv_state", "closed")
+            st_set("dcv_why", "Horizon could not reach the call helper")
+            dcv_helper_stop()
+            dc_dirty()
+        }
+        return 0.0
+    }
+    if state != "open" { return 0.0 }
+    # Discord said where the call is: hand it to the helper
+    if st_get("dcv_sent", 0.0) < 0.5 && st_get("dcv_session", "") != "" && st_get("dcv_token", "") != "" {
+        st_set("dcv_sent", 1.0)
+        p_ws_send(ws, "{\"op\":\"join\",\"endpoint\":" + dc_q(st_get("dcv_endpoint", "")) + ",\"token\":" + dc_q(st_get("dcv_token", "")) + ",\"session_id\":" + dc_q(st_get("dcv_session", "")) + ",\"server_id\":" + dc_q(st_get("dcv_server", "")) + ",\"user_id\":" + dc_q(st_get("dc_me", "")) + ",\"channel_id\":" + dc_q(st_get("dcv_chan", "")) + "}")
+        if st_get("dcv_mute", 0.0) > 0.5 { p_ws_send(ws, "{\"op\":\"mute\",\"on\":true}") }
+        if st_get("dcv_deaf", 0.0) > 0.5 { p_ws_send(ws, "{\"op\":\"deaf\",\"on\":true}") }
+    }
+    # the newest status only
+    bind m = p_ws_recv(ws)
+    bind last = ""
+    bind guard = 0.0
+    while m != "" && guard < 30.0 {
+        bind last = m
+        bind m = p_ws_recv(ws)
+        bind guard = guard + 1.0
+    }
+    if last != "" { dcv_status(last) }
+    if dcv_on() { dcv_frames() }
+    return 0.0
+}
+
+fn dcv_status(m) {
+    bind h = p_json_open(m)
+    if h < 0.0 { return 0.0 }
+    bind s = p_json_get(h, "state")
+    if s != "idle" { st_set("dcv_state", s) }
+    st_set("dcv_why", p_json_get(h, "why"))
+    st_set("dcv_e2ee", sel(p_json_get(h, "e2ee") == "true", 1.0, 0.0))
+    st_set("dcv_code", p_json_get(h, "code"))
+    st_set("dcv_note", p_json_get(h, "note"))
+    st_set("dcv_self_level", p_json_num(h, "self.level"))
+    st_set("dcv_self_frame", p_json_num(h, "self.frame"))
+    st_lclear("dcvp_id")
+    bind sig = s + "|" + sel(p_json_num(h, "self.level") > 0.02, "T", "") + sel(p_json_get(h, "self.camera") == "true", "C", "") + "|" + st_get("dcv_why", "") + st_get("dcv_code", "") + st_get("dcv_note", "")
+    bind n = p_json_len(h, "people")
+    bind k = 0.0
+    while k < n {
+        bind b = "people." + num_str(k)
+        bind uid = p_json_get(h, b + ".id")
+        if uid != st_get("dc_me", "") {
+            st_lpush("dcvp_id", uid)
+            st_set("dcvp_lv:" + uid, p_json_num(h, b + ".level"))
+            st_set("dcvp_f:" + uid, p_json_num(h, b + ".frame"))
+            bind sig = sig + "," + uid + sel(p_json_num(h, b + ".level") > 0.02, "T", "") + sel(p_json_num(h, b + ".frame") > 0.0, "V", "")
+        }
+        bind k = k + 1.0
+    }
+    p_json_close(h)
+    # the page is drawn again only when what it shows changed (someone started / stopped talking ...)
+    if sig != st_get("dcv_sig", "") {
+        st_set("dcv_sig", sig)
+        dc_dirty()
+    }
+    if s == "closed" && st_get("dcv_why", "") != "left" {
+        st_set("dcv_ended", st_get("dcv_why", ""))
+        dcv_leave()
+    }
+    return 0.0
+}
+
+# the cameras: the newest picture of each is fetched from the helper and put where the page's
+# picture for that person is, so the video moves without the page being laid out again
+fn dcv_frames() {
+    bind ids = ["self"]
+    bind n = st_llen("dcvp_id")
+    bind k = 0.0
+    while k < n {
+        bind ids = list_push(ids, st_lget("dcvp_id", k))
+        bind k = k + 1.0
+    }
+    bind k = 0.0
+    while k < len(ids) {
+        bind uid = list_get(ids, k)
+        bind want = sel(uid == "self", st_get("dcv_self_frame", 0.0), st_get("dcvp_f:" + uid, 0.0))
+        bind job = st_get("dcvf_job:" + uid, 0.0 - 1.0)
+        if job >= 0.0 {
+            bind r = image_job(job)
+            if r != 0.0 - 2.0 {
+                st_set("dcvf_job:" + uid, 0.0 - 1.0)
+                if r >= 0.0 {
+                    bind base = dcv_frame_url(uid)
+                    bind old = st_get("dcvf_h:" + uid, 0.0 - 1.0)
+                    st_set("imh:" + base, r)
+                    st_set("imsz:" + base, [image_width(r), image_height(r)])
+                    if old >= 0.0 { image_free(old) }
+                    if old < 0.0 { st_lpush("dcvf_ids", uid) }
+                    st_set("dcvf_h:" + uid, r)
+                }
+            }
+        } else if want > st_get("dcvf_seq:" + uid, 0.0) {
+            st_set("dcvf_seq:" + uid, want)
+            st_set("dcvf_job:" + uid, image_fetch(dcv_frame_url(uid) + "?n=" + num_str(want)))
+        }
+        bind k = k + 1.0
+    }
+    return 0.0
+}
+
+fn dcv_toggle(what) {
+    bind key = "dcv_" + what
+    bind on = st_get(key, 0.0) < 0.5
+    st_set(key, sel(on, 1.0, 0.0))
+    bind op = sel(what == "cam", "camera", what)
+    dcv_send("{\"op\":\"" + op + "\",\"on\":" + sel(on, "true", "false") + "}")
+    dcv_voice_state()
+    return 0.0
+}
+
+# a voice state from the gateway: who is in which voice channel (and our own call's session)
+fn dcv_vs_put(h, base) {
+    bind uid = p_json_get(h, base + ".user_id")
+    if uid == "" { return 0.0 }
+    bind cid = p_json_get(h, base + ".channel_id")
+    if st_get("dcvs_has:" + uid, 0.0) < 0.5 {
+        st_set("dcvs_has:" + uid, 1.0)
+        st_lpush("dcvs_users", uid)
+    }
+    st_set("dcvs:" + uid, cid)
+    if p_json_type(h, base + ".member.user") == "obj" { dc_user_put(h, base + ".member.user") }
+    if uid == st_get("dc_me", "") && dcv_on() {
+        if cid == st_get("dcv_chan", "") {
+            st_set("dcv_session", p_json_get(h, base + ".session_id"))
+        } else if cid == "" && st_get("dcv_session", "") != "" {
+            # moved out of the call by someone (or from another device)
+            st_set("dcv_ended", "You were disconnected from the call.")
+            dcv_leave()
+        }
+    }
+    return 0.0
+}
+
+fn dcv_people_in(cid) {
+    bind out = []
+    bind n = st_llen("dcvs_users")
+    bind k = 0.0
+    while k < n {
+        bind uid = st_lget("dcvs_users", k)
+        if st_get("dcvs:" + uid, "") == cid { bind out = list_push(out, uid) }
+        bind k = k + 1.0
+    }
+    return out
+}
+
+fn dcv_tile(uid, label, level, video, me) {
+    bind talk = level > 0.02
+    bind out = "<div class=\"tile" + sel(talk, " talk", "") + "\">"
+    if video {
+        bind out = out + "<img class=\"cam\" src=\"" + dcv_frame_url(uid) + "\" alt=\"\">"
+    } else {
+        bind out = out + "<img class=\"big\" src=\"" + dc_avatar(sel(me, st_get("dc_me", ""), uid)) + "\" alt=\"\">"
+    }
+    return out + "<span class=\"nm\">" + html_text(label) + "</span></div>"
+}
+
+fn dcv_grid_html() {
+    bind st = st_get("dcv_state", "")
+    bind name = st_get("dcc_n:" + st_get("dcv_chan", ""), "")
+    bind out = "<div class=\"call\"><div class=\"ch2\">" + sel(st == "connected", "Voice connected", sel(st == "closed", "Call ended", "Connecting...")) + " &middot; " + html_text(name)
+    if st_get("dcv_e2ee", 0.0) > 0.5 { bind out = out + " &middot; <span class=\"e2\">end-to-end encrypted</span>" + sel(st_get("dcv_code", "") != "", " <span class=\"tip\">" + html_text(st_get("dcv_code", "")) + "</span>", "") }
+    bind out = out + "</div><div class=\"grid\">"
+    bind me = st_get("dc_me", "")
+    bind out = out + dcv_tile("self", st_get("dcu_n:" + me, "You") + sel(st_get("dcv_mute", 0.0) > 0.5, " (muted)", ""), st_get("dcv_self_level", 0.0), st_get("dcv_cam", 0.0) > 0.5 && st_get("dcv_self_frame", 0.0) > 0.0, true)
+    bind n = st_llen("dcvp_id")
+    bind k = 0.0
+    while k < n {
+        bind uid = st_lget("dcvp_id", k)
+        bind out = out + dcv_tile(uid, st_get("dcu_n:" + uid, "Someone"), st_get("dcvp_lv:" + uid, 0.0), st_get("dcvp_f:" + uid, 0.0) > 0.0, false)
+        bind k = k + 1.0
+    }
+    bind out = out + "</div>" + dcv_controls_html()
+    if st_get("dcv_note", "") != "" { bind out = out + "<div class=\"tip\">" + html_text(st_get("dcv_note", "")) + "</div>" }
+    if st == "closed" && st_get("dcv_why", "") != "" { bind out = out + "<div class=\"msg\">" + html_text(st_get("dcv_why", "")) + "</div>" }
+    return out + "</div>"
+}
+
+fn dcv_btn(path, label, on) { return "<a class=\"cb" + sel(on, " cbon", "") + "\" href=\"about:discord/call/" + path + "\">" + label + "</a>" }
+
+fn dcv_controls_html() {
+    return "<div class=\"ctl\">" + dcv_btn("mute", sel(st_get("dcv_mute", 0.0) > 0.5, "Unmute", "Mute"), st_get("dcv_mute", 0.0) > 0.5) + dcv_btn("deaf", sel(st_get("dcv_deaf", 0.0) > 0.5, "Undeafen", "Deafen"), st_get("dcv_deaf", 0.0) > 0.5) + dcv_btn("cam", sel(st_get("dcv_cam", 0.0) > 0.5, "Camera off", "Camera"), st_get("dcv_cam", 0.0) > 0.5) + "<a class=\"cb end\" href=\"about:discord/call/leave\">Leave</a></div>"
+}
+
+# the little bar over your name while a call is on (any channel you look at)
+fn dcv_bar_html() {
+    if !dcv_on() { return "" }
+    bind cid = st_get("dcv_chan", "")
+    return "<div class=\"bar2\"><b>" + sel(st_get("dcv_state", "") == "connected", "Voice connected", "Connecting...") + "</b><br><a href=\"about:discord/c/" + cid + "\">" + html_text(st_get("dcc_n:" + cid, "call")) + "</a><a href=\"about:discord/call/mute\">" + sel(st_get("dcv_mute", 0.0) > 0.5, "Unmute", "Mute") + "</a><a href=\"about:discord/call/leave\">Leave</a></div>"
+}
+
+# someone is calling: Join / Ignore (shown on every Discord page)
+fn dcv_ring_html() {
+    bind cid = st_get("dcv_ring", "")
+    if cid == "" || st_get("dcv_chan", "") == cid { return "" }
+    return "<div class=\"ring\">" + html_text(st_get("dcc_n:" + cid, "Someone")) + " is calling.<a href=\"about:discord/call/join/" + cid + "\">Join</a><a href=\"about:discord/call/ignore\">Ignore</a></div>"
+}
+
+fn dcv_css() {
+    return "<style>.call{background:#101116;border-radius:10px;padding:12px 14px;margin:12px 0}.ch2{color:#9fe0b0;font-size:13px;margin-bottom:10px}.e2{color:#c9d1ff}" +
+        ".grid{display:flex;flex-wrap:wrap;gap:10px}.tile{width:260px;height:146px;background:#1d1f27;border-radius:10px;border:2px solid #1d1f27;overflow:hidden;position:relative;text-align:center}" +
+        ".tile.talk{border-color:#3ba55c}.tile .cam{width:260px;height:146px;object-fit:cover}.tile .big{width:64px;height:64px;border-radius:32px;margin-top:30px}" +
+        ".tile .nm{position:absolute;left:8px;bottom:6px;background:#000;color:#fff;font-size:12px;padding:1px 6px;border-radius:4px}" +
+        ".ctl{margin-top:10px}.cb{display:inline-block;background:#262833;color:#e6e8ee;border-radius:16px;padding:6px 14px;margin-right:6px;font-size:13px}.cbon{background:#4e5bd8}.cb.end{background:#c23b40;color:#fff}" +
+        ".bar2{position:fixed;left:64px;bottom:36px;width:212px;background:#14251b;color:#9fe0b0;padding:8px 12px;font-size:12px}.bar2 a{color:#e6e8ee;margin-right:10px}" +
+        ".vm{display:flex;align-items:center;margin:0 8px 0 34px;padding:2px 0;color:#9a9eab;font-size:13px}.vm img{width:18px;height:18px;border-radius:9px;margin-right:6px}" +
+        ".ring{background:#1e3326;border-radius:8px;padding:10px 14px;margin:12px 0;color:#d9f5e1}.ring a{margin-left:14px}.callbtn{margin-left:16px;font-size:13px;font-weight:normal;background:#2f6d45;color:#e6ffe9;border-radius:12px;padding:3px 12px}</style>"
+}

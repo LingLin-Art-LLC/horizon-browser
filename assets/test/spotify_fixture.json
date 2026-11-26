@@ -1,0 +1,1651 @@
+{
+ "note": "Horizon's Spotify app without an account: --sp-fixture assets/test/spotify_fixture.json (or ling-spotify --fixture). Made-up names; Web API answers by path.",
+ "device_id": "horizon-fixture",
+ "api": [
+  {
+   "path": "/v1/me",
+   "code": 200,
+   "body": {
+    "id": "ling",
+    "display_name": "Ling",
+    "product": "premium",
+    "country": "SE"
+   }
+  },
+  {
+   "path": "/v1/me/player",
+   "code": 200,
+   "body": {
+    "device": {
+     "id": "dev-phone",
+     "name": "Ling's Pixel",
+     "type": "Smartphone",
+     "is_active": true,
+     "volume_percent": 60
+    },
+    "is_playing": true,
+    "progress_ms": 61000,
+    "shuffle_state": false,
+    "repeat_state": "off",
+    "context": {
+     "uri": "spotify:playlist:pl01",
+     "type": "playlist"
+    },
+    "item": {
+     "id": "tr01",
+     "name": "Glass Harbour",
+     "uri": "spotify:track:tr01",
+     "duration_ms": 214000,
+     "track_number": 1,
+     "explicit": false,
+     "artists": [
+      {
+       "id": "ar01",
+       "name": "Aurora Lane",
+       "uri": "spotify:artist:ar01"
+      }
+     ],
+     "album": {
+      "id": "al01",
+      "name": "Northern Lights",
+      "uri": "spotify:album:al01",
+      "images": []
+     }
+    },
+    "currently_playing_type": "track"
+   }
+  },
+  {
+   "path": "/v1/me/player/devices",
+   "code": 200,
+   "body": {
+    "devices": [
+     {
+      "id": "dev-phone",
+      "name": "Ling's Pixel",
+      "type": "Smartphone",
+      "is_active": true,
+      "volume_percent": 60
+     },
+     {
+      "id": "dev-desk",
+      "name": "DESKTOP-LING",
+      "type": "Computer",
+      "is_active": false,
+      "volume_percent": 80
+     },
+     {
+      "id": "horizon-fixture",
+      "name": "Horizon",
+      "type": "Computer",
+      "is_active": false,
+      "volume_percent": 50
+     }
+    ]
+   }
+  },
+  {
+   "path": "/v1/me/playlists",
+   "code": 200,
+   "body": {
+    "items": [
+     {
+      "id": "pl01",
+      "name": "Morning Coffee",
+      "uri": "spotify:playlist:pl01",
+      "description": "Slow songs for slow mornings",
+      "images": [],
+      "owner": {
+       "display_name": "Ling"
+      },
+      "tracks": {
+       "total": 4
+      }
+     },
+     {
+      "id": "pl02",
+      "name": "Running",
+      "uri": "spotify:playlist:pl02",
+      "description": "",
+      "images": [],
+      "owner": {
+       "display_name": "Ling"
+      },
+      "tracks": {
+       "total": 5
+      }
+     },
+     {
+      "id": "pl03",
+      "name": "Rainy Day",
+      "uri": "spotify:playlist:pl03",
+      "description": "Windows, rain, tea",
+      "images": [],
+      "owner": {
+       "display_name": "Ling"
+      },
+      "tracks": {
+       "total": 4
+      }
+     }
+    ],
+    "total": 3
+   }
+  },
+  {
+   "path": "/v1/me/tracks",
+   "code": 200,
+   "body": {
+    "items": [
+     {
+      "added_at": "2026-11-01T10:00:00Z",
+      "track": {
+       "id": "tr01",
+       "name": "Glass Harbour",
+       "uri": "spotify:track:tr01",
+       "duration_ms": 214000,
+       "track_number": 1,
+       "explicit": false,
+       "artists": [
+        {
+         "id": "ar01",
+         "name": "Aurora Lane",
+         "uri": "spotify:artist:ar01"
+        }
+       ],
+       "album": {
+        "id": "al01",
+        "name": "Northern Lights",
+        "uri": "spotify:album:al01",
+        "images": []
+       }
+      }
+     },
+     {
+      "added_at": "2026-11-02T10:00:00Z",
+      "track": {
+       "id": "tr02",
+       "name": "Paper Moon",
+       "uri": "spotify:track:tr02",
+       "duration_ms": 187000,
+       "track_number": 1,
+       "explicit": false,
+       "artists": [
+        {
+         "id": "ar02",
+         "name": "The Paper Boats",
+         "uri": "spotify:artist:ar02"
+        }
+       ],
+       "album": {
+        "id": "al02",
+        "name": "Folded Rivers",
+        "uri": "spotify:album:al02",
+        "images": []
+       }
+      }
+     },
+     {
+      "added_at": "2026-11-03T10:00:00Z",
+      "track": {
+       "id": "tr03",
+       "name": "Small Rain",
+       "uri": "spotify:track:tr03",
+       "duration_ms": 245000,
+       "track_number": 1,
+       "explicit": false,
+       "artists": [
+        {
+         "id": "ar03",
+         "name": "Kenji Mori",
+         "uri": "spotify:artist:ar03"
+        }
+       ],
+       "album": {
+        "id": "al03",
+        "name": "Quiet Hours",
+        "uri": "spotify:album:al03",
+        "images": []
+       }
+      }
+     },
+     {
+      "added_at": "2026-11-04T10:00:00Z",
+      "track": {
+       "id": "tr04",
+       "name": "Lantern Song",
+       "uri": "spotify:track:tr04",
+       "duration_ms": 199000,
+       "track_number": 2,
+       "explicit": false,
+       "artists": [
+        {
+         "id": "ar01",
+         "name": "Aurora Lane",
+         "uri": "spotify:artist:ar01"
+        }
+       ],
+       "album": {
+        "id": "al01",
+        "name": "Northern Lights",
+        "uri": "spotify:album:al01",
+        "images": []
+       }
+      }
+     },
+     {
+      "added_at": "2026-11-05T10:00:00Z",
+      "track": {
+       "id": "tr05",
+       "name": "Tidewater",
+       "uri": "spotify:track:tr05",
+       "duration_ms": 231000,
+       "track_number": 2,
+       "explicit": false,
+       "artists": [
+        {
+         "id": "ar02",
+         "name": "The Paper Boats",
+         "uri": "spotify:artist:ar02"
+        }
+       ],
+       "album": {
+        "id": "al02",
+        "name": "Folded Rivers",
+        "uri": "spotify:album:al02",
+        "images": []
+       }
+      }
+     }
+    ],
+    "total": 5
+   }
+  },
+  {
+   "path": "/v1/me/albums",
+   "code": 200,
+   "body": {
+    "items": [
+     {
+      "added_at": "2026-10-01T10:00:00Z",
+      "album": {
+       "id": "al01",
+       "name": "Northern Lights",
+       "uri": "spotify:album:al01",
+       "images": [],
+       "artists": [
+        {
+         "id": "ar01",
+         "name": "Aurora Lane",
+         "uri": "spotify:artist:ar01"
+        }
+       ],
+       "release_date": "2024-03-01",
+       "album_type": "album",
+       "total_tracks": 4
+      }
+     },
+     {
+      "added_at": "2026-10-01T10:00:00Z",
+      "album": {
+       "id": "al02",
+       "name": "Folded Rivers",
+       "uri": "spotify:album:al02",
+       "images": [],
+       "artists": [
+        {
+         "id": "ar02",
+         "name": "The Paper Boats",
+         "uri": "spotify:artist:ar02"
+        }
+       ],
+       "release_date": "2023-09-15",
+       "album_type": "album",
+       "total_tracks": 4
+      }
+     },
+     {
+      "added_at": "2026-10-01T10:00:00Z",
+      "album": {
+       "id": "al03",
+       "name": "Quiet Hours",
+       "uri": "spotify:album:al03",
+       "images": [],
+       "artists": [
+        {
+         "id": "ar03",
+         "name": "Kenji Mori",
+         "uri": "spotify:artist:ar03"
+        }
+       ],
+       "release_date": "2025-01-20",
+       "album_type": "album",
+       "total_tracks": 4
+      }
+     }
+    ],
+    "total": 3
+   }
+  },
+  {
+   "path": "/v1/me/following",
+   "code": 200,
+   "body": {
+    "artists": {
+     "items": [
+      {
+       "id": "ar01",
+       "name": "Aurora Lane",
+       "uri": "spotify:artist:ar01",
+       "images": [],
+       "genres": [
+        "indie pop"
+       ],
+       "followers": {
+        "total": 120001
+       }
+      },
+      {
+       "id": "ar02",
+       "name": "The Paper Boats",
+       "uri": "spotify:artist:ar02",
+       "images": [],
+       "genres": [
+        "indie pop"
+       ],
+       "followers": {
+        "total": 120002
+       }
+      },
+      {
+       "id": "ar03",
+       "name": "Kenji Mori",
+       "uri": "spotify:artist:ar03",
+       "images": [],
+       "genres": [
+        "indie pop"
+       ],
+       "followers": {
+        "total": 120003
+       }
+      },
+      {
+       "id": "ar04",
+       "name": "Saltwater Choir",
+       "uri": "spotify:artist:ar04",
+       "images": [],
+       "genres": [
+        "indie pop"
+       ],
+       "followers": {
+        "total": 120004
+       }
+      }
+     ],
+     "total": 4
+    }
+   }
+  },
+  {
+   "path": "/v1/search",
+   "code": 200,
+   "body": {
+    "tracks": {
+     "items": [
+      {
+       "id": "tr01",
+       "name": "Glass Harbour",
+       "uri": "spotify:track:tr01",
+       "duration_ms": 214000,
+       "track_number": 1,
+       "explicit": false,
+       "artists": [
+        {
+         "id": "ar01",
+         "name": "Aurora Lane",
+         "uri": "spotify:artist:ar01"
+        }
+       ],
+       "album": {
+        "id": "al01",
+        "name": "Northern Lights",
+        "uri": "spotify:album:al01",
+        "images": []
+       }
+      },
+      {
+       "id": "tr02",
+       "name": "Paper Moon",
+       "uri": "spotify:track:tr02",
+       "duration_ms": 187000,
+       "track_number": 1,
+       "explicit": false,
+       "artists": [
+        {
+         "id": "ar02",
+         "name": "The Paper Boats",
+         "uri": "spotify:artist:ar02"
+        }
+       ],
+       "album": {
+        "id": "al02",
+        "name": "Folded Rivers",
+        "uri": "spotify:album:al02",
+        "images": []
+       }
+      },
+      {
+       "id": "tr03",
+       "name": "Small Rain",
+       "uri": "spotify:track:tr03",
+       "duration_ms": 245000,
+       "track_number": 1,
+       "explicit": false,
+       "artists": [
+        {
+         "id": "ar03",
+         "name": "Kenji Mori",
+         "uri": "spotify:artist:ar03"
+        }
+       ],
+       "album": {
+        "id": "al03",
+        "name": "Quiet Hours",
+        "uri": "spotify:album:al03",
+        "images": []
+       }
+      },
+      {
+       "id": "tr04",
+       "name": "Lantern Song",
+       "uri": "spotify:track:tr04",
+       "duration_ms": 199000,
+       "track_number": 2,
+       "explicit": false,
+       "artists": [
+        {
+         "id": "ar01",
+         "name": "Aurora Lane",
+         "uri": "spotify:artist:ar01"
+        }
+       ],
+       "album": {
+        "id": "al01",
+        "name": "Northern Lights",
+        "uri": "spotify:album:al01",
+        "images": []
+       }
+      },
+      {
+       "id": "tr05",
+       "name": "Tidewater",
+       "uri": "spotify:track:tr05",
+       "duration_ms": 231000,
+       "track_number": 2,
+       "explicit": false,
+       "artists": [
+        {
+         "id": "ar02",
+         "name": "The Paper Boats",
+         "uri": "spotify:artist:ar02"
+        }
+       ],
+       "album": {
+        "id": "al02",
+        "name": "Folded Rivers",
+        "uri": "spotify:album:al02",
+        "images": []
+       }
+      }
+     ]
+    },
+    "artists": {
+     "items": [
+      {
+       "id": "ar01",
+       "name": "Aurora Lane",
+       "uri": "spotify:artist:ar01",
+       "images": [],
+       "genres": [
+        "indie pop"
+       ],
+       "followers": {
+        "total": 120001
+       }
+      },
+      {
+       "id": "ar02",
+       "name": "The Paper Boats",
+       "uri": "spotify:artist:ar02",
+       "images": [],
+       "genres": [
+        "indie pop"
+       ],
+       "followers": {
+        "total": 120002
+       }
+      },
+      {
+       "id": "ar03",
+       "name": "Kenji Mori",
+       "uri": "spotify:artist:ar03",
+       "images": [],
+       "genres": [
+        "indie pop"
+       ],
+       "followers": {
+        "total": 120003
+       }
+      }
+     ]
+    },
+    "albums": {
+     "items": [
+      {
+       "id": "al01",
+       "name": "Northern Lights",
+       "uri": "spotify:album:al01",
+       "images": [],
+       "artists": [
+        {
+         "id": "ar01",
+         "name": "Aurora Lane",
+         "uri": "spotify:artist:ar01"
+        }
+       ],
+       "release_date": "2024-03-01",
+       "album_type": "album",
+       "total_tracks": 4
+      },
+      {
+       "id": "al02",
+       "name": "Folded Rivers",
+       "uri": "spotify:album:al02",
+       "images": [],
+       "artists": [
+        {
+         "id": "ar02",
+         "name": "The Paper Boats",
+         "uri": "spotify:artist:ar02"
+        }
+       ],
+       "release_date": "2023-09-15",
+       "album_type": "album",
+       "total_tracks": 4
+      },
+      {
+       "id": "al03",
+       "name": "Quiet Hours",
+       "uri": "spotify:album:al03",
+       "images": [],
+       "artists": [
+        {
+         "id": "ar03",
+         "name": "Kenji Mori",
+         "uri": "spotify:artist:ar03"
+        }
+       ],
+       "release_date": "2025-01-20",
+       "album_type": "album",
+       "total_tracks": 4
+      }
+     ]
+    },
+    "playlists": {
+     "items": [
+      {
+       "id": "pl01",
+       "name": "Morning Coffee",
+       "uri": "spotify:playlist:pl01",
+       "description": "Slow songs for slow mornings",
+       "images": [],
+       "owner": {
+        "display_name": "Ling"
+       },
+       "tracks": {
+        "total": 4
+       }
+      },
+      null,
+      {
+       "id": "pl03",
+       "name": "Rainy Day",
+       "uri": "spotify:playlist:pl03",
+       "description": "Windows, rain, tea",
+       "images": [],
+       "owner": {
+        "display_name": "Ling"
+       },
+       "tracks": {
+        "total": 4
+       }
+      }
+     ]
+    }
+   }
+  },
+  {
+   "path": "/v1/playlists/pl01",
+   "code": 200,
+   "body": {
+    "id": "pl01",
+    "name": "Morning Coffee",
+    "uri": "spotify:playlist:pl01",
+    "description": "Slow songs for slow mornings",
+    "images": [],
+    "owner": {
+     "display_name": "Ling"
+    },
+    "tracks": {
+     "total": 4,
+     "items": [
+      {
+       "track": {
+        "id": "tr01",
+        "name": "Glass Harbour",
+        "uri": "spotify:track:tr01",
+        "duration_ms": 214000,
+        "track_number": 1,
+        "explicit": false,
+        "artists": [
+         {
+          "id": "ar01",
+          "name": "Aurora Lane",
+          "uri": "spotify:artist:ar01"
+         }
+        ],
+        "album": {
+         "id": "al01",
+         "name": "Northern Lights",
+         "uri": "spotify:album:al01",
+         "images": []
+        }
+       }
+      },
+      {
+       "track": {
+        "id": "tr02",
+        "name": "Paper Moon",
+        "uri": "spotify:track:tr02",
+        "duration_ms": 187000,
+        "track_number": 1,
+        "explicit": false,
+        "artists": [
+         {
+          "id": "ar02",
+          "name": "The Paper Boats",
+          "uri": "spotify:artist:ar02"
+         }
+        ],
+        "album": {
+         "id": "al02",
+         "name": "Folded Rivers",
+         "uri": "spotify:album:al02",
+         "images": []
+        }
+       }
+      },
+      {
+       "track": {
+        "id": "tr03",
+        "name": "Small Rain",
+        "uri": "spotify:track:tr03",
+        "duration_ms": 245000,
+        "track_number": 1,
+        "explicit": false,
+        "artists": [
+         {
+          "id": "ar03",
+          "name": "Kenji Mori",
+          "uri": "spotify:artist:ar03"
+         }
+        ],
+        "album": {
+         "id": "al03",
+         "name": "Quiet Hours",
+         "uri": "spotify:album:al03",
+         "images": []
+        }
+       }
+      },
+      {
+       "track": {
+        "id": "tr04",
+        "name": "Lantern Song",
+        "uri": "spotify:track:tr04",
+        "duration_ms": 199000,
+        "track_number": 2,
+        "explicit": false,
+        "artists": [
+         {
+          "id": "ar01",
+          "name": "Aurora Lane",
+          "uri": "spotify:artist:ar01"
+         }
+        ],
+        "album": {
+         "id": "al01",
+         "name": "Northern Lights",
+         "uri": "spotify:album:al01",
+         "images": []
+        }
+       }
+      }
+     ]
+    }
+   }
+  },
+  {
+   "path": "/v1/playlists/pl02",
+   "code": 200,
+   "body": {
+    "id": "pl02",
+    "name": "Running",
+    "uri": "spotify:playlist:pl02",
+    "description": "",
+    "images": [],
+    "owner": {
+     "display_name": "Ling"
+    },
+    "tracks": {
+     "total": 5,
+     "items": [
+      {
+       "track": {
+        "id": "tr03",
+        "name": "Small Rain",
+        "uri": "spotify:track:tr03",
+        "duration_ms": 245000,
+        "track_number": 1,
+        "explicit": false,
+        "artists": [
+         {
+          "id": "ar03",
+          "name": "Kenji Mori",
+          "uri": "spotify:artist:ar03"
+         }
+        ],
+        "album": {
+         "id": "al03",
+         "name": "Quiet Hours",
+         "uri": "spotify:album:al03",
+         "images": []
+        }
+       }
+      },
+      {
+       "track": {
+        "id": "tr04",
+        "name": "Lantern Song",
+        "uri": "spotify:track:tr04",
+        "duration_ms": 199000,
+        "track_number": 2,
+        "explicit": false,
+        "artists": [
+         {
+          "id": "ar01",
+          "name": "Aurora Lane",
+          "uri": "spotify:artist:ar01"
+         }
+        ],
+        "album": {
+         "id": "al01",
+         "name": "Northern Lights",
+         "uri": "spotify:album:al01",
+         "images": []
+        }
+       }
+      },
+      {
+       "track": {
+        "id": "tr05",
+        "name": "Tidewater",
+        "uri": "spotify:track:tr05",
+        "duration_ms": 231000,
+        "track_number": 2,
+        "explicit": false,
+        "artists": [
+         {
+          "id": "ar02",
+          "name": "The Paper Boats",
+          "uri": "spotify:artist:ar02"
+         }
+        ],
+        "album": {
+         "id": "al02",
+         "name": "Folded Rivers",
+         "uri": "spotify:album:al02",
+         "images": []
+        }
+       }
+      },
+      {
+       "track": {
+        "id": "tr06",
+        "name": "Evening Train",
+        "uri": "spotify:track:tr06",
+        "duration_ms": 263000,
+        "track_number": 2,
+        "explicit": false,
+        "artists": [
+         {
+          "id": "ar03",
+          "name": "Kenji Mori",
+          "uri": "spotify:artist:ar03"
+         }
+        ],
+        "album": {
+         "id": "al03",
+         "name": "Quiet Hours",
+         "uri": "spotify:album:al03",
+         "images": []
+        }
+       }
+      },
+      {
+       "track": {
+        "id": "tr07",
+        "name": "Salt and Stone",
+        "uri": "spotify:track:tr07",
+        "duration_ms": 176000,
+        "track_number": 3,
+        "explicit": false,
+        "artists": [
+         {
+          "id": "ar04",
+          "name": "Saltwater Choir",
+          "uri": "spotify:artist:ar04"
+         }
+        ],
+        "album": {
+         "id": "al01",
+         "name": "Northern Lights",
+         "uri": "spotify:album:al01",
+         "images": []
+        }
+       }
+      }
+     ]
+    }
+   }
+  },
+  {
+   "path": "/v1/playlists/pl03",
+   "code": 200,
+   "body": {
+    "id": "pl03",
+    "name": "Rainy Day",
+    "uri": "spotify:playlist:pl03",
+    "description": "Windows, rain, tea",
+    "images": [],
+    "owner": {
+     "display_name": "Ling"
+    },
+    "tracks": {
+     "total": 4,
+     "items": [
+      {
+       "track": {
+        "id": "tr02",
+        "name": "Paper Moon",
+        "uri": "spotify:track:tr02",
+        "duration_ms": 187000,
+        "track_number": 1,
+        "explicit": false,
+        "artists": [
+         {
+          "id": "ar02",
+          "name": "The Paper Boats",
+          "uri": "spotify:artist:ar02"
+         }
+        ],
+        "album": {
+         "id": "al02",
+         "name": "Folded Rivers",
+         "uri": "spotify:album:al02",
+         "images": []
+        }
+       }
+      },
+      {
+       "track": {
+        "id": "tr03",
+        "name": "Small Rain",
+        "uri": "spotify:track:tr03",
+        "duration_ms": 245000,
+        "track_number": 1,
+        "explicit": false,
+        "artists": [
+         {
+          "id": "ar03",
+          "name": "Kenji Mori",
+          "uri": "spotify:artist:ar03"
+         }
+        ],
+        "album": {
+         "id": "al03",
+         "name": "Quiet Hours",
+         "uri": "spotify:album:al03",
+         "images": []
+        }
+       }
+      },
+      {
+       "track": {
+        "id": "tr04",
+        "name": "Lantern Song",
+        "uri": "spotify:track:tr04",
+        "duration_ms": 199000,
+        "track_number": 2,
+        "explicit": false,
+        "artists": [
+         {
+          "id": "ar01",
+          "name": "Aurora Lane",
+          "uri": "spotify:artist:ar01"
+         }
+        ],
+        "album": {
+         "id": "al01",
+         "name": "Northern Lights",
+         "uri": "spotify:album:al01",
+         "images": []
+        }
+       }
+      },
+      {
+       "track": {
+        "id": "tr05",
+        "name": "Tidewater",
+        "uri": "spotify:track:tr05",
+        "duration_ms": 231000,
+        "track_number": 2,
+        "explicit": false,
+        "artists": [
+         {
+          "id": "ar02",
+          "name": "The Paper Boats",
+          "uri": "spotify:artist:ar02"
+         }
+        ],
+        "album": {
+         "id": "al02",
+         "name": "Folded Rivers",
+         "uri": "spotify:album:al02",
+         "images": []
+        }
+       }
+      }
+     ]
+    }
+   }
+  },
+  {
+   "path": "/v1/albums/al01",
+   "code": 200,
+   "body": {
+    "id": "al01",
+    "name": "Northern Lights",
+    "uri": "spotify:album:al01",
+    "images": [],
+    "artists": [
+     {
+      "id": "ar01",
+      "name": "Aurora Lane",
+      "uri": "spotify:artist:ar01"
+     }
+    ],
+    "release_date": "2024-03-01",
+    "album_type": "album",
+    "total_tracks": 4,
+    "tracks": {
+     "items": [
+      {
+       "id": "tr01",
+       "name": "Glass Harbour",
+       "uri": "spotify:track:tr01",
+       "duration_ms": 214000,
+       "track_number": 1,
+       "artists": [
+        {
+         "id": "ar01",
+         "name": "Aurora Lane",
+         "uri": "spotify:artist:ar01"
+        }
+       ]
+      },
+      {
+       "id": "tr04",
+       "name": "Lantern Song",
+       "uri": "spotify:track:tr04",
+       "duration_ms": 199000,
+       "track_number": 2,
+       "artists": [
+        {
+         "id": "ar01",
+         "name": "Aurora Lane",
+         "uri": "spotify:artist:ar01"
+        }
+       ]
+      },
+      {
+       "id": "tr07",
+       "name": "Salt and Stone",
+       "uri": "spotify:track:tr07",
+       "duration_ms": 176000,
+       "track_number": 3,
+       "artists": [
+        {
+         "id": "ar04",
+         "name": "Saltwater Choir",
+         "uri": "spotify:artist:ar04"
+        }
+       ]
+      }
+     ]
+    }
+   }
+  },
+  {
+   "path": "/v1/albums/al02",
+   "code": 200,
+   "body": {
+    "id": "al02",
+    "name": "Folded Rivers",
+    "uri": "spotify:album:al02",
+    "images": [],
+    "artists": [
+     {
+      "id": "ar02",
+      "name": "The Paper Boats",
+      "uri": "spotify:artist:ar02"
+     }
+    ],
+    "release_date": "2023-09-15",
+    "album_type": "album",
+    "total_tracks": 4,
+    "tracks": {
+     "items": [
+      {
+       "id": "tr02",
+       "name": "Paper Moon",
+       "uri": "spotify:track:tr02",
+       "duration_ms": 187000,
+       "track_number": 1,
+       "artists": [
+        {
+         "id": "ar02",
+         "name": "The Paper Boats",
+         "uri": "spotify:artist:ar02"
+        }
+       ]
+      },
+      {
+       "id": "tr05",
+       "name": "Tidewater",
+       "uri": "spotify:track:tr05",
+       "duration_ms": 231000,
+       "track_number": 2,
+       "artists": [
+        {
+         "id": "ar02",
+         "name": "The Paper Boats",
+         "uri": "spotify:artist:ar02"
+        }
+       ]
+      }
+     ]
+    }
+   }
+  },
+  {
+   "path": "/v1/albums/al03",
+   "code": 200,
+   "body": {
+    "id": "al03",
+    "name": "Quiet Hours",
+    "uri": "spotify:album:al03",
+    "images": [],
+    "artists": [
+     {
+      "id": "ar03",
+      "name": "Kenji Mori",
+      "uri": "spotify:artist:ar03"
+     }
+    ],
+    "release_date": "2025-01-20",
+    "album_type": "album",
+    "total_tracks": 4,
+    "tracks": {
+     "items": [
+      {
+       "id": "tr03",
+       "name": "Small Rain",
+       "uri": "spotify:track:tr03",
+       "duration_ms": 245000,
+       "track_number": 1,
+       "artists": [
+        {
+         "id": "ar03",
+         "name": "Kenji Mori",
+         "uri": "spotify:artist:ar03"
+        }
+       ]
+      },
+      {
+       "id": "tr06",
+       "name": "Evening Train",
+       "uri": "spotify:track:tr06",
+       "duration_ms": 263000,
+       "track_number": 2,
+       "artists": [
+        {
+         "id": "ar03",
+         "name": "Kenji Mori",
+         "uri": "spotify:artist:ar03"
+        }
+       ]
+      }
+     ]
+    }
+   }
+  },
+  {
+   "path": "/v1/artists/ar01",
+   "code": 200,
+   "body": {
+    "id": "ar01",
+    "name": "Aurora Lane",
+    "uri": "spotify:artist:ar01",
+    "images": [],
+    "genres": [
+     "indie pop"
+    ],
+    "followers": {
+     "total": 120001
+    }
+   }
+  },
+  {
+   "path": "/v1/artists/ar01/top-tracks",
+   "code": 200,
+   "body": {
+    "tracks": [
+     {
+      "id": "tr01",
+      "name": "Glass Harbour",
+      "uri": "spotify:track:tr01",
+      "duration_ms": 214000,
+      "track_number": 1,
+      "explicit": false,
+      "artists": [
+       {
+        "id": "ar01",
+        "name": "Aurora Lane",
+        "uri": "spotify:artist:ar01"
+       }
+      ],
+      "album": {
+       "id": "al01",
+       "name": "Northern Lights",
+       "uri": "spotify:album:al01",
+       "images": []
+      }
+     },
+     {
+      "id": "tr04",
+      "name": "Lantern Song",
+      "uri": "spotify:track:tr04",
+      "duration_ms": 199000,
+      "track_number": 2,
+      "explicit": false,
+      "artists": [
+       {
+        "id": "ar01",
+        "name": "Aurora Lane",
+        "uri": "spotify:artist:ar01"
+       }
+      ],
+      "album": {
+       "id": "al01",
+       "name": "Northern Lights",
+       "uri": "spotify:album:al01",
+       "images": []
+      }
+     }
+    ]
+   }
+  },
+  {
+   "path": "/v1/artists/ar01/albums",
+   "code": 200,
+   "body": {
+    "items": [
+     {
+      "id": "al01",
+      "name": "Northern Lights",
+      "uri": "spotify:album:al01",
+      "images": [],
+      "artists": [
+       {
+        "id": "ar01",
+        "name": "Aurora Lane",
+        "uri": "spotify:artist:ar01"
+       }
+      ],
+      "release_date": "2024-03-01",
+      "album_type": "album",
+      "total_tracks": 4
+     }
+    ]
+   }
+  },
+  {
+   "path": "/v1/artists/ar02",
+   "code": 200,
+   "body": {
+    "id": "ar02",
+    "name": "The Paper Boats",
+    "uri": "spotify:artist:ar02",
+    "images": [],
+    "genres": [
+     "indie pop"
+    ],
+    "followers": {
+     "total": 120002
+    }
+   }
+  },
+  {
+   "path": "/v1/artists/ar02/top-tracks",
+   "code": 200,
+   "body": {
+    "tracks": [
+     {
+      "id": "tr02",
+      "name": "Paper Moon",
+      "uri": "spotify:track:tr02",
+      "duration_ms": 187000,
+      "track_number": 1,
+      "explicit": false,
+      "artists": [
+       {
+        "id": "ar02",
+        "name": "The Paper Boats",
+        "uri": "spotify:artist:ar02"
+       }
+      ],
+      "album": {
+       "id": "al02",
+       "name": "Folded Rivers",
+       "uri": "spotify:album:al02",
+       "images": []
+      }
+     },
+     {
+      "id": "tr05",
+      "name": "Tidewater",
+      "uri": "spotify:track:tr05",
+      "duration_ms": 231000,
+      "track_number": 2,
+      "explicit": false,
+      "artists": [
+       {
+        "id": "ar02",
+        "name": "The Paper Boats",
+        "uri": "spotify:artist:ar02"
+       }
+      ],
+      "album": {
+       "id": "al02",
+       "name": "Folded Rivers",
+       "uri": "spotify:album:al02",
+       "images": []
+      }
+     }
+    ]
+   }
+  },
+  {
+   "path": "/v1/artists/ar02/albums",
+   "code": 200,
+   "body": {
+    "items": [
+     {
+      "id": "al02",
+      "name": "Folded Rivers",
+      "uri": "spotify:album:al02",
+      "images": [],
+      "artists": [
+       {
+        "id": "ar02",
+        "name": "The Paper Boats",
+        "uri": "spotify:artist:ar02"
+       }
+      ],
+      "release_date": "2023-09-15",
+      "album_type": "album",
+      "total_tracks": 4
+     }
+    ]
+   }
+  },
+  {
+   "path": "/v1/artists/ar03",
+   "code": 200,
+   "body": {
+    "id": "ar03",
+    "name": "Kenji Mori",
+    "uri": "spotify:artist:ar03",
+    "images": [],
+    "genres": [
+     "indie pop"
+    ],
+    "followers": {
+     "total": 120003
+    }
+   }
+  },
+  {
+   "path": "/v1/artists/ar03/top-tracks",
+   "code": 200,
+   "body": {
+    "tracks": [
+     {
+      "id": "tr03",
+      "name": "Small Rain",
+      "uri": "spotify:track:tr03",
+      "duration_ms": 245000,
+      "track_number": 1,
+      "explicit": false,
+      "artists": [
+       {
+        "id": "ar03",
+        "name": "Kenji Mori",
+        "uri": "spotify:artist:ar03"
+       }
+      ],
+      "album": {
+       "id": "al03",
+       "name": "Quiet Hours",
+       "uri": "spotify:album:al03",
+       "images": []
+      }
+     },
+     {
+      "id": "tr06",
+      "name": "Evening Train",
+      "uri": "spotify:track:tr06",
+      "duration_ms": 263000,
+      "track_number": 2,
+      "explicit": false,
+      "artists": [
+       {
+        "id": "ar03",
+        "name": "Kenji Mori",
+        "uri": "spotify:artist:ar03"
+       }
+      ],
+      "album": {
+       "id": "al03",
+       "name": "Quiet Hours",
+       "uri": "spotify:album:al03",
+       "images": []
+      }
+     }
+    ]
+   }
+  },
+  {
+   "path": "/v1/artists/ar03/albums",
+   "code": 200,
+   "body": {
+    "items": [
+     {
+      "id": "al03",
+      "name": "Quiet Hours",
+      "uri": "spotify:album:al03",
+      "images": [],
+      "artists": [
+       {
+        "id": "ar03",
+        "name": "Kenji Mori",
+        "uri": "spotify:artist:ar03"
+       }
+      ],
+      "release_date": "2025-01-20",
+      "album_type": "album",
+      "total_tracks": 4
+     }
+    ]
+   }
+  },
+  {
+   "path": "/v1/artists/ar04",
+   "code": 200,
+   "body": {
+    "id": "ar04",
+    "name": "Saltwater Choir",
+    "uri": "spotify:artist:ar04",
+    "images": [],
+    "genres": [
+     "indie pop"
+    ],
+    "followers": {
+     "total": 120004
+    }
+   }
+  },
+  {
+   "path": "/v1/artists/ar04/top-tracks",
+   "code": 200,
+   "body": {
+    "tracks": [
+     {
+      "id": "tr07",
+      "name": "Salt and Stone",
+      "uri": "spotify:track:tr07",
+      "duration_ms": 176000,
+      "track_number": 3,
+      "explicit": false,
+      "artists": [
+       {
+        "id": "ar04",
+        "name": "Saltwater Choir",
+        "uri": "spotify:artist:ar04"
+       }
+      ],
+      "album": {
+       "id": "al01",
+       "name": "Northern Lights",
+       "uri": "spotify:album:al01",
+       "images": []
+      }
+     }
+    ]
+   }
+  },
+  {
+   "path": "/v1/artists/ar04/albums",
+   "code": 200,
+   "body": {
+    "items": []
+   }
+  },
+  {
+   "path": "/v1/tracks/tr01",
+   "code": 200,
+   "body": {
+    "id": "tr01",
+    "name": "Glass Harbour",
+    "uri": "spotify:track:tr01",
+    "duration_ms": 214000,
+    "track_number": 1,
+    "explicit": false,
+    "artists": [
+     {
+      "id": "ar01",
+      "name": "Aurora Lane",
+      "uri": "spotify:artist:ar01"
+     }
+    ],
+    "album": {
+     "id": "al01",
+     "name": "Northern Lights",
+     "uri": "spotify:album:al01",
+     "images": []
+    }
+   }
+  },
+  {
+   "path": "/v1/tracks/tr02",
+   "code": 200,
+   "body": {
+    "id": "tr02",
+    "name": "Paper Moon",
+    "uri": "spotify:track:tr02",
+    "duration_ms": 187000,
+    "track_number": 1,
+    "explicit": false,
+    "artists": [
+     {
+      "id": "ar02",
+      "name": "The Paper Boats",
+      "uri": "spotify:artist:ar02"
+     }
+    ],
+    "album": {
+     "id": "al02",
+     "name": "Folded Rivers",
+     "uri": "spotify:album:al02",
+     "images": []
+    }
+   }
+  },
+  {
+   "path": "/v1/tracks/tr03",
+   "code": 200,
+   "body": {
+    "id": "tr03",
+    "name": "Small Rain",
+    "uri": "spotify:track:tr03",
+    "duration_ms": 245000,
+    "track_number": 1,
+    "explicit": false,
+    "artists": [
+     {
+      "id": "ar03",
+      "name": "Kenji Mori",
+      "uri": "spotify:artist:ar03"
+     }
+    ],
+    "album": {
+     "id": "al03",
+     "name": "Quiet Hours",
+     "uri": "spotify:album:al03",
+     "images": []
+    }
+   }
+  },
+  {
+   "path": "/v1/tracks/tr04",
+   "code": 200,
+   "body": {
+    "id": "tr04",
+    "name": "Lantern Song",
+    "uri": "spotify:track:tr04",
+    "duration_ms": 199000,
+    "track_number": 2,
+    "explicit": false,
+    "artists": [
+     {
+      "id": "ar01",
+      "name": "Aurora Lane",
+      "uri": "spotify:artist:ar01"
+     }
+    ],
+    "album": {
+     "id": "al01",
+     "name": "Northern Lights",
+     "uri": "spotify:album:al01",
+     "images": []
+    }
+   }
+  },
+  {
+   "path": "/v1/tracks/tr05",
+   "code": 200,
+   "body": {
+    "id": "tr05",
+    "name": "Tidewater",
+    "uri": "spotify:track:tr05",
+    "duration_ms": 231000,
+    "track_number": 2,
+    "explicit": false,
+    "artists": [
+     {
+      "id": "ar02",
+      "name": "The Paper Boats",
+      "uri": "spotify:artist:ar02"
+     }
+    ],
+    "album": {
+     "id": "al02",
+     "name": "Folded Rivers",
+     "uri": "spotify:album:al02",
+     "images": []
+    }
+   }
+  },
+  {
+   "path": "/v1/tracks/tr06",
+   "code": 200,
+   "body": {
+    "id": "tr06",
+    "name": "Evening Train",
+    "uri": "spotify:track:tr06",
+    "duration_ms": 263000,
+    "track_number": 2,
+    "explicit": false,
+    "artists": [
+     {
+      "id": "ar03",
+      "name": "Kenji Mori",
+      "uri": "spotify:artist:ar03"
+     }
+    ],
+    "album": {
+     "id": "al03",
+     "name": "Quiet Hours",
+     "uri": "spotify:album:al03",
+     "images": []
+    }
+   }
+  },
+  {
+   "path": "/v1/tracks/tr07",
+   "code": 200,
+   "body": {
+    "id": "tr07",
+    "name": "Salt and Stone",
+    "uri": "spotify:track:tr07",
+    "duration_ms": 176000,
+    "track_number": 3,
+    "explicit": false,
+    "artists": [
+     {
+      "id": "ar04",
+      "name": "Saltwater Choir",
+      "uri": "spotify:artist:ar04"
+     }
+    ],
+    "album": {
+     "id": "al01",
+     "name": "Northern Lights",
+     "uri": "spotify:album:al01",
+     "images": []
+    }
+   }
+  }
+ ]
+}

@@ -1,0 +1,155 @@
+<!DOCTYPE html>
+<html>
+<head><title>Horizon script language test</title></head>
+<body>
+<h1>Script language checks</h1>
+<p id="result">not run</p>
+<script>
+var fails = [];
+var passes = 0;
+function eq(name, got, want) {
+  if (got === want) { passes++; } else { fails.push(name + ": got " + got + " want " + want); }
+}
+// operators and conversions
+eq("add", 1 + 2 * 3, 7);
+eq("concat", "a" + 1 + 2, "a12");
+eq("minus str", "5" - 2, 3);
+eq("mod", -7 % 3, -1);
+eq("div0", 1 / 0 === Infinity && -1 / 0 === -Infinity, true);
+eq("nan", isNaN(0 / 0), true);
+eq("loose", 1 == "1", true);
+eq("strict", 1 === "1", false);
+eq("null undef", null == undefined, true);
+eq("typeof", typeof "x" + typeof 1 + typeof {} + typeof undefined + typeof function () {}, "stringnumberobjectundefinedfunction");
+eq("bits", (5 & 3) + (5 | 3) + (5 ^ 3) + (1 << 4) + (-16 >> 2), 1 + 7 + 6 + 16 - 4);
+eq("floor or", 7.9 | 0, 7);
+eq("ternary", 3 > 2 ? "y" : "n", "y");
+eq("and or", (0 || "b") + (1 && "c") + (null ?? "d"), "bcd");
+eq("exp", 2 ** 10, 1024);
+// control flow
+var s = 0;
+for (var i = 0; i < 10; i++) { if (i === 5) continue; if (i === 8) break; s += i; }
+eq("for", s, 0 + 1 + 2 + 3 + 4 + 6 + 7);
+var w = 0;
+while (w < 100) { w += 7; }
+eq("while", w, 105);
+var d = 0;
+do { d++; } while (d < 3);
+eq("do", d, 3);
+function sw(x) {
+  switch (x) {
+    case 1: return "one";
+    case 2:
+    case 3: return "two-three";
+    default: return "other";
+  }
+}
+eq("switch", sw(1) + sw(3) + sw(9), "onetwo-threeother");
+var caught = "";
+try { null.x; } catch (e) { caught = e.name; } finally { caught += "!"; }
+eq("try", caught, "TypeError!");
+try { throw new Error("boom"); } catch (e) { caught = e.message; }
+eq("throw", caught, "boom");
+// functions, closures, this
+function counter() { var c = 0; return { inc: function () { c++; return c; }, get: () => c }; }
+var c1 = counter(); c1.inc(); c1.inc();
+eq("closure", c1.get(), 2);
+var obj = { n: 5, twice() { return this.n * 2; } };
+eq("method this", obj.twice(), 10);
+function fact(n) { return n <= 1 ? 1 : n * fact(n - 1); }
+eq("recursion", fact(10), 3628800);
+function Point(x, y) { this.x = x; this.y = y; }
+Point.prototype = { len: function () { return Math.sqrt(this.x * this.x + this.y * this.y); } };
+var p = new Point(3, 4);
+eq("new proto", p.len(), 5);
+eq("instanceof", p instanceof Point, true);
+var add = function (a, b = 10) { return a + b; };
+eq("default", add(1), 11);
+eq("call", add.call(null, 1, 2), 3);
+eq("apply", add.apply(null, [4, 5]), 9);
+var bound = obj.twice.bind({ n: 21 });
+eq("bind", bound(), 42);
+eq("arguments", (function () { return arguments.length; })(1, 2, 3), 3);
+// strings
+var str = "Hello, World";
+eq("len", str.length, 12);
+eq("upper", str.toUpperCase(), "HELLO, WORLD");
+eq("slice", str.slice(-5), "World");
+eq("substring", str.substring(7, 12), "World");
+eq("indexOf", str.indexOf("o"), 4);
+eq("lastIndexOf", str.lastIndexOf("o"), 8);
+eq("split join", str.split(", ").join("|"), "Hello|World");
+eq("replace", "a-b-c".replace("-", "+"), "a+b-c");
+eq("replaceAll", "a-b-c".replaceAll("-", "+"), "a+b+c");
+eq("pad", "7".padStart(3, "0"), "007");
+eq("trim", "  x  ".trim(), "x");
+eq("charCode", "A".charCodeAt(0) + String.fromCharCode(66).charCodeAt(0), 65 + 66);
+eq("template", `x=${1 + 1}, y=${"q".repeat(3)}`, "x=2, y=qqq");
+eq("includes", str.includes("World") && str.startsWith("Hell") && str.endsWith("ld"), true);
+// arrays
+var a = [5, 1, 4];
+a.push(2);
+eq("push", a.length, 4);
+eq("sort", a.slice().sort().join(","), "1,2,4,5");
+eq("sort cmp", a.slice().sort((x, y) => y - x).join(","), "5,4,2,1");
+eq("map filter", a.map(x => x * 2).filter(x => x > 4).join(","), "10,8");
+eq("reduce", a.reduce((s, x) => s + x, 0), 12);
+eq("find", a.find(x => x > 3), 5);
+eq("indexOf arr", a.indexOf(4), 2);
+eq("splice", [1, 2, 3, 4].splice(1, 2).join(","), "2,3");
+eq("concat arr", [1].concat([2, 3], 4).length, 4);
+eq("isArray", Array.isArray(a) && !Array.isArray({}), true);
+var total = 0;
+for (const x of [1, 2, 3]) { total += x; }
+eq("for of", total, 6);
+var keys = "";
+for (var k in { a: 1, b: 2 }) { keys += k; }
+eq("for in", keys, "ab");
+eq("nested", [[1, 2], [3]].map(r => r.length).join(), "2,1");
+// objects and JSON
+var o = { a: 1, "b c": 2, nested: { d: [1, 2] } };
+eq("keys", Object.keys(o).join(","), "a,b c,nested");
+eq("json out", JSON.stringify(o), '{"a":1,"b c":2,"nested":{"d":[1,2]}}');
+eq("json in", JSON.parse('{"x":[1,2,{"y":"z"}]}').x[2].y, "z");
+var bad = "";
+try { JSON.parse("alert(1)"); } catch (e) { bad = e.name; }
+eq("json rejects code", bad, "SyntaxError");
+eq("assign", Object.assign({}, { q: 1 }).q, 1);
+eq("delete", (function () { var t = { a: 1 }; delete t.a; return t.a; })(), undefined);
+eq("in", "a" in o, true);
+eq("optional", o.missing?.deep, undefined);
+// numbers and Math
+eq("toFixed", (3.14159).toFixed(2), "3.14");
+eq("parseInt", parseInt("42px") + parseInt("ff", 16), 42 + 255);
+eq("parseFloat", parseFloat("2.5e1x"), 25);
+eq("round", Math.round(2.5) + Math.floor(-1.5) + Math.ceil(1.1), 3 - 2 + 2);
+eq("max min", Math.max(1, 9, 3) - Math.min(4, 2, 8), 7);
+eq("hex", (255).toString(16), "ff");
+eq("trig", Math.abs(Math.sin(Math.PI / 2) - 1) < 1e-9, true);
+// spread and rest
+function sum(...xs) { return xs.reduce((s, x) => s + x, 0); }
+eq("rest", sum(1, 2, 3), 6);
+eq("spread call", Math.max(...[3, 9, 2]), 9);
+eq("spread array", [0, ...[1, 2], 3].join(""), "0123");
+eq("spread object", JSON.stringify({ a: 1, ...{ b: 2, a: 3 } }), '{"a":3,"b":2}');
+eq("spread string", [..."hi"].length, 2);
+// the sandbox
+// other sites: a socket is refused at once, a request to another site fails (Horizon never sends it)
+var blocked = "";
+try { new WebSocket("wss://example.com/"); } catch (e) { blocked = e.name; }
+eq("socket blocked", blocked, "SecurityError");
+eq("fetch is a promise", typeof fetch("https://example.com/").catch(function () {}).then, "function");
+eq("cookie empty", document.cookie, "");
+document.cookie = "track=1";
+eq("cookie stays empty", document.cookie, "");
+localStorage.setItem("k", "v");
+eq("storage in memory", localStorage.getItem("k"), "v");
+// eval runs in the same sandbox as the page (it grants nothing more)
+eq("eval", eval("1 + 1"), 2);
+
+var r = document.getElementById("result");
+r.textContent = fails.length === 0 ? "all " + passes + " checks passed" : passes + " passed, " + fails.length + " failed: " + fails.join("; ");
+console.log(r.textContent);
+</script>
+</body>
+</html>

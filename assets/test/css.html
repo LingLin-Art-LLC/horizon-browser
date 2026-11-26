@@ -1,0 +1,66 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Horizon CSS test</title>
+<style>
+  :root { --brand: #3b5bdb; --ink: #1f2430; --muted: #6b7280; --radius: 10px; --gap: 16px; }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: system-ui, sans-serif; color: var(--ink); background: #f4f5f8; line-height: 1.5; }
+  .nav { display: flex; align-items: center; gap: 20px; padding: 12px 24px; background: var(--brand); color: #fff; }
+  .nav .logo { font-weight: 700; font-size: 20px; }
+  .nav a { color: #e8ecff; text-decoration: none; }
+  .nav .right { margin-left: auto; background: #fff; color: var(--brand); padding: 6px 14px; border-radius: 999px; }
+  .wrap { max-width: 960px; margin: 0 auto; padding: 24px; }
+  .hero { position: relative; padding: 32px; border-radius: var(--radius); background: linear-gradient(135deg, #263b9a, #4c6ef5); color: white; }
+  .hero h1 { margin: 0 0 8px; font-size: 2.2rem; }
+  .badge { position: absolute; top: 12px; right: 12px; background: #ffd43b; color: #222; padding: 2px 10px; border-radius: 6px; font-size: 13px; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: var(--gap); margin-top: 24px; }
+  .card { background: #fff; border: 1px solid #e3e6ee; border-radius: var(--radius); padding: 16px; }
+  .card h3 { margin: 0 0 6px; color: var(--brand); }
+  .card p { margin: 0; color: var(--muted); }
+  .btn { display: inline-block; margin-top: 12px; padding: 6px 14px; background: var(--brand); color: #fff; border-radius: 6px; text-decoration: none; }
+  .row { display: flex; justify-content: space-between; margin-top: 24px; }
+  .row > div { flex: 1; text-align: center; padding: 12px; background: #e9ecf5; margin: 0 4px; }
+  table { border-collapse: collapse; width: 100%; margin-top: 24px; background: #fff; }
+  th, td { border: 1px solid #d8dce6; padding: 6px 10px; text-align: left; }
+  th { background: #eef1f8; }
+  .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0,0,0,0); }
+  @media (max-width: 600px) { .nav .links { display: none; } }
+  @media print { body { background: red; } }
+  .hidden-later:hover { color: red; }
+  ul.inline li { display: inline-block; margin-right: 10px; }
+  ul.inline { list-style: none; padding: 0; }
+  .tag::before { content: "#"; color: var(--brand); }
+  footer { margin-top: 32px; padding: 16px; text-align: center; color: var(--muted); border-top: 1px solid #ddd; }
+</style>
+</head>
+<body>
+<nav class="nav">
+  <span class="logo">Horizon</span>
+  <span class="links"><a href="#a">Docs</a> &nbsp; <a href="#b">Blog</a> &nbsp; <a href="#c">About</a></span>
+  <a class="right" href="#d">Sign in</a>
+</nav>
+<div class="wrap">
+  <div class="hero">
+    <span class="badge">new</span>
+    <h1>Pages that look like pages</h1>
+    <p>Flexbox, grid, custom properties, rounded corners and pictures. <span class="sr-only">screen reader text</span></p>
+  </div>
+  <div class="grid">
+    <div class="card"><h3>Flex</h3><p>Rows, gaps, auto margins, centring.</p><a class="btn" href="#1">Read more</a></div>
+    <div class="card"><h3>Grid</h3><p>Tracks from repeat(auto-fill, minmax()).</p><a class="btn" href="#2">Read more</a></div>
+    <div class="card"><h3>Images</h3><p><img src="https://www.google.com/images/branding/googlelogo/2x/googlelogo_color_272x92dp.png" alt="logo" style="max-width:100%;height:auto" width="272" height="92"></p></div>
+    <div class="card"><h3>SVG <svg width="20" height="20" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10" fill="currentColor"/></svg></h3><p>Inline SVG in the text colour.</p></div>
+  </div>
+  <div class="row"><div>One</div><div>Two</div><div>Three</div></div>
+  <ul class="inline"><li class="tag">css</li><li class="tag">layout</li><li class="tag">horizon</li></ul>
+  <table>
+    <tr><th>Feature</th><th>Status</th><th>Notes</th></tr>
+    <tr><td>Selectors</td><td>yes</td><td>descendant, child, :nth-child, :not</td></tr>
+    <tr><td>Media queries</td><td>yes</td><td>width, dark / light</td></tr>
+  </table>
+</div>
+<footer>Horizon CSS test page</footer>
+</body>
+</html>

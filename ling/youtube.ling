@@ -1,0 +1,420 @@
+# youtube.ling - Horizon's YouTube app (about:youtube), one of the apps in apps.ling.
+# A search page of Horizon's own: the results come from youtube.com's results page (its
+# ytInitialData), each opens the watch page, which app.ling's yt_page rebuilds and plays in
+# Horizon's player (on Windows through yt-dlp; on LingOS the kernel finds, fetches and decodes the
+# streams itself). What was watched is listed for this window only (memory, never disk).
+#
+#   about:youtube            search, and what was watched in this window
+#   about:youtube?q=<words>  results (youtube.com/results?search_query=... opens here too)
+#   about:youtube/search     the search box's action
+#   about:youtube/account    YouTube sign-in (LingOS: a cookies.txt from your own signed-in browser);
+#                            /signin picks the file, /signout forgets it
+
+fn ya_ua() { return "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36 Horizon/0.1" }
+
+# ── colours (one place: a theme changes them here) ──
+fn ya_c_bg() { return "#121212" }
+fn ya_c_text() { return "#e8e8e8" }
+fn ya_c_dim() { return "#aaa" }
+fn ya_c_line() { return "#262626" }
+fn ya_c_field() { return "#0d0d0d" }
+fn ya_c_field_line() { return "#303030" }
+fn ya_c_button() { return "#272727" }
+fn ya_c_accent() { return "#d8343b" }
+
+# ── the extension's search header: the one search box, on the results page and on watch pages ──
+fn ya_header_css() {
+    return ".yah{display:flex;align-items:center;gap:18px;padding:12px 24px;background:" + ya_c_bg() + ";border-bottom:1px solid " + ya_c_line() + "}" +
+        ".yah .logo{display:flex;align-items:center;gap:8px;font-weight:bold;font-size:18px;color:" + ya_c_text() + ";text-decoration:none}" +
+        ".yah .acct{margin-left:auto;flex:none;color:" + ya_c_dim() + ";font-size:13px;text-decoration:none;border:1px solid " + ya_c_field_line() + ";border-radius:16px;padding:6px 12px}" +
+        ".yah form{flex:1;max-width:640px;margin:0}.yah input{width:100%;box-sizing:border-box;background:" + ya_c_field() + ";color:" + ya_c_text() + ";border:1px solid " + ya_c_field_line() + ";border-radius:20px;padding:9px 16px;font-size:15px}" +
+        ".yadl{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-top:12px}.yadl a{flex:none;background:" + ya_c_button() + ";color:" + ya_c_text() + ";border-radius:18px;padding:0 16px;height:36px;line-height:36px;font-size:14px;font-weight:500;text-decoration:none}" +
+        ".yadl a.main{background:" + ya_c_accent() + ";color:#fff}.yadl span{color:" + ya_c_dim() + ";font-size:13px}"
+}
+
+fn ya_header(q) {
+    return "<div class=\"yah\"><a class=\"logo\" href=\"about:youtube\">" + app_icon("youtube") + "YouTube</a><form method=\"get\" action=\"about:youtube/search\"><input id=\"yt-q\" type=\"search\" placeholder=\"Search YouTube\" value=\"" + dc_attr(q) + "\"></form>" + ya_acct_link() + "</div>"
+}
+
+# ── signing in (LingOS): the cookies of your own signed-in browser, from a cookies.txt ──
+# Google's sign-in page refuses browsers it does not know, so the kernel (ytauth.rs) takes the
+# youtube.com / google.com cookies from a cookies.txt, seals them for this LingOS account and sends
+# them with YouTube's requests -- YouTube's "Sign in to confirm you're not a bot" then lets it by.
+fn ya_acct_link() {
+    if !p_yt_auth_ok() { return "" }
+    bind who = p_yt_auth_status()
+    if who == "" { return "<a class=\"acct\" href=\"about:youtube/account\">Sign in to YouTube</a>" }
+    return "<a class=\"acct\" href=\"about:youtube/account\">" + html_text(sel(who == "signed in", "Signed in", "Signed in as " + who)) + "</a>"
+}
+
+fn ya_account_page(msg) {
+    bind who = sel(p_yt_auth_ok(), p_yt_auth_status(), "")
+    bind out = "<!DOCTYPE html><html><head><title>Sign in to YouTube</title><meta name=\"color-scheme\" content=\"dark\"><style>body{margin:0;background:" + ya_c_bg() + ";color:" + ya_c_text() + "}a{color:" + ya_c_text() + "}" +
+        ya_header_css() +
+        ".wrap{padding:22px 24px;max-width:760px}h2{font-size:20px}.tip{color:" + ya_c_dim() + ";line-height:1.5}.msg{background:" + ya_c_button() + ";border-radius:10px;padding:10px 14px;margin:14px 0}ol{color:" + ya_c_dim() + ";line-height:1.6;padding-left:20px}</style></head><body>"
+    bind out = ext_theme(out)
+    bind out = out + ya_header("") + "<div class=\"wrap\"><h2>" + sel(who == "", "Sign in to YouTube", html_text(sel(who == "signed in", "Signed in to YouTube", "Signed in as " + who))) + "</h2>"
+    if msg != "" { bind out = out + "<div class=\"msg\">" + html_text(msg) + "</div>" }
+    if !p_yt_auth_ok() {
+        return out + "<p class=\"tip\">Signing in to YouTube is part of the LingOS build of Horizon.</p></div></body></html>"
+    }
+    bind out = out + "<div class=\"yadl\">"
+    bind out = out + "<a class=\"main\" href=\"about:youtube/signin\">" + sel(who == "", "Sign in with a cookies.txt...", "Sign in again with a new cookies.txt...") + "</a>"
+    if who != "" { bind out = out + "<a href=\"about:youtube/signout\">Sign out</a>" }
+    bind out = out + "</div>"
+    bind out = out + "<p class=\"tip\">When YouTube says \"Sign in to confirm you're not a bot\", signing in lets the video play and download. Google's own sign-in page does not open in Horizon, so LingOS uses your browser's YouTube cookies instead (what yt-dlp does too):</p>"
+    bind out = out + "<ol><li>In your usual browser (on another computer or system), sign in to youtube.com (a private / incognito window is best: close it right after exporting, so the browser does not replace the cookies).</li>"
+    bind out = out + "<li>Export cookies.txt for youtube.com, e.g. with the \"Get cookies.txt LOCALLY\" extension (Netscape format).</li>"
+    bind out = out + "<li>Copy the file to LINGDATA (or a USB stick), then pick it here.</li></ol>"
+    bind out = out + "<p class=\"tip\">Only the youtube.com and google.com cookies are kept, sealed with your LingOS password for this account alone; the file you picked is not changed (delete it when you are done). They work like a signed-in browser: anyone with them is signed in as you. Sign out deletes them.</p>"
+    return out + "</div></body></html>"
+}
+
+# ── downloads: Save as (folder + name), then the platform fetches it (LingOS: the kernel's ytsave.rs) ──
+# ya_dl_job / ya_dl_name: the running ones; ya_dl_done: what finished, for this window's list
+
+# the buttons under a watch page's title
+fn ya_dl_bar(id, title) {
+    st_set("ya_title_of:" + id, title)
+    bind base = "about:youtube/dl?v=" + id + "&as="
+    if !p_yt_save_ok() {
+        return "<div class=\"yadl\"><a class=\"main\" href=\"" + base + "mp4\">Download</a></div>"
+    }
+    return "<div class=\"yadl\"><a class=\"main\" href=\"" + base + "mp4\">Download video (MP4)</a><a href=\"" + base + "flac\">Audio only: FLAC</a><a href=\"" + base + "wav\">Audio only: WAV</a><span>Saved where you choose; the Files app plays them.</span></div>"
+}
+
+# the right-click menu (select.ling's cm_open): the same downloads for a link to a video, its
+# player, or the watch page itself
+fn ya_cm_items(items, it, lk) {
+    bind id = ""
+    if lk >= 0.0 {
+        bind href = url_resolve(st_get("url", ""), st_lget("l_href", lk))
+        if yt_is_watch(href) { bind id = yt_id_of(href) }
+    }
+    if id == "" && it >= 0.0 {
+        if st_lget("d_k", it) == 11.0 && yt_is_watch(st_lget("d_u", it)) { bind id = yt_id_of(st_lget("d_u", it)) }
+    }
+    if id == "" && yt_is_watch(st_get("url", "")) { bind id = yt_id_of(st_get("url", "")) }
+    if str_len(id) != 11.0 { return items }
+    bind base = "about:youtube/dl?v=" + id + "&as="
+    bind items = cm_add(items, "Download video (MP4)...", "ytdl", base + "mp4")
+    if p_yt_save_ok() {
+        bind items = cm_add(items, "Download audio as FLAC...", "ytdl", base + "flac")
+        bind items = cm_add(items, "Download audio as WAV...", "ytdl", base + "wav")
+    }
+    return cm_add(items, "-", "", "")
+}
+
+# a file name from the video's title
+fn ya_file_name(t) {
+    bind name = str_trim(t)
+    bind bad = "\\/:*?\"<>|"
+    bind k = 0.0
+    while k < str_len(bad) {
+        bind name = str_replace(name, str_slice(bad, k, 1.0), "_")
+        bind k = k + 1.0
+    }
+    if str_len(name) > 80.0 { bind name = str_trim(str_slice(name, 0.0, 80.0)) }
+    if name == "" { bind name = "youtube-video" }
+    return name
+}
+
+fn ya_param(u, key) {
+    bind p = str_find(u, key + "=")
+    if p < 0.0 { return "" }
+    bind rest = str_slice(u, p + str_len(key) + 1.0, str_len(u) - p - str_len(key) - 1.0)
+    bind amp = str_find(rest, "&")
+    if amp >= 0.0 { bind rest = str_slice(rest, 0.0, amp) }
+    return rest
+}
+
+# a Download button was clicked (app.ling's follow): ask where, then start
+fn ya_download(u) {
+    bind id = ya_param(u, "v")
+    bind kind = ya_param(u, "as")
+    if str_len(id) != 11.0 { return 0.0 }
+    bind watch = "https://www.youtube.com/watch?v=" + id
+    if !p_yt_save_ok() { return yt_save(watch) }
+    if kind != "flac" && kind != "wav" { bind kind = "mp4" }
+    bind title = st_get("ya_title_of:" + id, "")
+    bind dir = p_home_dir() + sel(kind == "mp4", "/Videos", "/Music")
+    bind what = sel(kind == "mp4", "Save video as (MP4)", sel(kind == "flac", "Save audio as (FLAC)", "Save audio as (WAV)"))
+    bind path = p_save_as(what, kind, ya_file_name(sel(title != "", title, "youtube-" + id)) + "." + kind, dir)
+    if path == "" {
+        set_status("download cancelled")
+        return 0.0
+    }
+    bind j = p_yt_save(watch, path, kind)
+    if j < 0.0 {
+        set_status("downloading is not available here")
+        return 0.0
+    }
+    st_lpush("ya_dl_job", j)
+    st_lpush("ya_dl_name", path)
+    set_status("downloading " + path + " ...")
+    return 0.0
+}
+
+# every frame: the downloads' progress in the status bar, and what finished
+fn ya_dl_tick() {
+    bind n = st_llen("ya_dl_job")
+    if n < 0.5 { return 0.0 }
+    bind kj = []
+    bind kn = []
+    bind k = 0.0
+    while k < n {
+        bind j = st_lget("ya_dl_job", k)
+        bind name = st_lget("ya_dl_name", k)
+        bind s = p_yt_save_state(j)
+        if s == 0.0 {
+            bind kj = list_push(kj, j)
+            bind kn = list_push(kn, name)
+            if p_now() - st_get("ya_dl_shown", 0.0) > 0.5 {
+                st_set("ya_dl_shown", p_now())
+                set_status("downloading " + name + ": " + num_str(floor(p_yt_save_progress(j) * 100.0)) + "% (" + p_yt_save_note(j) + ")")
+            }
+        } else {
+            bind msg = sel(s > 0.0, p_yt_save_note(j) + " -- open it in Files to play it", "download failed: " + p_yt_save_note(j))
+            set_status(msg)
+            st_lpush("ya_dl_done", msg)
+        }
+        bind k = k + 1.0
+    }
+    st_lclear("ya_dl_job")
+    st_lclear("ya_dl_name")
+    bind k = 0.0
+    while k < len(kj) {
+        st_lpush("ya_dl_job", list_get(kj, k))
+        st_lpush("ya_dl_name", list_get(kn, k))
+        bind k = k + 1.0
+    }
+    return 0.0
+}
+
+fn ya_route(url) {
+    bind p = str_slice(url, 13.0, str_len(url) - 13.0)
+    st_set("app_final", "about:youtube")
+    if p == "/search" {
+        bind node = js_by_id("yt-q")
+        bind q = str_trim(sel(node >= 0.0, f_value(node), ""))
+        if q != "" {
+            bind enc = url_encode(q)
+            st_set("ya_q", q)
+            st_set("ya_q_for", enc)
+            st_set("app_final", "about:youtube?q=" + enc)
+            ya_search(enc)
+        }
+    } else if p == "/account" {
+        st_set("app_final", "about:youtube/account")
+        return ya_account_page("")
+    } else if p == "/signin" {
+        st_set("app_final", "about:youtube/account")
+        if !p_yt_auth_ok() { return ya_account_page("") }
+        bind picked = p_pick_file("Pick the cookies.txt exported from your signed-in browser", "/media")
+        if picked == "" { return ya_account_page("Nothing picked.") }
+        bind r = p_yt_login(picked)
+        if str_starts_with(r, "ok:") {
+            bind msg = str_slice(r, 3.0, str_len(r) - 3.0)
+            set_status(msg)
+            return ya_account_page(msg)
+        }
+        bind msg = "Not signed in: " + sel(str_starts_with(r, "err:"), str_slice(r, 4.0, str_len(r) - 4.0), r)
+        set_status(msg)
+        return ya_account_page(msg)
+    } else if p == "/signout" {
+        st_set("app_final", "about:youtube/account")
+        if p_yt_auth_ok() { p_yt_logout() }
+        set_status("signed out of YouTube (the stored cookies are deleted)")
+        return ya_account_page("Signed out. The stored cookies are deleted.")
+    } else if str_starts_with(p, "?q=") {
+        bind enc = str_slice(p, 3.0, str_len(p) - 3.0)
+        st_set("app_final", "about:youtube?q=" + enc)
+        if st_get("ya_q_for", "") != enc {
+            st_set("ya_q_for", enc)
+            st_set("ya_q", str_replace(str_replace(str_replace(enc, "+", " "), "%20", " "), "%27", "'"))
+        }
+        if st_get("ya_enc", "") != enc || st_get("ya_state", "") == "error" { ya_search(enc) }
+    } else {
+        st_set("ya_q", "")
+    }
+    return ya_page()
+}
+
+fn ya_search(enc) {
+    st_set("ya_enc", enc)
+    st_lclear("ya_id")
+    st_lclear("ya_title")
+    st_lclear("ya_ch")
+    st_lclear("ya_len")
+    st_lclear("ya_meta")
+    bind u = "https://www.youtube.com/results?search_query=" + enc + "&hl=en"
+    if p_net_apps() {
+        st_set("ya_job", p_req_start("GET", u, "User-Agent: " + ya_ua() + "\nAccept-Language: en-US,en;q=0.8", ""))
+        st_set("ya_state", "loading")
+    } else {
+        # LingOS: the plain page fetch (it waits), read without the JSON documents
+        bind src = p_http_get(u)
+        ya_parse(src)
+        st_set("ya_state", sel(st_llen("ya_id") > 0.0, "done", "error"))
+    }
+    return 0.0
+}
+
+fn ya_tick() {
+    ya_dl_tick()
+    bind j = st_get("ya_job", "")
+    if j == "" { return 0.0 }
+    bind res = p_req_poll(j)
+    if res == "" { return 0.0 }
+    st_set("ya_job", "")
+    bind nl = str_find(res, "\n")
+    bind code = to_number(str_slice(res, 0.0, nl))
+    if code == 200.0 {
+        ya_parse(str_slice(res, nl + 1.0, str_len(res) - nl - 1.0))
+        st_set("ya_state", "done")
+    } else {
+        st_set("ya_state", "error")
+    }
+    if str_starts_with(st_get("url", ""), "about:youtube") { show_page(ya_page(), st_get("url", ""), false) }
+    return 0.0
+}
+
+fn ya_add(id, title, ch, dur, meta) {
+    if str_len(id) != 11.0 || st_get("ya_has:" + st_get("ya_enc", "") + id, 0.0) > 0.5 { return 0.0 }
+    st_set("ya_has:" + st_get("ya_enc", "") + id, 1.0)
+    st_lpush("ya_id", id)
+    st_lpush("ya_title", title)
+    # the name a download from the right-click menu gets
+    if title != "" { st_set("ya_title_of:" + id, title) }
+    st_lpush("ya_ch", ch)
+    st_lpush("ya_len", dur)
+    st_lpush("ya_meta", meta)
+    return 0.0
+}
+
+fn ya_parse(src) {
+    bind i = str_find(src, "var ytInitialData = ")
+    if i >= 0.0 && p_net_apps() {
+        bind rest = str_slice(src, i + 20.0, str_len(src) - i - 20.0)
+        bind e = str_find(rest, ";</script>")
+        if e > 0.0 {
+            bind h = p_json_open(str_slice(rest, 0.0, e))
+            if h >= 0.0 {
+                bind base = "contents.twoColumnSearchResultsRenderer.primaryContents.sectionListRenderer.contents"
+                bind ns = p_json_len(h, base)
+                bind s = 0.0
+                while s < ns {
+                    bind sec = base + "." + num_str(s) + ".itemSectionRenderer.contents"
+                    bind ni = p_json_len(h, sec)
+                    bind k = 0.0
+                    while k < ni {
+                        bind v = sec + "." + num_str(k) + ".videoRenderer"
+                        if p_json_type(h, v) == "obj" {
+                            bind views = p_json_get(h, v + ".shortViewCountText.simpleText")
+                            if views == "" { bind views = p_json_get(h, v + ".viewCountText.simpleText") }
+                            bind age = p_json_get(h, v + ".publishedTimeText.simpleText")
+                            ya_add(p_json_get(h, v + ".videoId"), p_json_get(h, v + ".title.runs.0.text"), p_json_get(h, v + ".ownerText.runs.0.text"), p_json_get(h, v + ".lengthText.simpleText"), views + sel(views != "" && age != "", " - ", "") + age)
+                        }
+                        bind k = k + 1.0
+                    }
+                    bind s = s + 1.0
+                }
+                p_json_close(h)
+            }
+        }
+    }
+    if st_llen("ya_id") > 0.0 { return 0.0 }
+    # without the JSON reader (or a layout it does not know): look for the video entries in the text
+    bind rest = src
+    bind guard = 0.0
+    while guard < 40.0 {
+        bind p = str_find(rest, "\"videoRenderer\":{\"videoId\":\"")
+        if p < 0.0 { return 0.0 }
+        bind blk = str_slice(rest, p, 6000.0)
+        bind id = str_slice(blk, 28.0, 11.0)
+        bind tp = str_find(blk, "\"title\":{\"runs\":[{\"text\":\"")
+        bind title = sel(tp >= 0.0, yt_field(str_slice(blk, tp + 18.0, 600.0), "text"), "")
+        bind op = str_find(blk, "\"ownerText\":{\"runs\":[{\"text\":\"")
+        bind ch = sel(op >= 0.0, yt_field(str_slice(blk, op + 22.0, 300.0), "text"), "")
+        bind lp = str_find(blk, "\"lengthText\":")
+        bind dur = sel(lp >= 0.0, yt_field(str_slice(blk, lp, 300.0), "simpleText"), "")
+        ya_add(id, title, ch, dur, "")
+        bind rest = str_slice(rest, p + 40.0, str_len(rest) - p - 40.0)
+        bind guard = guard + 1.0
+    }
+    return 0.0
+}
+
+# a watch page was opened (app.ling's load_post): remember it for this window's list
+fn ya_note_watch(src, url) {
+    bind id = yt_id_of(url)
+    if str_len(id) != 11.0 || st_get("ya_seen_has:" + id, 0.0) > 0.5 { return 0.0 }
+    bind dp = str_find(src, "\"videoDetails\":")
+    bind det = sel(dp >= 0.0, str_slice(src, dp, 6000.0), "")
+    st_set("ya_seen_has:" + id, 1.0)
+    st_lpush("ya_seen_id", id)
+    st_lpush("ya_seen_title", yt_field(det, "title"))
+    st_lpush("ya_seen_ch", yt_field(det, "author"))
+    return 0.0
+}
+
+fn ya_card(id, title, ch, dur, meta) {
+    bind out = "<a class=\"v\" href=\"https://www.youtube.com/watch?v=" + id + "\"><span class=\"th\"><img src=\"https://i.ytimg.com/vi/" + id + "/mqdefault.jpg\" alt=\"\">"
+    if dur != "" { bind out = out + "<span class=\"d\">" + html_text(dur) + "</span>" }
+    bind out = out + "</span><span class=\"t\">" + html_text(title) + "</span><span class=\"c\">" + html_text(ch) + "</span>"
+    if meta != "" { bind out = out + "<span class=\"c\">" + html_text(meta) + "</span>" }
+    return out + "</a>"
+}
+
+fn ya_page() {
+    bind q = st_get("ya_q", "")
+    bind out = "<!DOCTYPE html><html><head><title>" + sel(q != "", html_text(q) + " - YouTube", "YouTube") + "</title><meta name=\"color-scheme\" content=\"dark\"><style>body{margin:0;background:" + ya_c_bg() + ";color:" + ya_c_text() + "}a{color:" + ya_c_text() + ";text-decoration:none}" +
+        ya_header_css() +
+        ".wrap{padding:18px 24px}.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(300px,1fr));gap:22px 16px}" +
+        ".v{display:block}.th{display:block;position:relative;aspect-ratio:16/9;background:#222;border-radius:10px;overflow:hidden}.th img{width:100%;height:100%;object-fit:cover}" +
+        ".d{position:absolute;right:6px;bottom:6px;background:#000;color:#fff;font-size:12px;padding:1px 5px;border-radius:4px}" +
+        ".t{display:block;font-weight:bold;margin-top:8px;line-height:1.3}.c{display:block;color:#aaa;font-size:13px;margin-top:2px}h2{font-size:18px}.tip{color:#8c8c8c}</style></head><body>"
+    # the apps' theme (apps.ling: dark unless Light is picked on about:apps)
+    bind out = ext_theme(out)
+    bind out = out + ya_header(q) + "<div class=\"wrap\">"
+    if q != "" {
+        bind state = st_get("ya_state", "")
+        if state == "loading" {
+            bind out = out + "<p class=\"tip\">Searching...</p>"
+        } else if st_llen("ya_id") < 0.5 {
+            bind out = out + "<p class=\"tip\">" + sel(state == "error", "YouTube could not be reached.", "Nothing found.") + "</p>"
+        } else {
+            bind out = out + "<div class=\"grid\">"
+            bind n = st_llen("ya_id")
+            bind k = 0.0
+            while k < n {
+                bind out = out + ya_card(st_lget("ya_id", k), st_lget("ya_title", k), st_lget("ya_ch", k), st_lget("ya_len", k), st_lget("ya_meta", k))
+                bind k = k + 1.0
+            }
+            bind out = out + "</div>"
+        }
+    } else {
+        bind nd = st_llen("ya_dl_done")
+        if nd > 0.0 {
+            bind out = out + "<h2>Downloaded in this window</h2>"
+            bind k = nd - 1.0
+            while k >= 0.0 {
+                bind out = out + "<p class=\"tip\">" + html_text(st_lget("ya_dl_done", k)) + "</p>"
+                bind k = k - 1.0
+            }
+        }
+        bind n = st_llen("ya_seen_id")
+        if n > 0.0 {
+            bind out = out + "<h2>Watched in this window</h2><div class=\"grid\">"
+            bind k = n - 1.0
+            while k >= 0.0 {
+                bind out = out + ya_card(st_lget("ya_seen_id", k), st_lget("ya_seen_title", k), st_lget("ya_seen_ch", k), "", "")
+                bind k = k - 1.0
+            }
+            bind out = out + "</div>"
+        } else {
+            bind out = out + "<p class=\"tip\">Search above. " + html_text(p_yt_note()) + " Nothing you search or watch is kept after the window closes (with Sign out on close on, the fetched videos are deleted then too).</p>"
+        }
+    }
+    return out + "</div></body></html>"
+}

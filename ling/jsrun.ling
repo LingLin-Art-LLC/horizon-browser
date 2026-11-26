@@ -1,0 +1,1225 @@
+# jsrun.ling - Horizon's script sandbox, part 2: the interpreter.
+# Walks js.ling's syntax tree. Every value is a two-item list [tag, payload]:
+#   0 undefined  1 null  2 boolean (1 / 0)  3 number  4 string  5 object (id)  6 function (id)
+#   7 built-in function [7, name, this]   (the page API lives in jsdom.ling)
+# Objects live in the store: jok kind ("obj" "arr" or a host kind such as "el" "ctx" "doc"),
+# joh the host payload (a DOM node ...); a property under "jp:<id>:<key>" with a presence flag
+# "jq:<id>:<key>" and the key order in "jpk:<id>"; array items in "ja:<id>".
+# Scopes are environments: variables under "jv:<env>:<name>" / "jw:<env>:<name>" (present), the
+# parent in jep. A function call's environment is recycled when nothing captured it.
+# Control flow travels in jc (0 normal, 1 return, 2 break, 3 continue, 4 throw) with jrv the value.
+#
+# The sandbox: a step budget per run (a script that loops forever is stopped, the page carries on),
+# a call-depth limit, an object limit; no eval, no Function(), no network, no cookies, no storage
+# that outlives the page. A script that throws stops; what it did before stays.
+
+fn JV_U() { return [0.0, 0.0] }
+fn JV_NULL() { return [1.0, 0.0] }
+fn jv_bool(b) { return [2.0, sel(b, 1.0, 0.0)] }
+fn jv_num(n) { return [3.0, n] }
+fn jv_str(s) { return [4.0, s] }
+fn jv_obj(id) { return [5.0, id] }
+fn jv_native(name, thisv) { return [7.0, name, thisv] }
+fn jt(v) { return list_get(v, 0.0) }
+fn jp(v) { return list_get(v, 1.0) }
+fn j_is_u(v) { return jt(v) == 0.0 }
+fn j_is_nullish(v) { return jt(v) < 1.5 }
+
+# Infinity is kept as the largest finite double: the JIT mishandles a real infinity
+fn J_BIG() { return pow(2.0, 1023.0) * 1.9999999999999998 }
+fn J_NAN() { return sqrt(0.0 - 1.0) }
+fn j_isnan(n) { return num_str(n) == "NaN" }
+fn jv_nan() { return [3.0, J_NAN()] }
+
+# ── objects ──
+
+fn jo_new(kind, payload) {
+    bind id = st_get("jo_n", 0.0)
+    st_set("jo_n", id + 1.0)
+    st_lset("jok", id, kind)
+    st_lset("joh", id, payload)
+    if id - st_get("jo_base", 0.0) > 250000.0 { j_abort("too many objects") }
+    return id
+}
+fn jo_kind(id) { return st_lget("jok", id) }
+fn jo_host(id) { return st_lget("joh", id) }
+fn jkey(id, k) { return num_str(id) + ":" + k }
+
+fn jo_has(id, k) { return st_get("jq:" + jkey(id, k), 0.0) > 0.5 }
+fn jo_get(id, k) {
+    if st_get("jq:" + jkey(id, k), 0.0) > 0.5 { return st_get("jp:" + jkey(id, k), 0.0) }
+    return JV_U()
+}
+fn jo_put(id, k, v) {
+    bind kk = jkey(id, k)
+    if st_get("jq:" + kk, 0.0) < 0.5 {
+        st_set("jq:" + kk, 1.0)
+        st_lpush("jpk:" + num_str(id), k)
+    }
+    st_set("jp:" + kk, v)
+    return 0.0
+}
+fn jo_del(id, k) { st_set("jq:" + jkey(id, k), 0.0) }
+
+# the own keys, in insertion order
+fn jo_keys(id) {
+    bind out = []
+    bind lk = "jpk:" + num_str(id)
+    bind n = st_llen(lk)
+    bind k = 0.0
+    bind key = ""
+    while k < n {
+        bind key = st_lget(lk, k)
+        if jo_has(id, key) && list_find_str(out, key) < 0.0 { bind out = list_push(out, key) }
+        bind k = k + 1.0
+    }
+    return out
+}
+
+fn list_find_str(l, s) {
+    bind k = 0.0
+    while k < len(l) {
+        if list_get(l, k) == s { return k }
+        bind k = k + 1.0
+    }
+    return 0.0 - 1.0
+}
+
+fn jarr_new() {
+    bind id = jo_new("arr", 0.0)
+    st_lclear("ja:" + num_str(id))
+    return id
+}
+fn jarr_len(id) { return st_llen("ja:" + num_str(id)) }
+fn jarr_get(id, i) {
+    if i < 0.0 || i >= jarr_len(id) { return JV_U() }
+    return st_lget("ja:" + num_str(id), i)
+}
+fn jarr_push(id, v) { st_lpush("ja:" + num_str(id), v) }
+fn jarr_set(id, i, v) {
+    bind n = jarr_len(id)
+    bind k = n
+    while k < i {
+        st_lpush("ja:" + num_str(id), JV_U())
+        bind k = k + 1.0
+    }
+    if i < n { st_lset("ja:" + num_str(id), i, v) } else { st_lpush("ja:" + num_str(id), v) }
+    return 0.0
+}
+# a Ling list of values -> an array object
+fn jarr_from(vals) {
+    bind id = jarr_new()
+    bind k = 0.0
+    while k < len(vals) {
+        jarr_push(id, list_get(vals, k))
+        bind k = k + 1.0
+    }
+    return jv_obj(id)
+}
+# an array object's items as a Ling list
+fn jarr_items(id) {
+    bind out = []
+    bind n = jarr_len(id)
+    bind k = 0.0
+    while k < n {
+        bind out = list_push(out, st_lget("ja:" + num_str(id), k))
+        bind k = k + 1.0
+    }
+    return out
+}
+
+fn jobj_plain() { return jv_obj(jo_new("obj", 0.0)) }
+
+# ── environments ──
+
+fn jenv_new(parent) {
+    bind id = 0.0
+    bind nf = st_llen("je_free")
+    if nf > 0.0 {
+        bind id = st_lget("je_free", nf - 1.0)
+        st_ldel("je_free", nf - 1.0)
+    } else {
+        bind id = st_get("je_n", 0.0)
+        st_set("je_n", id + 1.0)
+    }
+    st_lset("jep", id, parent)
+    st_lset("jecap", id, 0.0)
+    st_lclear("jen:" + num_str(id))
+    return id
+}
+
+# give an environment back (its variables are marked absent; the keys are reused next time)
+fn jenv_free(env) {
+    if env <= 0.0 { return 0.0 }
+    if st_lget("jecap", env) > 0.5 { return 0.0 }
+    bind lk = "jen:" + num_str(env)
+    bind n = st_llen(lk)
+    bind k = 0.0
+    while k < n {
+        st_set("jw:" + jkey(env, st_lget(lk, k)), 0.0)
+        st_set("jv:" + jkey(env, st_lget(lk, k)), 0.0)
+        bind k = k + 1.0
+    }
+    st_lclear(lk)
+    st_lpush("je_free", env)
+    return 0.0
+}
+
+# a closure made here keeps this environment (and the ones around it) alive
+fn jenv_capture(env) {
+    bind e = env
+    while e > 0.0 && st_lget("jecap", e) < 0.5 {
+        st_lset("jecap", e, 1.0)
+        bind e = st_lget("jep", e)
+    }
+    return 0.0
+}
+
+fn jenv_def(env, name, v) {
+    bind kk = jkey(env, name)
+    if st_get("jw:" + kk, 0.0) < 0.5 {
+        st_set("jw:" + kk, 1.0)
+        st_lpush("jen:" + num_str(env), name)
+    }
+    st_set("jv:" + kk, v)
+    return 0.0
+}
+
+# the environment that has `name`, else -1
+fn jenv_find(env, name) {
+    bind e = env
+    while e >= 0.0 {
+        if st_get("jw:" + jkey(e, name), 0.0) > 0.5 { return e }
+        if e == 0.0 { return 0.0 - 1.0 }
+        bind e = st_lget("jep", e)
+    }
+    return 0.0 - 1.0
+}
+
+fn jenv_get(env, name) {
+    bind e = jenv_find(env, name)
+    if e >= 0.0 { return st_get("jv:" + jkey(e, name), 0.0) }
+    bind g = jd_global(name)
+    if st_get("jd_found", 0.0) > 0.5 { return g }
+    j_throw("ReferenceError", name + " is not defined")
+    return JV_U()
+}
+
+fn jenv_set(env, name, v) {
+    bind e = jenv_find(env, name)
+    if e < 0.0 { bind e = 0.0 }
+    jenv_def(e, name, v)
+    return 0.0
+}
+
+# ── errors, budget ──
+
+fn j_throw(kind, msg) {
+    bind o = jobj_plain()
+    jo_put(jp(o), "name", jv_str(kind))
+    jo_put(jp(o), "message", jv_str(msg))
+    st_set("jrv", o)
+    st_set("jc", 4.0)
+    return JV_U()
+}
+
+# stop everything this run is doing (not catchable by the page)
+fn j_abort(why) {
+    st_set("jabort", 1.0)
+    st_set("jabort_why", why)
+    st_set("jc", 4.0)
+    st_set("jrv", jv_str(why))
+    return 0.0
+}
+
+# every statement and call is a step; every 512 steps the clock is looked at too, so a script that
+# loops forever costs the page about its time allowance (jtime_limit), not a frozen window
+fn j_step() {
+    bind s = st_get("jsteps", 0.0) + 1.0
+    st_set("jsteps", s)
+    if s > st_get("jbudget", 100000.0) { j_abort("the script took too long and was stopped") }
+    if s % 512.0 == 0.0 {
+        p_busy()
+        if p_now() - st_get("jt_start", 0.0) > st_get("jtime_limit", 1.0) { j_abort("the script took too long and was stopped") }
+    }
+    return 0.0
+}
+
+# the time allowance of a run, in seconds: `budget` steps is the backstop, this the usual limit
+fn j_time_limit(budget) {
+    if budget >= 1000000.0 { return 1.5 }
+    if budget >= 100000.0 { return 0.4 }
+    return 0.06
+}
+
+fn j_bad() { return st_get("jc", 0.0) != 0.0 }
+
+# ── conversions ──
+
+fn j_numstr(n) {
+    if j_isnan(n) { return "NaN" }
+    if n >= J_BIG() { return "Infinity" }
+    if n <= 0.0 - J_BIG() { return "-Infinity" }
+    return num_str(n)
+}
+
+fn j_num_of_str(s) {
+    bind t = str_trim(s)
+    if t == "" { return 0.0 }
+    if str_starts_with(t, "0x") || str_starts_with(t, "0X") { return jx_hexval(str_slice(t, 2.0, str_len(t))) }
+    if t == "Infinity" || t == "+Infinity" { return J_BIG() }
+    if t == "-Infinity" { return 0.0 - J_BIG() }
+    bind ok = "0123456789.eE+-"
+    bind k = 0.0
+    bind digits = 0.0
+    while k < str_len(t) {
+        bind ch = str_slice(t, k, 1.0)
+        if str_find(ok, ch) < 0.0 { return J_NAN() }
+        if str_find("0123456789", ch) >= 0.0 { bind digits = digits + 1.0 }
+        bind k = k + 1.0
+    }
+    if digits < 0.5 { return J_NAN() }
+    return to_number(t)
+}
+
+fn j_tonum(v) {
+    bind t = jt(v)
+    if t == 3.0 { return jp(v) }
+    if t == 0.0 { return J_NAN() }
+    if t == 1.0 { return 0.0 }
+    if t == 2.0 { return jp(v) }
+    if t == 4.0 { return j_num_of_str(jp(v)) }
+    if t == 5.0 && jo_kind(jp(v)) == "arr" {
+        if jarr_len(jp(v)) == 0.0 { return 0.0 }
+        if jarr_len(jp(v)) == 1.0 { bind tail_r = j_tonum(jarr_get(jp(v), 0.0))  return tail_r }
+    }
+    if t == 5.0 && jo_kind(jp(v)) == "date" { return jo_host(jp(v)) }
+    return J_NAN()
+}
+
+fn j_tostr(v) {
+    bind t = jt(v)
+    if t == 4.0 { return jp(v) }
+    if t == 3.0 { return j_numstr(jp(v)) }
+    if t == 0.0 { return "undefined" }
+    if t == 1.0 { return "null" }
+    if t == 2.0 { return sel(jp(v) > 0.5, "true", "false") }
+    if t == 6.0 || t == 7.0 { return "function () { [code] }" }
+    bind id = jp(v)
+    bind kind = jo_kind(id)
+    if kind == "arr" { return j_join(id, ",") }
+    if kind == "obj" {
+        if jo_has(id, "message") && jo_has(id, "name") { bind tail_r = j_tostr(jo_get(id, "name"))  return tail_r + ": " + j_tostr(jo_get(id, "message")) }
+        return "[object Object]"
+    }
+    return jd_host_tostr(id, kind)
+}
+
+fn j_join(id, sep) {
+    bind out = ""
+    bind n = jarr_len(id)
+    bind k = 0.0
+    bind v = 0.0
+    while k < n {
+        if k > 0.0 { bind out = out + sep }
+        bind v = jarr_get(id, k)
+        if !j_is_nullish(v) { bind out = out + j_tostr(v) }
+        bind k = k + 1.0
+    }
+    return out
+}
+
+fn j_truthy(v) {
+    bind t = jt(v)
+    if t < 1.5 { return false }
+    if t == 2.0 { return jp(v) > 0.5 }
+    if t == 3.0 { return jp(v) != 0.0 && !j_isnan(jp(v)) }
+    if t == 4.0 { return jp(v) != "" }
+    return true
+}
+
+fn j_typeof(v) {
+    bind t = jt(v)
+    if t == 0.0 { return "undefined" }
+    if t == 2.0 { return "boolean" }
+    if t == 3.0 { return "number" }
+    if t == 4.0 { return "string" }
+    if t == 6.0 || t == 7.0 { return "function" }
+    return "object"
+}
+
+fn j_strict_eq(a, b) {
+    bind ta = jt(a)
+    if ta != jt(b) { return false }
+    if ta < 1.5 { return true }
+    if ta == 3.0 && (j_isnan(jp(a)) || j_isnan(jp(b))) { return false }
+    if ta == 7.0 { return jp(a) == jp(b) && j_strict_eq(list_get(a, 2.0), list_get(b, 2.0)) }
+    return jp(a) == jp(b)
+}
+
+fn j_loose_eq(a, b) {
+    bind ta = jt(a)
+    bind tb = jt(b)
+    if ta == tb { return j_strict_eq(a, b) }
+    if ta < 1.5 && tb < 1.5 { return true }
+    if ta < 1.5 || tb < 1.5 { return false }
+    if ta == 5.0 && tb == 5.0 { return false }
+    if (ta == 3.0 || ta == 4.0 || ta == 2.0) && (tb == 3.0 || tb == 4.0 || tb == 2.0) { return j_tonum(a) == j_tonum(b) && !j_isnan(j_tonum(a)) }
+    # an object against a primitive: compare as strings
+    return j_tostr(a) == j_tostr(b)
+}
+
+# 32-bit integer view (for the bit operators)
+fn j_int32(n) {
+    if j_isnan(n) || n >= J_BIG() || n <= 0.0 - J_BIG() { return 0.0 }
+    bind t = sel(n < 0.0, 0.0 - floor(0.0 - n), floor(n))
+    bind m = t % 4294967296.0
+    if m < 0.0 { bind m = m + 4294967296.0 }
+    if m >= 2147483648.0 { bind m = m - 4294967296.0 }
+    return m
+}
+fn j_uint32(n) {
+    bind m = j_int32(n)
+    if m < 0.0 { return m + 4294967296.0 }
+    return m
+}
+
+# a bitwise and / or / xor over two 32-bit values, bit by bit
+fn j_bitop(op, a, b) {
+    bind x = j_uint32(a)
+    bind y = j_uint32(b)
+    bind out = 0.0
+    bind bit = 1.0
+    bind k = 0.0
+    bind bx = 0.0
+    bind by = 0.0
+    bind r = 0.0
+    while k < 32.0 {
+        bind bx = floor(x / bit) % 2.0
+        bind by = floor(y / bit) % 2.0
+        if op == "&" { bind r = sel(bx > 0.5 && by > 0.5, 1.0, 0.0) }
+        if op == "|" { bind r = sel(bx > 0.5 || by > 0.5, 1.0, 0.0) }
+        if op == "^" { bind r = sel(bx != by, 1.0, 0.0) }
+        bind out = out + r * bit
+        bind bit = bit * 2.0
+        bind k = k + 1.0
+    }
+    return j_int32(out)
+}
+
+fn j_div(a, b) {
+    if b == 0.0 {
+        if a == 0.0 || j_isnan(a) { return J_NAN() }
+        return sel(a > 0.0, J_BIG(), 0.0 - J_BIG())
+    }
+    return a / b
+}
+
+fn j_mod(a, b) {
+    if b == 0.0 || j_isnan(a) || j_isnan(b) { return J_NAN() }
+    bind r = a - b * sel(a / b < 0.0, 0.0 - floor(0.0 - a / b), floor(a / b))
+    return r
+}
+
+# a binary operator on two values
+fn j_binop(op, a, b) {
+    bind x = 0.0
+    bind y = 0.0
+    if op == "+" {
+        bind ta = jt(a)
+        bind tb = jt(b)
+        if ta == 3.0 && tb == 3.0 { return jv_num(jp(a) + jp(b)) }
+        if ta == 4.0 || tb == 4.0 || ta == 5.0 || tb == 5.0 { return jv_str(j_tostr(a) + j_tostr(b)) }
+        return jv_num(j_tonum(a) + j_tonum(b))
+    }
+    if op == "===" { return jv_bool(j_strict_eq(a, b)) }
+    if op == "!==" { return jv_bool(!j_strict_eq(a, b)) }
+    if op == "==" { return jv_bool(j_loose_eq(a, b)) }
+    if op == "!=" { return jv_bool(!j_loose_eq(a, b)) }
+    if op == "<" || op == ">" || op == "<=" || op == ">=" {
+        if jt(a) == 4.0 && jt(b) == 4.0 {
+            bind c = j_strcmp(jp(a), jp(b))
+            if op == "<" { return jv_bool(c < 0.0) }
+            if op == ">" { return jv_bool(c > 0.0) }
+            if op == "<=" { return jv_bool(c <= 0.0) }
+            return jv_bool(c >= 0.0)
+        }
+        bind x = j_tonum(a)
+        bind y = j_tonum(b)
+        if j_isnan(x) || j_isnan(y) { return jv_bool(false) }
+        if op == "<" { return jv_bool(x < y) }
+        if op == ">" { return jv_bool(x > y) }
+        if op == "<=" { return jv_bool(x <= y) }
+        return jv_bool(x >= y)
+    }
+    if op == "instanceof" { return jv_bool(jd_instanceof(a, b)) }
+    if op == "in" {
+        if jt(b) != 5.0 { return j_throw("TypeError", "'in' needs an object") }
+        bind kind = jo_kind(jp(b))
+        if kind == "arr" {
+            bind x = j_tonum(a)
+            return jv_bool(x >= 0.0 && x < jarr_len(jp(b)))
+        }
+        return jv_bool(jo_has(jp(b), j_tostr(a)) || !j_is_u(j_get(b, j_tostr(a))))
+    }
+    bind x = j_tonum(a)
+    bind y = j_tonum(b)
+    if op == "-" { return jv_num(x - y) }
+    if op == "*" { return jv_num(x * y) }
+    if op == "/" { return jv_num(j_div(x, y)) }
+    if op == "%" { return jv_num(j_mod(x, y)) }
+    if op == "**" { return jv_num(pow(x, y)) }
+    if op == "&" || op == "|" || op == "^" {
+        # the common idioms without the bit loop
+        if op == "|" && y == 0.0 { return jv_num(j_int32(x)) }
+        if op == "|" && x == 0.0 { return jv_num(j_int32(y)) }
+        return jv_num(j_bitop(op, x, y))
+    }
+    if op == "<<" { return jv_num(j_int32(j_int32(x) * pow(2.0, j_uint32(y) % 32.0))) }
+    if op == ">>" { return jv_num(floor(j_int32(x) / pow(2.0, j_uint32(y) % 32.0))) }
+    if op == ">>>" { return jv_num(floor(j_uint32(x) / pow(2.0, j_uint32(y) % 32.0))) }
+    return j_throw("SyntaxError", "operator " + op)
+}
+
+fn j_strcmp(a, b) {
+    if a == b { return 0.0 }
+    bind n = min(str_len(a), str_len(b))
+    bind k = 0.0
+    bind ca = 0.0
+    bind cb = 0.0
+    while k < n {
+        bind ca = jx_ord(str_slice(a, k, 1.0))
+        bind cb = jx_ord(str_slice(b, k, 1.0))
+        if ca != cb { return ca - cb }
+        bind k = k + 1.0
+    }
+    return str_len(a) - str_len(b)
+}
+
+# ── properties ──
+
+fn j_key(v) {
+    if jt(v) == 3.0 { return j_numstr(jp(v)) }
+    return j_tostr(v)
+}
+
+fn j_index_of_key(k) {
+    if k == "" { return 0.0 - 1.0 }
+    bind i = 0.0
+    while i < str_len(k) {
+        if str_find("0123456789", str_slice(k, i, 1.0)) < 0.0 { return 0.0 - 1.0 }
+        bind i = i + 1.0
+    }
+    return to_number(k)
+}
+
+# v[key]
+fn j_get(v, key) {
+    bind t = jt(v)
+    if t < 1.5 { return j_throw("TypeError", "cannot read '" + key + "' of " + j_tostr(v)) }
+    if t == 4.0 {
+        if key == "length" { return jv_num(str_len(jp(v))) }
+        bind i = j_index_of_key(key)
+        if i >= 0.0 {
+            if i < str_len(jp(v)) { return jv_str(str_slice(jp(v), i, 1.0)) }
+            return JV_U()
+        }
+        return jv_native("str." + key, v)
+    }
+    if t == 3.0 { return jv_native("num." + key, v) }
+    if t == 2.0 { return jv_native("bool." + key, v) }
+    if t == 6.0 || t == 7.0 {
+        if key == "call" || key == "apply" || key == "bind" { return jv_native("fn." + key, v) }
+        if t == 6.0 && st_get("jfp:" + num_str(jp(v)), 0.0) > 0.5 {
+            bind po = st_get("jfpo:" + num_str(jp(v)), 0.0)
+            if key == "prototype" { return jv_obj(po) }
+        }
+        if key == "name" { return jv_str("") }
+        if key == "length" { return jv_num(0.0) }
+        if t == 7.0 { return jd_static(jp(v), key) }
+        return JV_U()
+    }
+    bind id = jp(v)
+    bind kind = jo_kind(id)
+    if kind == "arr" {
+        if key == "length" { return jv_num(jarr_len(id)) }
+        bind i = j_index_of_key(key)
+        if i >= 0.0 { return jarr_get(id, i) }
+        # a match result's index / input / groups
+        if jo_has(id, key) { return jo_get(id, key) }
+        return jv_native("arr." + key, v)
+    }
+    if kind == "obj" {
+        if jo_has(id, key) { return jo_get(id, key) }
+        # one level of prototype (objects made by `new F()`)
+        if jo_has(id, "__proto__") {
+            bind pr = jo_get(id, "__proto__")
+            if jt(pr) == 5.0 && jo_has(jp(pr), key) { return jo_get(jp(pr), key) }
+        }
+        if key == "hasOwnProperty" || key == "toString" || key == "valueOf" { return jv_native("obj." + key, v) }
+        return JV_U()
+    }
+    return jd_host_get(id, kind, key, v)
+}
+
+# v[key] = val
+fn j_set(v, key, val) {
+    bind t = jt(v)
+    if t < 1.5 { return j_throw("TypeError", "cannot set '" + key + "' of " + j_tostr(v)) }
+    if t != 5.0 {
+        if t == 6.0 && key == "prototype" && jt(val) == 5.0 {
+            st_set("jfp:" + num_str(jp(v)), 1.0)
+            st_set("jfpo:" + num_str(jp(v)), jp(val))
+        }
+        return val
+    }
+    bind id = jp(v)
+    bind kind = jo_kind(id)
+    if kind == "arr" {
+        if key == "length" {
+            bind n = j_tonum(val)
+            while jarr_len(id) > n && jarr_len(id) > 0.0 { st_ldel("ja:" + num_str(id), jarr_len(id) - 1.0) }
+            return val
+        }
+        bind i = j_index_of_key(key)
+        if i >= 0.0 {
+            if i > jarr_len(id) + 100000.0 { return j_throw("RangeError", "array too large") }
+            jarr_set(id, i, val)
+            return val
+        }
+        jo_put(id, key, val)
+        return val
+    }
+    if kind == "obj" {
+        jo_put(id, key, val)
+        return val
+    }
+    jd_host_set(id, kind, key, val)
+    return val
+}
+
+# ── functions ──
+
+fn j_closure(node, env) {
+    bind id = st_get("jf_n", 0.0)
+    st_set("jf_n", id + 1.0)
+    st_lset("jf_node", id, node)
+    st_lset("jf_env", id, env)
+    st_lset("jf_this", id, sel(xn(node) > 0.5, jenv_this(env), JV_U()))
+    jenv_capture(env)
+    return [6.0, id]
+}
+
+fn jenv_this(env) {
+    bind e = jenv_find(env, "this")
+    if e >= 0.0 { return st_get("jv:" + jkey(e, "this"), 0.0) }
+    return jv_obj(st_get("jd_win", 0.0))
+}
+
+# call a function value with `this` and a Ling list of argument values
+fn j_call(f, thisv, args) {
+    if st_get("jabort", 0.0) > 0.5 { return JV_U() }
+    bind t = jt(f)
+    if t == 7.0 {
+        j_step()
+        return jd_native(jp(f), list_get(f, 2.0), thisv, args)
+    }
+    if t != 6.0 { return j_throw("TypeError", j_tostr(f) + " is not a function") }
+    bind depth = st_get("jdepth", 0.0)
+    if depth >= st_get("jdepth_max", 48.0) { return j_throw("RangeError", "too much recursion") }
+    st_set("jdepth", depth + 1.0)
+    bind fid = jp(f)
+    bind node = st_lget("jf_node", fid)
+    bind env = jenv_new(st_lget("jf_env", fid))
+    if xn(node) > 0.5 { jenv_def(env, "this", st_lget("jf_this", fid)) } else { jenv_def(env, "this", thisv) }
+    # a named function expression can call itself by its name
+    if xs(node) != "" && xk(node) == "func" { jenv_def(env, xs(node), f) }
+    bind p = x1(node)
+    bind k = 0.0
+    bind a = 0.0
+    while p >= 0.0 {
+        bind a = JV_U()
+        if k < len(args) { bind a = list_get(args, k) }
+        if xn(p) > 0.5 {
+            # ...rest: what is left of the arguments
+            bind restv = []
+            bind ri = k
+            while ri < len(args) {
+                bind restv = list_push(restv, list_get(args, ri))
+                bind ri = ri + 1.0
+            }
+            bind a = jarr_from(restv)
+        }
+        if j_is_u(a) && x1(p) >= 0.0 { bind a = j_eval(x1(p), env) }
+        jenv_def(env, xs(p), a)
+        bind p = xl(p)
+        bind k = k + 1.0
+    }
+    jenv_def(env, "arguments", jarr_from(args))
+    bind body = x2(node)
+    j_hoist(x1(body), env)
+    j_exec_list(x1(body), env)
+    bind out = JV_U()
+    bind c = st_get("jc", 0.0)
+    if c == 1.0 {
+        bind out = st_get("jrv", 0.0)
+        st_set("jc", 0.0)
+    } else if c == 2.0 || c == 3.0 {
+        st_set("jc", 0.0)
+    }
+    jenv_free(env)
+    st_set("jdepth", depth)
+    return out
+}
+
+# `new f(args)`
+fn j_construct(f, args) {
+    if jt(f) == 7.0 { return jd_new(jp(f), args) }
+    if jt(f) != 6.0 { return j_throw("TypeError", j_tostr(f) + " is not a constructor") }
+    bind o = jobj_plain()
+    if st_get("jfp:" + num_str(jp(f)), 0.0) > 0.5 { jo_put(jp(o), "__proto__", jv_obj(st_get("jfpo:" + num_str(jp(f)), 0.0))) }
+    bind r = j_call(f, o, args)
+    if jt(r) == 5.0 { return r }
+    return o
+}
+
+# ── statements ──
+
+# function declarations first (callable before their line), var names as undefined
+fn j_hoist(first, env) {
+    bind s = first
+    bind d = 0.0
+    while s >= 0.0 {
+        if xk(s) == "fndecl" { jenv_def(env, xs(s), j_closure(s, env)) }
+        if xk(s) == "var" && xs(s) == "var" {
+            bind d = x1(s)
+            while d >= 0.0 {
+                if st_get("jw:" + jkey(env, xs(d)), 0.0) < 0.5 { jenv_def(env, xs(d), JV_U()) }
+                bind d = xl(d)
+            }
+        }
+        bind s = xl(s)
+    }
+    return 0.0
+}
+
+fn j_exec_list(first, env) {
+    bind s = first
+    while s >= 0.0 {
+        j_exec(s, env)
+        if st_get("jc", 0.0) != 0.0 { return 0.0 }
+        bind s = xl(s)
+    }
+    return 0.0
+}
+
+# a loop body's ending: true when the loop should stop
+fn j_loop_end() {
+    bind c = st_get("jc", 0.0)
+    if c == 2.0 {
+        st_set("jc", 0.0)
+        return true
+    }
+    if c == 3.0 {
+        st_set("jc", 0.0)
+        return false
+    }
+    return c != 0.0
+}
+
+fn j_exec(s, env) {
+    j_step()
+    if st_get("jc", 0.0) != 0.0 { return 0.0 }
+    bind k = xk(s)
+    bind v = 0.0
+    bind d = 0.0
+    if k == "expr" {
+        j_eval(x1(s), env)
+        return 0.0
+    }
+    if k == "var" {
+        bind d = x1(s)
+        while d >= 0.0 {
+            if x1(d) >= 0.0 {
+                bind v = j_eval(x1(d), env)
+                if j_bad() { return 0.0 }
+                jenv_def(env, xs(d), v)
+            } else if st_get("jw:" + jkey(env, xs(d)), 0.0) < 0.5 || xs(s) != "var" {
+                jenv_def(env, xs(d), JV_U())
+            }
+            bind d = xl(d)
+        }
+        return 0.0
+    }
+    if k == "if" {
+        bind v = j_eval(x1(s), env)
+        if j_bad() { return 0.0 }
+        if j_truthy(v) { j_exec(x2(s), env) } else if x3(s) >= 0.0 { j_exec(x3(s), env) }
+        return 0.0
+    }
+    if k == "blk" {
+        j_hoist_fns(x1(s), env)
+        j_exec_list(x1(s), env)
+        return 0.0
+    }
+    if k == "ret" {
+        bind v = JV_U()
+        if x1(s) >= 0.0 { bind v = j_eval(x1(s), env) }
+        if j_bad() { return 0.0 }
+        st_set("jrv", v)
+        st_set("jc", 1.0)
+        return 0.0
+    }
+    if k == "while" {
+        while st_get("jc", 0.0) == 0.0 && j_truthy(j_eval(x1(s), env)) && st_get("jc", 0.0) == 0.0 {
+            j_exec(x2(s), env)
+            if j_loop_end() { return 0.0 }
+        }
+        return 0.0
+    }
+    if k == "do" {
+        bind go = true
+        while go {
+            j_exec(x1(s), env)
+            if j_loop_end() { return 0.0 }
+            bind go = j_truthy(j_eval(x2(s), env)) && st_get("jc", 0.0) == 0.0
+        }
+        return 0.0
+    }
+    if k == "for" {
+        if x1(s) >= 0.0 { j_exec(x1(s), env) }
+        bind go = true
+        while go && st_get("jc", 0.0) == 0.0 {
+            if x2(s) >= 0.0 { bind go = j_truthy(j_eval(x2(s), env)) && st_get("jc", 0.0) == 0.0 }
+            if go {
+                j_exec(x4(s), env)
+                if j_loop_end() { return 0.0 }
+                if x3(s) >= 0.0 { j_eval(x3(s), env) }
+            }
+        }
+        return 0.0
+    }
+    if k == "forof" || k == "forin" {
+        bind coll = j_eval(x1(s), env)
+        if j_bad() { return 0.0 }
+        bind items = j_iter_items(coll, k == "forin")
+        if j_bad() { return 0.0 }
+        bind i = 0.0
+        while i < len(items) {
+            jenv_def(env, xs(s), list_get(items, i))
+            j_exec(x2(s), env)
+            if j_loop_end() { return 0.0 }
+            bind i = i + 1.0
+        }
+        return 0.0
+    }
+    if k == "brk" {
+        st_set("jc", 2.0)
+        return 0.0
+    }
+    if k == "cont" {
+        st_set("jc", 3.0)
+        return 0.0
+    }
+    if k == "throw" {
+        bind v = j_eval(x1(s), env)
+        if j_bad() { return 0.0 }
+        st_set("jrv", v)
+        st_set("jc", 4.0)
+        return 0.0
+    }
+    if k == "try" {
+        j_exec(x1(s), env)
+        if st_get("jc", 0.0) == 4.0 && x2(s) >= 0.0 && st_get("jabort", 0.0) < 0.5 {
+            bind v = st_get("jrv", 0.0)
+            st_set("jc", 0.0)
+            if xs(s) != "" { jenv_def(env, xs(s), v) }
+            j_exec(x2(s), env)
+        }
+        if x3(s) >= 0.0 && st_get("jabort", 0.0) < 0.5 {
+            bind sc = st_get("jc", 0.0)
+            bind sv = st_get("jrv", 0.0)
+            st_set("jc", 0.0)
+            j_exec(x3(s), env)
+            if st_get("jc", 0.0) == 0.0 {
+                st_set("jc", sc)
+                st_set("jrv", sv)
+            }
+        }
+        return 0.0
+    }
+    if k == "switch" {
+        bind v = j_eval(x1(s), env)
+        if j_bad() { return 0.0 }
+        bind c = x2(s)
+        bind hit = 0.0 - 1.0
+        bind dflt = 0.0 - 1.0
+        while c >= 0.0 && hit < 0.0 {
+            if xn(c) > 0.5 {
+                bind dflt = c
+            } else {
+                if j_strict_eq(v, j_eval(x1(c), env)) { bind hit = c }
+                if j_bad() { return 0.0 }
+            }
+            bind c = xl(c)
+        }
+        if hit < 0.0 { bind hit = dflt }
+        bind c = hit
+        while c >= 0.0 {
+            j_exec_list(x2(c), env)
+            if st_get("jc", 0.0) == 2.0 {
+                st_set("jc", 0.0)
+                return 0.0
+            }
+            if st_get("jc", 0.0) != 0.0 { return 0.0 }
+            bind c = xl(c)
+        }
+        return 0.0
+    }
+    # fndecl (hoisted), empty
+    return 0.0
+}
+
+# function declarations inside a block
+fn j_hoist_fns(first, env) {
+    bind s = first
+    while s >= 0.0 {
+        if xk(s) == "fndecl" { jenv_def(env, xs(s), j_closure(s, env)) }
+        bind s = xl(s)
+    }
+    return 0.0
+}
+
+# what for-of walks (values) / for-in walks (keys)
+fn j_iter_items(coll, keys) {
+    bind t = jt(coll)
+    bind out = []
+    bind k = 0.0
+    if t == 4.0 {
+        while k < str_len(jp(coll)) {
+            bind out = list_push(out, sel(keys, jv_str(num_str(k)), jv_str(str_slice(jp(coll), k, 1.0))))
+            bind k = k + 1.0
+        }
+        return out
+    }
+    if t != 5.0 {
+        if t < 1.5 && keys { return out }
+        j_throw("TypeError", j_tostr(coll) + " is not iterable")
+        return out
+    }
+    bind id = jp(coll)
+    bind kind = jo_kind(id)
+    if (kind == "map" || kind == "set") && !keys {
+        # a Map gives [key, value] pairs, a Set its values
+        bind es = jd_map_entries(id)
+        while k < len(es) {
+            if kind == "map" {
+                bind out = list_push(out, jarr_from([list_get(list_get(es, k), 0.0), list_get(list_get(es, k), 1.0)]))
+            } else {
+                bind out = list_push(out, list_get(list_get(es, k), 1.0))
+            }
+            bind k = k + 1.0
+        }
+        return out
+    }
+    if kind == "arr" {
+        bind n = jarr_len(id)
+        while k < n {
+            bind out = list_push(out, sel(keys, jv_str(num_str(k)), jarr_get(id, k)))
+            bind k = k + 1.0
+        }
+        return out
+    }
+    if kind == "obj" {
+        bind ks = jo_keys(id)
+        while k < len(ks) {
+            if keys { bind out = list_push(out, jv_str(list_get(ks, k))) } else { bind out = list_push(out, jo_get(id, list_get(ks, k))) }
+            bind k = k + 1.0
+        }
+        if !keys { return j_throw_list("object is not iterable") }
+        return out
+    }
+    return jd_host_items(id, kind, keys)
+}
+
+# { ...src }: copy src's own properties (or an array's items) into object o
+fn j_spread_into(o, src) {
+    if jt(src) == 4.0 || (jt(src) == 5.0 && jo_kind(jp(src)) == "arr") {
+        bind items = j_iter_items(src, false)
+        bind k = 0.0
+        while k < len(items) {
+            jo_put(jp(o), num_str(k), list_get(items, k))
+            bind k = k + 1.0
+        }
+        return 0.0
+    }
+    if jt(src) != 5.0 { return 0.0 }
+    bind ks = jo_keys(jp(src))
+    bind k = 0.0
+    while k < len(ks) {
+        if list_get(ks, k) != "__proto__" { jo_put(jp(o), list_get(ks, k), jo_get(jp(src), list_get(ks, k))) }
+        bind k = k + 1.0
+    }
+    return 0.0
+}
+
+fn j_throw_list(msg) {
+    j_throw("TypeError", msg)
+    return []
+}
+
+# ── expressions ──
+
+fn j_args(first, env) {
+    bind out = []
+    bind a = first
+    bind items = []
+    bind k = 0.0
+    while a >= 0.0 {
+        if xk(a) == "spread" {
+            bind items = j_iter_items(j_eval(x1(a), env), false)
+            if j_bad() { return out }
+            bind k = 0.0
+            while k < len(items) {
+                bind out = list_push(out, list_get(items, k))
+                bind k = k + 1.0
+            }
+        } else {
+            bind out = list_push(out, j_eval(a, env))
+        }
+        if j_bad() { return out }
+        bind a = xl(a)
+    }
+    return out
+}
+
+# store `v` where node `target` (id / mem / idx) points
+fn j_assign_to(target, v, env) {
+    bind k = xk(target)
+    if k == "id" {
+        jenv_set(env, xs(target), v)
+        return v
+    }
+    bind o = j_eval(x1(target), env)
+    if j_bad() { return v }
+    if k == "mem" { return j_set(o, xs(target), v) }
+    bind key = j_eval(x2(target), env)
+    if j_bad() { return v }
+    return j_set(o, j_key(key), v)
+}
+
+fn j_eval(e, env) {
+    if e < 0.0 { return JV_U() }
+    if st_get("jc", 0.0) != 0.0 { return JV_U() }
+    bind k = xk(e)
+    if k == "num" { return jv_num(xn(e)) }
+    if k == "str" { return jv_str(xs(e)) }
+    if k == "id" {
+        if xs(e) == "undefined" { return JV_U() }
+        return jenv_get(env, xs(e))
+    }
+    if k == "bool" { return jv_bool(xn(e) > 0.5) }
+    if k == "null" { return JV_NULL() }
+    if k == "undef" { return JV_U() }
+    if k == "this" { return jenv_this(env) }
+    bind a = 0.0
+    bind b = 0.0
+    bind o = 0.0
+    bind op = xs(e)
+    if k == "bin" {
+        bind a = j_eval(x1(e), env)
+        bind b = j_eval(x2(e), env)
+        if j_bad() { return JV_U() }
+        return j_binop(op, a, b)
+    }
+    if k == "log" {
+        bind a = j_eval(x1(e), env)
+        if j_bad() { return JV_U() }
+        if op == "&&" {
+            if !j_truthy(a) { return a }
+            bind tail_r = j_eval(x2(e), env)  return tail_r
+        }
+        if op == "||" {
+            if j_truthy(a) { return a }
+            bind tail_r = j_eval(x2(e), env)  return tail_r
+        }
+        if !j_is_nullish(a) { return a }
+        bind tail_r = j_eval(x2(e), env)  return tail_r
+    }
+    if k == "mem" {
+        bind o = j_eval(x1(e), env)
+        if j_bad() { return JV_U() }
+        if xn(e) > 0.5 && j_is_nullish(o) { return JV_U() }
+        return j_get(o, op)
+    }
+    if k == "idx" {
+        bind o = j_eval(x1(e), env)
+        bind b = j_eval(x2(e), env)
+        if j_bad() { return JV_U() }
+        if xn(e) > 0.5 && j_is_nullish(o) { return JV_U() }
+        return j_get(o, j_key(b))
+    }
+    if k == "call" {
+        bind callee = x1(e)
+        bind ck = xk(callee)
+        bind thisv = JV_U()
+        bind f = JV_U()
+        if ck == "mem" || ck == "idx" {
+            bind thisv = j_eval(x1(callee), env)
+            if j_bad() { return JV_U() }
+            if xn(callee) > 0.5 && j_is_nullish(thisv) { return JV_U() }
+            if ck == "mem" { bind f = j_get(thisv, xs(callee)) } else { bind f = j_get(thisv, j_key(j_eval(x2(callee), env))) }
+        } else {
+            bind f = j_eval(callee, env)
+        }
+        if j_bad() { return JV_U() }
+        if xn(e) > 0.5 && j_is_nullish(f) { return JV_U() }
+        bind args = j_args(x2(e), env)
+        if j_bad() { return JV_U() }
+        return j_call(f, thisv, args)
+    }
+    if k == "asg" {
+        bind target = x1(e)
+        if op == "=" {
+            bind b = j_eval(x2(e), env)
+            if j_bad() { return JV_U() }
+            return j_assign_to(target, b, env)
+        }
+        bind a = j_eval(target, env)
+        if j_bad() { return JV_U() }
+        if op == "&&=" || op == "||=" || op == "??=" {
+            if op == "&&=" && !j_truthy(a) { return a }
+            if op == "||=" && j_truthy(a) { return a }
+            if op == "??=" && !j_is_nullish(a) { return a }
+            bind b = j_eval(x2(e), env)
+            if j_bad() { return JV_U() }
+            return j_assign_to(target, b, env)
+        }
+        bind b = j_eval(x2(e), env)
+        if j_bad() { return JV_U() }
+        bind r = j_binop(str_slice(op, 0.0, str_len(op) - 1.0), a, b)
+        if j_bad() { return JV_U() }
+        return j_assign_to(target, r, env)
+    }
+    if k == "upd" {
+        bind a = j_eval(x1(e), env)
+        if j_bad() { return JV_U() }
+        bind n = j_tonum(a)
+        bind nv = jv_num(sel(op == "++", n + 1.0, n - 1.0))
+        j_assign_to(x1(e), nv, env)
+        if xn(e) > 0.5 { return nv }
+        return jv_num(n)
+    }
+    if k == "un" {
+        if op == "typeof" && xk(x1(e)) == "id" && xs(x1(e)) != "undefined" {
+            if jenv_find(env, xs(x1(e))) < 0.0 {
+                bind g = jd_global(xs(x1(e)))
+                if st_get("jd_found", 0.0) < 0.5 { return jv_str("undefined") }
+                return jv_str(j_typeof(g))
+            }
+        }
+        if op == "delete" {
+            bind t = x1(e)
+            if xk(t) == "mem" || xk(t) == "idx" {
+                bind o = j_eval(x1(t), env)
+                if j_bad() { return JV_U() }
+                bind key = xs(t)
+                if xk(t) == "idx" { bind key = j_key(j_eval(x2(t), env)) }
+                if jt(o) == 5.0 && jo_kind(jp(o)) == "obj" { jo_del(jp(o), key) }
+            }
+            return jv_bool(true)
+        }
+        bind a = j_eval(x1(e), env)
+        if j_bad() { return JV_U() }
+        if op == "!" { return jv_bool(!j_truthy(a)) }
+        if op == "-" { return jv_num(0.0 - j_tonum(a)) }
+        if op == "+" { return jv_num(j_tonum(a)) }
+        if op == "~" { return jv_num(0.0 - j_int32(j_tonum(a)) - 1.0) }
+        if op == "typeof" { return jv_str(j_typeof(a)) }
+        return JV_U()
+    }
+    if k == "cond" {
+        bind a = j_eval(x1(e), env)
+        if j_bad() { return JV_U() }
+        if j_truthy(a) { bind tail_r = j_eval(x2(e), env)  return tail_r }
+        bind tail_r = j_eval(x3(e), env)  return tail_r
+    }
+    if k == "func" || k == "fndecl" { return j_closure(e, env) }
+    if k == "arr" {
+        bind vals = j_args(x1(e), env)
+        if j_bad() { return JV_U() }
+        return jarr_from(vals)
+    }
+    if k == "obj" {
+        bind o = jobj_plain()
+        bind p = x1(e)
+        bind key = ""
+        while p >= 0.0 {
+            bind key = xs(p)
+            if xn(p) > 1.5 {
+                j_spread_into(o, j_eval(x1(p), env))
+            } else {
+                if x2(p) >= 0.0 { bind key = j_key(j_eval(x2(p), env)) }
+                jo_put(jp(o), key, j_eval(x1(p), env))
+            }
+            if j_bad() { return JV_U() }
+            bind p = xl(p)
+        }
+        return o
+    }
+    if k == "new" {
+        bind f = j_eval(x1(e), env)
+        if j_bad() { return JV_U() }
+        bind args = j_args(x2(e), env)
+        if j_bad() { return JV_U() }
+        return j_construct(f, args)
+    }
+    if k == "seq" {
+        j_eval(x1(e), env)
+        bind tail_r = j_eval(x2(e), env)  return tail_r
+    }
+    return j_throw("SyntaxError", "cannot evaluate " + k)
+}
+
+# ── running ──
+
+# run `body` (a parsed program) in the global scope with a step budget; true when it finished
+fn j_run_program(body, budget) {
+    st_set("jc", 0.0)
+    st_set("jabort", 0.0)
+    st_set("jsteps", 0.0)
+    st_set("jbudget", budget)
+    st_set("jt_start", p_now())
+    st_set("jtime_limit", j_time_limit(budget))
+    st_set("jdepth", 0.0)
+    j_hoist(x1(body), 0.0)
+    j_exec_list(x1(body), 0.0)
+    return j_finish()
+}
+
+# call a page function from outside (a handler, a timer) on a step budget; true when it finished
+fn j_run_call(f, thisv, args, budget) {
+    st_set("jc", 0.0)
+    st_set("jabort", 0.0)
+    st_set("jsteps", 0.0)
+    st_set("jbudget", budget)
+    st_set("jt_start", p_now())
+    st_set("jtime_limit", j_time_limit(budget))
+    st_set("jdepth", 0.0)
+    bind r = j_call(f, thisv, args)
+    st_set("j_last", r)
+    return j_finish()
+}
+
+fn j_finish() {
+    bind c = st_get("jc", 0.0)
+    st_set("jc", 0.0)
+    if c == 4.0 {
+        bind why = sel(st_get("jabort", 0.0) > 0.5, st_get("jabort_why", ""), "uncaught " + j_tostr(st_get("jrv", JV_U())))
+        jd_log("error: " + why)
+        st_set("js_error", why)
+        st_set("jabort", 0.0)
+        return false
+    }
+    return true
+}

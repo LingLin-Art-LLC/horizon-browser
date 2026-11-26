@@ -1,0 +1,97 @@
+{
+ "open_channel": "300000000000000002",
+ "upload_url": "http://10.0.2.2:8765/upload",
+ "upload_dir": "media/disk1/dcfx",
+ "d": {
+  "user": {"id": "100000000000000001", "username": "ling", "global_name": "Ling", "avatar": null},
+  "session_id": "fixture",
+  "users": [
+   {"id": "100000000000000002", "username": "ana", "global_name": "Ana", "avatar": null},
+   {"id": "100000000000000003", "username": "bo", "global_name": "Bo", "avatar": null},
+   {"id": "100000000000000004", "username": "cy", "global_name": "Cy", "avatar": null},
+   {"id": "100000000000000005", "username": "dee", "global_name": "Dee", "avatar": null}
+  ],
+  "merged_presences": {
+   "friends": [
+    {"user_id": "100000000000000002", "status": "online"},
+    {"user_id": "100000000000000003", "status": "idle"},
+    {"user_id": "100000000000000004", "status": "dnd"}
+   ],
+   "guilds": []
+  },
+  "guilds": [
+   {
+    "id": "200000000000000001",
+    "name": "Ling Country",
+    "icon": null,
+    "roles": [{"id": "600000000000000001", "name": "Musicians"}],
+    "emojis": [{"id": "700000000000000001", "name": "lingheart", "animated": false}],
+    "channels": [
+     {"id": "300000000000000001", "type": 4, "name": "Text", "position": 0},
+     {"id": "300000000000000002", "type": 0, "name": "general", "position": 0, "parent_id": "300000000000000001", "topic": "Sounds, pictures, files"},
+     {"id": "300000000000000003", "type": 0, "name": "horizon", "position": 1, "parent_id": "300000000000000001"},
+     {"id": "300000000000000004", "type": 4, "name": "Voice", "position": 1},
+     {"id": "300000000000000005", "type": 2, "name": "Lounge", "position": 0, "parent_id": "300000000000000004"}
+    ]
+   }
+  ],
+  "private_channels": [
+   {"id": "400000000000000001", "type": 1, "last_message_id": "500000000000000019", "recipient_ids": ["100000000000000002"]},
+   {"id": "400000000000000003", "type": 1, "last_message_id": "500000000000000018", "recipient_ids": ["100000000000000004"]},
+   {"id": "400000000000000004", "type": 1, "last_message_id": "500000000000000017", "recipient_ids": ["100000000000000005"]},
+   {"id": "400000000000000002", "type": 3, "name": "", "last_message_id": "500000000000000001", "recipient_ids": ["100000000000000002", "100000000000000003"]}
+  ]
+ },
+ "events": [
+  {"t": "PRESENCE_UPDATE", "d": {"user": {"id": "100000000000000005"}, "status": "offline"}},
+  {"t": "GUILD_MEMBER_LIST_UPDATE", "d": {"guild_id": "200000000000000001", "id": "everyone", "member_count": 5, "online_count": 4,
+   "groups": [{"id": "600000000000000001", "count": 1}, {"id": "online", "count": 3}, {"id": "offline", "count": 1}],
+   "ops": [{"op": "SYNC", "range": [0, 99], "items": [
+    {"group": {"id": "600000000000000001", "count": 1}},
+    {"member": {"user": {"id": "100000000000000004", "username": "cy", "global_name": "Cy", "avatar": null}, "nick": "Cy (keys)", "presence": {"status": "dnd"}}},
+    {"group": {"id": "online", "count": 3}},
+    {"member": {"user": {"id": "100000000000000001", "username": "ling", "global_name": "Ling", "avatar": null}, "nick": null, "presence": {"status": "online"}}},
+    {"member": {"user": {"id": "100000000000000002", "username": "ana", "global_name": "Ana", "avatar": null}, "nick": null, "presence": {"status": "online"}}},
+    {"member": {"user": {"id": "100000000000000003", "username": "bo", "global_name": "Bo", "avatar": null}, "nick": null, "presence": {"status": "idle"}}},
+    {"group": {"id": "offline", "count": 1}},
+    {"member": {"user": {"id": "100000000000000005", "username": "dee", "global_name": "Dee", "avatar": null}, "nick": null, "presence": {"status": "offline"}}}
+   ]}]}}
+ ],
+ "later": [
+  {"after": 8, "t": "MESSAGE_CREATE", "d": {"id": "500000000000000030", "channel_id": "400000000000000001", "author": {"id": "100000000000000002", "username": "ana", "global_name": "Ana", "avatar": null},
+   "content": "are you there? 👀", "timestamp": "2026-11-10T11:00:00.000000+00:00", "attachments": [], "embeds": [], "mentions": [], "type": 0}},
+  {"after": 12, "t": "MESSAGE_CREATE", "d": {"id": "500000000000000031", "channel_id": "300000000000000003", "guild_id": "200000000000000001", "author": {"id": "100000000000000003", "username": "bo", "global_name": "Bo", "avatar": null},
+   "content": "no ping here", "timestamp": "2026-11-10T11:00:05.000000+00:00", "attachments": [], "embeds": [], "mentions": [], "type": 0}},
+  {"after": 16, "t": "MESSAGE_CREATE", "d": {"id": "500000000000000032", "channel_id": "300000000000000003", "guild_id": "200000000000000001", "author": {"id": "100000000000000003", "username": "bo", "global_name": "Bo", "avatar": null},
+   "content": "<@100000000000000001> look", "timestamp": "2026-11-10T11:00:10.000000+00:00", "attachments": [], "embeds": [], "mentions": [{"id": "100000000000000001", "username": "ling"}], "type": 0}}
+ ],
+ "messages": {
+  "300000000000000002": [
+   {"id": "500000000000000016", "channel_id": "300000000000000002", "author": {"id": "100000000000000002", "username": "ana", "global_name": "Ana", "avatar": null},
+    "content": "Morning everyone 👋😄 the new mix is up 🎵", "timestamp": "2026-11-10T10:30:00.000000+00:00", "attachments": [], "embeds": [], "type": 0},
+   {"id": "500000000000000015", "channel_id": "300000000000000002", "author": {"id": "100000000000000003", "username": "bo", "global_name": "Bo", "avatar": null},
+    "content": "🎉🎉🔥", "timestamp": "2026-11-10T10:20:00.000000+00:00", "attachments": [], "embeds": [], "type": 0},
+   {"id": "500000000000000014", "channel_id": "300000000000000002", "author": {"id": "100000000000000004", "username": "cy", "global_name": "Cy", "avatar": null},
+    "content": "", "timestamp": "2026-11-10T10:10:00.000000+00:00", "flags": 8192, "embeds": [], "type": 0,
+    "attachments": [{"id": "1", "filename": "voice-message.ogg", "size": 9120, "content_type": "audio/ogg", "duration_secs": 3.0, "waveform": "AAAA",
+     "url": "http://10.0.2.2:8765/voice-message.ogg", "proxy_url": "http://10.0.2.2:8765/voice-message.ogg"}]},
+   {"id": "500000000000000013", "channel_id": "300000000000000002", "author": {"id": "100000000000000005", "username": "dee", "global_name": "Dee", "avatar": null},
+    "content": "Vorbis loop ❤️ and the notes", "timestamp": "2026-11-10T10:00:00.000000+00:00", "embeds": [], "type": 0,
+    "attachments": [
+     {"id": "2", "filename": "loop.ogg", "size": 30411, "content_type": "audio/ogg", "url": "http://10.0.2.2:8765/loop.ogg", "proxy_url": "http://10.0.2.2:8765/loop.ogg"},
+     {"id": "3", "filename": "notes.pdf", "size": 48213, "content_type": "application/pdf", "url": "http://10.0.2.2:8765/notes.pdf", "proxy_url": "http://10.0.2.2:8765/notes.pdf"}]},
+   {"id": "500000000000000012", "channel_id": "300000000000000002", "author": {"id": "100000000000000002", "username": "ana", "global_name": "Ana", "avatar": null},
+    "content": "Here is the demo <:lingheart:700000000000000001> 👍🏽", "timestamp": "2026-11-10T09:50:00.000000+00:00", "embeds": [], "type": 0,
+    "attachments": [{"id": "4", "filename": "demo.mp3", "size": 64512, "content_type": "audio/mpeg", "url": "http://10.0.2.2:8765/demo.mp3", "proxy_url": "http://10.0.2.2:8765/demo.mp3"}]},
+   {"id": "500000000000000011", "channel_id": "300000000000000002", "author": {"id": "100000000000000001", "username": "ling", "global_name": "Ling", "avatar": null},
+    "content": "my take, and the bass line", "timestamp": "2026-11-10T09:40:00.000000+00:00", "embeds": [], "type": 0,
+    "attachments": [
+     {"id": "5", "filename": "take.wav", "size": 288044, "content_type": "audio/x-wav", "url": "media/disk1/dcfx/take.wav", "proxy_url": "media/disk1/dcfx/take.wav"},
+     {"id": "6", "filename": "bass.m4a", "size": 50000, "content_type": "audio/mp4", "url": "media/disk1/dcfx/bass.m4a", "proxy_url": "media/disk1/dcfx/bass.m4a"}]}
+  ],
+  "400000000000000001": [
+   {"id": "500000000000000019", "channel_id": "400000000000000001", "author": {"id": "100000000000000002", "username": "ana", "global_name": "Ana", "avatar": null},
+    "content": "see you in Lounge 😊", "timestamp": "2026-11-10T10:00:00.000000+00:00", "attachments": [], "embeds": [], "type": 0}
+  ]
+ }
+}

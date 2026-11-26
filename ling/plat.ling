@@ -1,0 +1,317 @@
+# Horizon on the PC: the interpreter's own window, its editable text field and
+# its HTTP client (ling-net, which follows redirects by itself). Needs a `ling`
+# built with the web feature (cargo build --release --features web); without it
+# there is no http_get and every page reads as "no response".
+# Cookies: the runtime's first-party jar (cookie_jar_*: no third-party cookies, no known trackers),
+# kept in memory and sealed into the keychain when one is unlocked (keychain.ling). No Referer is sent.
+
+fn p_is_os() { return false }
+fn p_text_set(v) { text_set(v) }
+fn p_text_poll() { return text_poll() }
+fn p_arg(name, d) { return cli_arg(name, d) }
+fn p_header(name) { return http_last_header(name) }
+fn p_now() { return time_now() }
+# (the OS build presents the frame during long CPU phases; the PC has its own event loop)
+fn p_busy() { return 0.0 }
+fn p_quit() { close_window() }
+fn p_bookmarks_path() { return "horizon_bookmarks.txt" }
+# where this device is ("lat,lon[,accuracy m]"), for a page the person allowed to ask; the PC
+# interpreter has no location source, so "" (the page hears "position unavailable")
+fn p_location() { return "" }
+
+# cookies: the runtime's jar; the page in the address bar is the only site that gets any
+fn p_cookie_site(u) {
+    cookie_jar_site(u)
+    return 0.0
+}
+fn p_cookies_clear() {
+    cookie_jar_clear()
+    return 0.0
+}
+fn p_cookies_on() { return cookie_jar_on() }
+fn p_cookies_toggle() {
+    cookie_jar_on(!cookie_jar_on())
+    return 0.0
+}
+fn p_cookie_note() {
+    if !cookie_jar_on() { return "cookies off" }
+    return "first-party cookies only (" + num_str(cookie_jar_count()) + sel(kc_on(), " kept in your keychain)", " this session)")
+}
+# a page's own cookies, for its scripts (document.cookie: never the HttpOnly ones)
+fn p_cookie_get(u) { return cookie_jar_get(u) }
+fn p_cookie_set(u, line) { return cookie_jar_set(u, line) }
+
+# the browser's profile folder (the keychain): %APPDATA%/Horizon, else ~/.horizon; --profile DIR
+fn p_profile_dir() {
+    bind d = p_arg("profile", "")
+    if d == "" {
+        bind a = env_get("APPDATA")
+        if a != "" {
+            bind d = str_replace(a, "\\", "/") + "/Horizon"
+        } else {
+            bind hm = env_get("HOME")
+            bind d = sel(hm == "", ".horizon", hm + "/.horizon")
+        }
+    }
+    if !file_exists(d) { make_dir(d) }
+    return d
+}
+
+# a page navigation: one hop at a time (fetch() walks the redirects, so each hop's site is the
+# first party for its cookies), with the headers a browser sends for a page
+fn NAV_HEADERS() { return "Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8\nAccept-Language: en-US,en;q=0.9\nUpgrade-Insecure-Requests: 1" }
+fn p_nav_get(u) {
+    st_set("p_post", 0.0)
+    return http_fetch("GET", u, NAV_HEADERS(), "", false)
+}
+fn p_nav_post(u, body) {
+    st_set("p_post", 0.0)
+    return http_fetch("POST", u, NAV_HEADERS() + "\nContent-Type: application/x-www-form-urlencoded\nOrigin: " + url_origin(u), body, false)
+}
+fn url_origin(u) {
+    bind s = str_find(u, "://")
+    if s < 0.0 { return "null" }
+    bind rest = str_slice(u, s + 3.0, str_len(u) - s - 3.0)
+    bind sl = str_find(rest, "/")
+    if sl >= 0.0 { bind rest = str_slice(rest, 0.0, sl) }
+    return str_slice(u, 0.0, s + 3.0) + rest
+}
+
+fn p_http_get(u) {
+    st_set("p_post", 0.0)
+    return http_get(u)
+}
+
+# a form POST: ling-net's background job, waited for (a browser blocks on a submit anyway), 20 s at most
+fn p_http_post(u, body) {
+    bind id = http_post_async(u, body, "application/x-www-form-urlencoded")
+    bind t0 = time_now()
+    bind out = ""
+    while out == "" && time_now() - t0 < 20.0 {
+        bind out = http_job_poll(id)
+    }
+    st_set("p_post", 1.0)
+    st_set("p_post_status", sel(out == "" || str_starts_with(out, "ERROR:"), 0.0, 200.0))
+    if str_starts_with(out, "ERROR:") { return "" }
+    return out
+}
+
+fn p_http_status() {
+    if st_get("p_post", 0.0) > 0.5 { return st_get("p_post_status", 0.0) }
+    return http_get_status()
+}
+
+# <video>: the runtime's H.264 / AAC player (ling's video_* builtins)
+fn p_video_open(u) { return video_open(u) }
+fn p_video_state(v) { return video_state(v) }
+fn p_video_error(v) { return video_error(v) }
+fn p_video_frame(v) { return video_frame(v) }
+fn p_video_width(v) { return video_width(v) }
+fn p_video_height(v) { return video_height(v) }
+fn p_video_duration(v) { return video_duration(v) }
+fn p_video_time(v) { return video_time(v) }
+fn p_video_playing(v) { return video_playing(v) }
+fn p_video_play(v) { return video_play(v) }
+fn p_video_pause(v) { return video_pause(v) }
+fn p_video_seek(v, t) { return video_seek(v, t) }
+fn p_video_close(v) { return video_close(v) }
+fn p_video_note(v) { return "" }
+# streaming state (LingOS streams; here the video is a local file: nothing to wait for)
+fn p_video_buffered(v) { return 0.0 }
+fn p_video_buffering(v) { return 0.0 }
+fn p_video_quality(v) { return "" }
+# YouTube: yt-dlp fetches an H.264 copy into the temp folder first (app.ling's yt_play)
+fn p_yt_direct() { return false }
+fn p_yt_poster(id) { return "https://i.ytimg.com/vi/" + id + "/maxresdefault.jpg" }
+fn p_yt_note() { return "Videos play in Horizon's own player (yt-dlp fetches an H.264 copy into the temp folder)." }
+# YouTube downloads by the platform itself (LingOS); here yt-dlp saves into Downloads instead (select.ling's yt_save)
+fn p_yt_save_ok() { return false }
+fn p_yt_save(url, path, kind) { return 0.0 - 1.0 }
+fn p_yt_save_state(j) { return 0.0 - 1.0 }
+fn p_yt_save_progress(j) { return 0.0 }
+fn p_yt_save_note(j) { return "" }
+fn p_yt_save_cancel(j) { return 0.0 }
+# YouTube sign-in with a cookies.txt is LingOS's (here yt-dlp would take --cookies itself)
+fn p_yt_auth_ok() { return false }
+fn p_yt_login(path) { return "err:signing in to YouTube is in the LingOS build" }
+fn p_yt_logout() { return false }
+fn p_yt_auth_status() { return "" }
+fn p_save_as(title, ext, name, dir) { return "" }
+fn p_home_dir() { return "" }
+
+# several addresses (a page's stylesheets). The runtime's http_get_all fetches them in
+# parallel; until every ling build has it they come one after another.
+fn p_http_get_all(urls) {
+    bind out = []
+    bind k = 0.0
+    bind body = ""
+    while k < len(urls) {
+        bind body = p_http_get(list_get(urls, k))
+        if p_http_status() >= 400.0 { bind body = "" }
+        bind out = list_push(out, body)
+        bind k = k + 1.0
+    }
+    return out
+}
+
+fn p_video_volume(v, x) { return video_volume(v, x) }
+
+# saving files: the Downloads folder, and a download off the main thread (file_fetch / file_job)
+fn p_downloads_dir() {
+    bind home = env_get("USERPROFILE")
+    if home == "" { bind home = env_get("HOME") }
+    if home == "" { return "." }
+    bind dir = str_replace(home, "\\", "/") + "/Downloads"
+    if !file_exists(dir) { make_dir(dir) }
+    return dir
+}
+fn p_file_fetch(u, path) { return file_fetch(u, path) }
+fn p_file_job(j) { return file_job(j) }
+# helper programs off the main thread (yt-dlp for YouTube): an id, then -2 while it runs, else its exit code
+fn p_proc_start(cmd, argv, log) { return proc_start(cmd, argv, log) }
+fn p_proc_poll(j) { return proc_poll(j) }
+fn p_proc_kill(j) { return proc_kill(j) }
+# the vault on a PC lives in the keychain (keychain.ling): unlocked once when Horizon opens, so a
+# fill needs no password (p_vault_session). --vault-test PW gives an in-memory one with that
+# password instead (for testing the prompts; nothing is written anywhere)
+fn p_vault_status() {
+    if kc_on() { return "ready" }
+    return sel(st_get("vault_test_pw", "") == "", "unsupported", "ready")
+}
+fn p_vault_session() { return kc_on() }
+fn p_vault_words() { return "sealed in your Horizon keychain" }
+fn p_vault_open(pw) {
+    if kc_on() { return "ok:" + kc_vault_text() }
+    if pw != st_get("vault_test_pw", "") { return "err:wrong password" }
+    return "ok:" + st_get("vault_mem", "")
+}
+fn p_vault_save(pw, text) {
+    if kc_on() { return kc_vault_set(text) }
+    if pw != st_get("vault_test_pw", "") { return false }
+    st_set("vault_mem", text)
+    return true
+}
+fn p_vault_error() { return sel(kc_on(), "could not write the keychain", "wrong password") }
+fn p_totp(secret) { return "" }
+fn p_os_user() {
+    bind u = env_get("USERNAME")
+    if u == "" { bind u = env_get("USER") }
+    return u
+}
+fn p_temp_dir() {
+    bind t = env_get("TEMP")
+    if t == "" { bind t = env_get("TMPDIR") }
+    if t == "" { bind t = "/tmp" }
+    bind dir = str_replace(t, "\\", "/") + "/horizon-media"
+    if !file_exists(dir) { make_dir(dir) }
+    return dir
+}
+
+# ── for Horizon's apps (apps.ling: Discord, YouTube): requests with a method and headers, a
+# WebSocket client, JSON documents and the RSA-OAEP key of Discord's QR sign-in. All in memory;
+# the runtime keeps no cookie jar or cache for any of it (ling's runtime/netx.rs).
+fn p_net_apps() { return true }
+fn p_req_start(method, u, headers, body) { return http_request_async(method, u, headers, body) }
+fn p_req_poll(id) { return http_req_poll(id) }
+fn p_ws_open(u, headers) { return ws_open(u, headers) }
+fn p_ws_state(id) { return ws_state(id) }
+fn p_ws_send(id, t) { return ws_send(id, t) }
+fn p_ws_recv(id) { return ws_recv(id) }
+fn p_ws_close(id) { return ws_close(id) }
+fn p_json_open(t) { return json_open(t) }
+fn p_json_get(h, path) { return json_get(h, path) }
+fn p_json_num(h, path) { return json_num(h, path) }
+fn p_json_len(h, path) { return json_len(h, path) }
+fn p_json_type(h, path) { return json_type(h, path) }
+fn p_json_keys(h, path) { return json_keys(h, path) }
+fn p_json_close(h) { return json_close(h) }
+fn p_rsa_new() { return rsa_oaep_new() }
+fn p_rsa_public(k) { return rsa_public_b64(k) }
+fn p_rsa_decrypt(k, b) { return rsa_oaep_decrypt(k, b) }
+fn p_rsa_free(k) { return rsa_free(k) }
+fn p_b64_text(b) { return base64_decode_text(b) }
+fn p_b64(t) { return base64_encode(t) }
+fn p_sha256_b64url(b) { return sha256_b64url(b) }
+fn p_qr_svg(t) { return qr_svg(t) }
+# the phone-captcha page server exists on LingOS only
+fn p_capsrv_start(page) { return "" }
+fn p_capsrv_poll() { return "" }
+fn p_capsrv_hits() { return 0.0 }
+fn p_capsrv_stop() { return 0.0 }
+fn p_apps_path() { return "horizon_apps.txt" }
+# chat media: on the PC a sound attachment stays an <audio> element, uploads need the LingOS build
+# for now (the runtime's requests carry text bodies only), and the system font draws emoji itself
+fn p_audio_open(u, headers) { return 0.0 - 1.0 }
+fn p_audio_state(a) { return "error: inline sound is played by the LingOS build" }
+fn p_audio_info(a) { return "" }
+fn p_audio_duration(a) { return 0.0 }
+fn p_audio_pos(a) { return 0.0 }
+fn p_audio_playing(a) { return false }
+fn p_audio_play(a) { return 0.0 }
+fn p_audio_pause(a) { return 0.0 }
+fn p_audio_seek(a, t) { return 0.0 }
+fn p_audio_close(a) { return 0.0 }
+fn p_can_upload() { return false }
+fn p_upload_start(method, u, headers, path) { return "" }
+fn p_upload_poll(id) { return "0
+ERROR: uploads need the LingOS build for now" }
+fn p_file_size(path) { return 0.0 - 1.0 }
+fn p_pick_file(title, start) { return "" }
+fn p_upload_stage(id) { return "" }
+fn p_fs_delete(path) { return 0.0 }
+# (the PC build has no picture clipboard in the runtime yet: pastes stay text)
+fn p_clip_image_latest() { return false }
+fn p_clip_image_save(path) { return "" }
+fn p_clip_image_wh() { return [0.0, 0.0] }
+fn p_clip_image_src() { return "" }
+fn p_emoji_html(t, base, cls) { return t }
+# (the PC: a window keeps running behind others; no chime synthesiser in the runtime yet)
+fn p_chime(vol) { return 0.0 }
+fn p_background(mode) { return 0.0 }
+fn p_app_visible() { return true }
+fn p_hex2(v) { return str_slice("0123456789ABCDEF", floor(v / 16.0), 1.0) + str_slice("0123456789ABCDEF", v % 16.0, 1.0) }
+# "1f44d-1f3fd" -> those characters (UTF-8 made by hand, then url_decode)
+fn p_cp(hex) {
+    bind parts = str_split(hex, "-")
+    bind out = ""
+    bind k = 0.0
+    while k < len(parts) {
+        bind h = str_lower(list_get(parts, k))
+        bind c = 0.0
+        bind i = 0.0
+        while i < str_len(h) {
+            bind c = c * 16.0 + str_find("0123456789abcdef", str_slice(h, i, 1.0))
+            bind i = i + 1.0
+        }
+        if c < 128.0 {
+            bind out = out + "%" + p_hex2(c)
+        } else if c < 2048.0 {
+            bind out = out + "%" + p_hex2(192.0 + floor(c / 64.0)) + "%" + p_hex2(128.0 + c % 64.0)
+        } else if c < 65536.0 {
+            bind out = out + "%" + p_hex2(224.0 + floor(c / 4096.0)) + "%" + p_hex2(128.0 + floor(c / 64.0) % 64.0) + "%" + p_hex2(128.0 + c % 64.0)
+        } else {
+            bind out = out + "%" + p_hex2(240.0 + floor(c / 262144.0)) + "%" + p_hex2(128.0 + floor(c / 4096.0) % 64.0) + "%" + p_hex2(128.0 + floor(c / 64.0) % 64.0) + "%" + p_hex2(128.0 + c % 64.0)
+        }
+        bind k = k + 1.0
+    }
+    return url_decode(out)
+}
+
+# Sign out on close: the files yt-dlp fetched into Horizon's own temp folder go with the window
+fn p_wipe_media() {
+    bind t = env_get("TEMP")
+    if t == "" { bind t = env_get("TMPDIR") }
+    if t == "" { bind t = "/tmp" }
+    bind dir = str_replace(t, "\\", "/") + "/horizon-media"
+    if !file_exists(dir) { return 0.0 }
+    bind files = list_dir(dir)
+    bind k = 0.0
+    while k < len(files) {
+        remove_file(list_get(files, k))
+        bind k = k + 1.0
+    }
+    return 0.0
+}
+# calls: the ling-discord helper (cargo install --path ../ling-discord) and the key it is started with
+fn p_call_helper() { return "ling-discord" }
+fn p_call_key() { return random_hex(16) }

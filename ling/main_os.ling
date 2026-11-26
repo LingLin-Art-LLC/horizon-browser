@@ -1,0 +1,23 @@
+# Horizon on LingOS: the same browser on the in-kernel Ling runtime (bundled
+# into the Pi studio / x86 desktop images; Ctrl+Q returns to the desktop).
+
+use "plat_os.ling"
+use "ui.ling"
+use "html.ling"
+use "css.ling"
+use "layout.ling"
+use "js.ling"
+use "jsrun.ling"
+use "jsdom.ling"
+use "select.ling"
+use "vault.ling"
+use "keychain_os.ling"
+use "discord.ling"
+use "youtube.ling"
+use "spotify.ling"
+use "apps.ling"
+use "app.ling"
+
+bind start = do {
+    app_main()
+}

@@ -1,0 +1,16 @@
+<!doctype html>
+<html><head><title>defined test</title>
+<style>
+.nd\:invisible:not(:defined){visibility:hidden}
+.nd\:hidden:not(:defined){display:none}
+.w-\[54px\]{width:54px}
+.\!visible{visibility:visible!important}
+x-later:not(:defined){display:none}
+</style></head>
+<body>
+<p>plain text shows</p>
+<x-never class="nd:invisible">HIDDEN never-defined</x-never>
+<x-never2 class="nd:hidden">HIDDEN never-defined 2</x-never2>
+<x-later>SHOWN once defined</x-later>
+<script>customElements.define("x-later", class extends HTMLElement {});</script>
+</body></html>

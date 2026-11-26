@@ -1,0 +1,17 @@
+<!doctype html><html><head><title>shadow test</title></head><body>
+<x-card><span slot="title">TITLE-LIGHT</span>BODY-LIGHT<b slot="nowhere">NOT-SHOWN</b></x-card>
+<p id="out"></p>
+<script>
+class XCard extends HTMLElement {
+  connectedCallback() {
+    var sr = this.attachShadow({ mode: "open" });
+    var sheet = new CSSStyleSheet();
+    sheet.replaceSync(":host{display:block;border:1px solid red} .hd{font-weight:bold}");
+    sr.adoptedStyleSheets = [sheet];
+    sr.innerHTML = '<div class="hd">[<slot name="title">no title</slot>]</div><div>{<slot></slot>}</div><div>SHADOW-ONLY</div><slot name="empty">FALLBACK</slot>';
+  }
+}
+customElements.define("x-card", XCard);
+var c = document.querySelector("x-card");
+document.getElementById("out").textContent = "slot of span: " + c.querySelector("span").assignedSlot.getAttribute("name") + "; shadow kids " + c.shadowRoot.childNodes.length;
+</script></body></html>

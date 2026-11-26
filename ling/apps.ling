@@ -1,0 +1,294 @@
+# apps.ling - Horizon's apps and extensions.
+# An app is a site Horizon draws itself (Discord, YouTube) with a tile on the start page; an
+# extension changes how Horizon behaves (Sign out on close). Each can be turned off on about:apps,
+# and then Horizon opens that site as an ordinary page again. Which ones are off is the only thing
+# written (horizon_apps.txt, one "id=off" line each); nothing about what they did is kept.
+#
+#   about:apps                 the list, with on / off switches (about:apps/toggle/<id>)
+#   about:discord ...          discord.ling        (discord.com/app, /channels, /login open it too)
+#   about:youtube ...          youtube.ling        (youtube.com, /results open it too; watch pages are
+#                              rebuilt by app.ling's yt_page while it is on)
+#   about:spotify ...          spotify.ling        (open.spotify.com links open it too)
+
+fn apps_ids() { return ["discord", "youtube", "spotify", "notrace"] }
+
+fn app_name(id) {
+    if id == "discord" { return "Discord" }
+    if id == "youtube" { return "YouTube" }
+    if id == "spotify" { return "Spotify" }
+    if id == "notrace" { return "Sign out on close" }
+    return id
+}
+
+fn app_kind(id) { return sel(id == "notrace", "extension", "app") }
+fn app_url(id) { return sel(id == "notrace", "about:apps", "about:" + id) }
+
+fn app_desc(id) {
+    if id == "discord" { return "Servers, channels and direct messages: read, send, pictures, replies. Sign in with a QR code from the phone app, email and password (with 2FA), or a token. Voice channels and DM calls, with camera, through the ling-discord helper (cargo install --path ../ling-discord)." }
+    if id == "youtube" { return "Search YouTube and watch in Horizon's own player (" + sel(p_is_os(), "H.264 up to 480p, fetched and decoded by LingOS itself", "H.264 through yt-dlp") + "). Watch pages are rebuilt as a clean page with the player, the description and what is up next. What you watched is listed for this window only." }
+    if id == "spotify" { return "Search, your playlists, liked songs, albums and artists, and a player bar. Plays in Horizon (Premium) through the ling-spotify helper (cargo install --path ../ling-spotify), or steers your phone or desktop app. Sign in by picking Horizon in the Spotify app on a phone on the same network." }
+    if id == "notrace" { return "When Horizon closes, every app that is signed in is signed out at the service too (the session's token stops working), and the window's memory goes with it. Nothing is written to disk either way; with this off, a session simply stays valid at the service until it runs out." }
+    return ""
+}
+
+# the tiles' pictures: Horizon's own simple marks (not the services' logos)
+fn app_icon(id) {
+    if id == "discord" { return "<svg viewBox=\"0 0 48 48\" width=\"30\" height=\"30\"><path d=\"M10 12h28a4 4 0 0 1 4 4v14a4 4 0 0 1-4 4H22l-8 7v-7h-4a4 4 0 0 1-4-4V16a4 4 0 0 1 4-4z\" fill=\"#fff\"/><circle cx=\"18\" cy=\"23\" r=\"3\" fill=\"#5b68e0\"/><circle cx=\"30\" cy=\"23\" r=\"3\" fill=\"#5b68e0\"/></svg>" }
+    if id == "youtube" { return "<svg viewBox=\"0 0 48 48\" width=\"30\" height=\"30\"><rect x=\"6\" y=\"12\" width=\"36\" height=\"24\" rx=\"7\" fill=\"#fff\"/><path d=\"M21 18l10 6-10 6z\" fill=\"#d8343b\"/></svg>" }
+    if id == "spotify" { return "<svg viewBox=\"0 0 48 48\" width=\"30\" height=\"30\"><path d=\"M19 11l17-4v23.5a5 5 0 1 1-3-4.6V14.2l-11 2.6v16.7a5 5 0 1 1-3-4.6z\" fill=\"#fff\"/></svg>" }
+    return "<svg viewBox=\"0 0 48 48\" width=\"30\" height=\"30\"><path d=\"M24 6l14 6v10c0 9-6 16-14 20-8-4-14-11-14-20V12z\" fill=\"#fff\"/><path d=\"M17 24l5 5 9-10\" stroke=\"#7a4fc4\" stroke-width=\"4\" fill=\"none\"/></svg>"
+}
+
+fn app_color(id) {
+    if id == "discord" { return "#5b68e0" }
+    if id == "youtube" { return "#d8343b" }
+    if id == "spotify" { return "#1db954" }
+    return "#7a4fc4"
+}
+
+fn app_on(id) { return st_get("app_off:" + id, 0.0) < 0.5 }
+
+# ── the apps' theme: every app page (Discord, Spotify, YouTube, this list) is drawn dark; "Light"
+# on about:apps turns the same pages light by swapping their palette (kept as "theme=light") ──
+
+fn ext_light() { return st_get("ext_light", 0.0) > 0.5 }
+fn ext_scheme() { return sel(ext_light(), "light", "dark") }
+fn ext_meta() { return "<meta name=\"color-scheme\" content=\"" + ext_scheme() + "\">" }
+
+# dark colour -> its light counterpart (the long names first: "#222" is also the start of "#22242c")
+fn ext_pairs() {
+    return [
+        "#0e0f13", "#e3e5e8", "#101116", "#eceef1", "#121318", "#ebedef", "#15161b", "#ffffff", "#1a1b21", "#f2f3f5", "#1c1d24", "#f2f3f5",
+        "#1d1f26", "#f2f3f5", "#1d1f27", "#e9eaed", "#1f2129", "#f2f3f5", "#22242c", "#e3e5e8", "#23252e", "#e9eaed", "#262833", "#e3e5e8",
+        "#2a2c35", "#d4d7dc", "#2b2d38", "#d4d7dc", "#2c2e38", "#d4d7dc", "#2e313c", "#c9cdd4", "#3a3d4a", "#c4c9d0", "#4a4d5a", "#b5bac1",
+        "#2f3566", "#dfe3ff", "#14251b", "#dff3e5", "#1e3326", "#dff3e5", "#3a2326", "#fde2e3", "#20232b", "#e6e8ec", "#2a2d37", "#d9dce2",
+        "#d9dbe2", "#2e3338", "#f1f2f5", "#060607", "#e6e8ee", "#2e3338", "#b9bcc8", "#4e5058", "#9a9eab", "#5c5e66", "#8d91a0", "#5c5e66",
+        "#7d8190", "#6d6f78", "#6f7382", "#6d6f78", "#9fb4ff", "#2b54d8", "#c9d1ff", "#3b48b8", "#eef0ff", "#1e1f22", "#ffc9cc", "#a1262c",
+        "#9fe0b0", "#1f7a3e", "#d9f5e1", "#1f5a33",
+        "#121212", "#ffffff", "#181818", "#f3f3f3", "#1a1a1a", "#ececec", "#1f1f1f", "#ececec", "#232323", "#e6e6e6", "#242424", "#ececec",
+        "#282828", "#dddddd", "#2a2a2a", "#e0e0e0", "#2f2f2f", "#d0d0d0", "#4d4d4d", "#bdbdbd", "#e6e6e6", "#1a1a1a", "#b3b3b3", "#555555",
+        "#a7a7a7", "#5f5f5f", "#8a8a8a", "#6a6a6a", "#7a7a7a", "#6a6a6a",
+        "#0d0d0d", "#f6f6f6", "#262626", "#e5e5e5", "#303030", "#cccccc", "#e8e8e8", "#0f0f0f", "#8c8c8c", "#606060",
+        "#1b1b1b", "#f3f3f5", "#3c3c3c", "#d0d0d6", "#3a3a3a", "#d8d8dc", "#cdd0d8", "#2e3338", "#f5f5f5", "#111111", "#8c9098", "#5c5e66",
+        "#bbbbbb", "#444444",
+        "#222", "#e5e5e5", "#eee", "#111", "#aaa", "#606060"
+    ]
+}
+
+# an app page's stylesheet in the chosen theme (dark: as written)
+fn ext_theme(css) {
+    if !ext_light() { return css }
+    bind pairs = ext_pairs()
+    bind out = css
+    bind k = 0.0
+    while k < len(pairs) {
+        bind out = str_replace(out, list_get(pairs, k), "~~xt" + num_str(k) + "~~")
+        bind k = k + 2.0
+    }
+    bind k = 0.0
+    while k < len(pairs) {
+        bind out = str_replace(out, "~~xt" + num_str(k) + "~~", list_get(pairs, k + 1.0))
+        bind k = k + 2.0
+    }
+    return str_replace(out, "content=\"dark\"", "content=\"light\"")
+}
+
+fn apps_load() {
+    bind path = p_apps_path()
+    if !file_exists(path) { return 0.0 }
+    bind lines = str_split(str_replace(read_file(path), "\r", ""), "\n")
+    bind k = 0.0
+    while k < len(lines) {
+        bind l = str_trim(list_get(lines, k))
+        if l == "theme=light" {
+            st_set("ext_light", 1.0)
+        } else if l == "discord_sound=off" {
+            st_set("dc_sound_off", 1.0)
+        } else if str_ends_with(l, "=off") {
+            st_set("app_off:" + str_slice(l, 0.0, str_len(l) - 4.0), 1.0)
+        }
+        bind k = k + 1.0
+    }
+    return 0.0
+}
+
+fn apps_save() {
+    bind ids = apps_ids()
+    bind out = sel(ext_light(), "theme=light\n", "") + sel(st_get("dc_sound_off", 0.0) > 0.5, "discord_sound=off\n", "")
+    bind k = 0.0
+    while k < len(ids) {
+        if !app_on(list_get(ids, k)) { bind out = out + list_get(ids, k) + "=off\n" }
+        bind k = k + 1.0
+    }
+    bind path = p_apps_path()
+    if out == "" && file_exists(path) {
+        remove_file(path)
+    } else if out != "" {
+        write_file(path, out)
+    }
+    return 0.0
+}
+
+fn app_toggle(id) {
+    if app_on(id) {
+        st_set("app_off:" + id, 1.0)
+        # an app turned off signs out of its service at once
+        if id == "discord" { dc_sign_out(true) }
+        if id == "spotify" { sp_sign_out(true) }
+    } else {
+        st_set("app_off:" + id, 0.0)
+    }
+    apps_save()
+    return 0.0
+}
+
+# the start page's tiles (home.html's <!--apps--> marker)
+fn apps_tiles() {
+    bind ids = apps_ids()
+    bind out = "<div class=\"apps\">"
+    bind k = 0.0
+    while k < len(ids) {
+        bind id = list_get(ids, k)
+        if app_kind(id) == "app" && app_on(id) {
+            bind out = out + "<a class=\"app\" href=\"" + app_url(id) + "\"><span class=\"ico\" style=\"background-color:" + app_color(id) + "\">" + app_icon(id) + "</span><span class=\"nm\">" + app_name(id) + "</span></a>"
+        }
+        bind k = k + 1.0
+    }
+    bind out = out + "<a class=\"app\" href=\"about:apps\"><span class=\"ico\" style=\"background-color:#2c2e36\"><svg viewBox=\"0 0 48 48\" width=\"30\" height=\"30\"><rect x=\"9\" y=\"9\" width=\"12\" height=\"12\" rx=\"3\" fill=\"#cdd0d8\"/><rect x=\"27\" y=\"9\" width=\"12\" height=\"12\" rx=\"3\" fill=\"#cdd0d8\"/><rect x=\"9\" y=\"27\" width=\"12\" height=\"12\" rx=\"3\" fill=\"#cdd0d8\"/><rect x=\"27\" y=\"27\" width=\"12\" height=\"12\" rx=\"3\" fill=\"#cdd0d8\"/></svg></span><span class=\"nm\">Apps</span></a>"
+    return out + "</div>"
+}
+
+fn apps_page() {
+    bind out = "<!DOCTYPE html><html><head><title>Apps</title>" + ext_meta() + ext_theme("<style>body{background-color:#15161b;color:#cdd0d8;margin:0;padding:8px 32px 40px 32px}a{color:#9fb4ff}h1{color:#f1f2f5}.row{display:flex;align-items:center;gap:16px;background-color:#1b1b1b;padding:14px;margin:10px 0;border-radius:10px;border-left:2px solid #3c3c3c}.ico{display:flex;align-items:center;justify-content:center;width:48px;height:48px;border-radius:12px;flex-shrink:0}.txt{flex:1}.txt b{color:#f5f5f5}.kind{color:#8c9098;font-size:12px;margin-left:8px}.sw{display:inline-block;padding:6px 14px;border-radius:14px;flex-shrink:0}.on{background-color:#2f6d45;color:#e6ffe9}.off{background-color:#3a3a3a;color:#bbbbbb}.tip{color:#8c9098}.seg{display:inline-block;padding:6px 14px;border-radius:14px;margin-left:6px;background-color:#3a3a3a;color:#bbbbbb}.seg.cur{background-color:#4e5bd8;color:#ffffff}</style>") + "</head><body><h1>Apps and extensions</h1><p class=\"tip\">Turn one off and Horizon opens that site as an ordinary page again. Only which ones are off, and the theme, are saved (horizon_apps.txt).</p>"
+    # the theme every app page is drawn in
+    bind out = out + "<div class=\"row\"><span class=\"ico\" style=\"background-color:#2c2e36\"><svg viewBox=\"0 0 48 48\" width=\"30\" height=\"30\"><path d=\"M30 8a17 17 0 1 0 10 28A14 14 0 0 1 30 8z\" fill=\"#cdd0d8\"/></svg></span><div class=\"txt\"><b>Theme</b><span class=\"kind\">all apps</span><br>Discord, Spotify, YouTube and this page. Dark is the default.</div><a class=\"seg" + sel(!ext_light(), " cur", "") + "\" href=\"about:apps/theme/dark\">Dark</a><a class=\"seg" + sel(ext_light(), " cur", "") + "\" href=\"about:apps/theme/light\">Light</a></div>"
+    bind ids = apps_ids()
+    bind k = 0.0
+    while k < len(ids) {
+        bind id = list_get(ids, k)
+        bind on = app_on(id)
+        bind name = app_name(id)
+        if app_kind(id) == "app" && on { bind name = "<a href=\"" + app_url(id) + "\">" + name + "</a>" }
+        bind out = out + "<div class=\"row\"><span class=\"ico\" style=\"background-color:" + app_color(id) + "\">" + app_icon(id) + "</span><div class=\"txt\"><b>" + name + "</b><span class=\"kind\">" + app_kind(id) + "</span><br>" + app_desc(id) + "</div><a class=\"sw " + sel(on, "on", "off") + "\" href=\"about:apps/toggle/" + id + "\">" + sel(on, "On", "Off") + "</a></div>"
+        bind k = k + 1.0
+    }
+    return out + "<p><a href=\"about:home\">Start page</a></p></body></html>"
+}
+
+fn app_off_page(id) {
+    return "<!DOCTYPE html><html><head><title>" + app_name(id) + "</title>" + ext_meta() + ext_theme("<style>body{background-color:#15161b;color:#cdd0d8;padding:8px 32px}a{color:#9fb4ff}h1{color:#f1f2f5}</style>") + "</head><body><h1>" + app_name(id) + " is turned off</h1><p>Turn it on again on <a href=\"about:apps\">the apps page</a>.</p></body></html>"
+}
+
+# an address one of the apps answers: an about: page of its own, or the service's site while it is on
+fn app_owns(url) {
+    bind lu = str_lower(url)
+    if str_starts_with(lu, "about:apps") || str_starts_with(lu, "about:discord") || str_starts_with(lu, "about:youtube") || str_starts_with(lu, "about:spotify") { return true }
+    return app_target(url) != ""
+}
+
+# the service's own address -> the app's (or "" when the site opens as a page)
+fn app_target(url) {
+    bind lu = str_lower(url)
+    bind host = url_host(lu)
+    bind path = url_path(lu)
+    bind qm = str_find(path, "?")
+    if qm >= 0.0 { bind path = str_slice(path, 0.0, qm) }
+    if app_on("discord") && (host == "discord.com" || host == "www.discord.com" || host == "canary.discord.com" || host == "ptb.discord.com") {
+        if str_starts_with(path, "/channels/") {
+            bind parts = str_split(path, "/")
+            if len(parts) >= 4.0 && list_get(parts, 3.0) != "" { return "about:discord/c/" + list_get(parts, 3.0) }
+            return "about:discord"
+        }
+        if path == "/app" || str_starts_with(path, "/login") || str_starts_with(path, "/app/") { return "about:discord" }
+    }
+    if app_on("youtube") && (host == "www.youtube.com" || host == "youtube.com" || host == "m.youtube.com") {
+        if path == "/" || path == "" { return "about:youtube" }
+        if path == "/results" {
+            bind qi = str_find(url, "search_query=")
+            if qi >= 0.0 {
+                bind q = str_slice(url, qi + 13.0, str_len(url) - qi - 13.0)
+                bind amp = str_find(q, "&")
+                if amp >= 0.0 { bind q = str_slice(q, 0.0, amp) }
+                return "about:youtube?q=" + q
+            }
+        }
+    }
+    if app_on("spotify") && host == "open.spotify.com" {
+        # the ids are case-sensitive: taken from the address as it was written
+        bind parts = str_split(url_path_of(url_path(url)), "/")
+        bind k = 1.0
+        if len(parts) > 1.0 && str_starts_with(list_get(parts, 1.0), "intl-") { bind k = 2.0 }
+        bind kind = sel(len(parts) > k, list_get(parts, k), "")
+        if len(parts) > k + 1.0 && (kind == "track" || kind == "album" || kind == "playlist" || kind == "artist") { return "about:spotify/" + kind + "/" + list_get(parts, k + 1.0) }
+        return "about:spotify"
+    }
+    return ""
+}
+
+fn app_route(url) {
+    bind lu = str_lower(url)
+    st_set("app_final", url)
+    if str_starts_with(lu, "about:apps") {
+        if str_starts_with(lu, "about:apps/toggle/") { app_toggle(str_slice(url, 18.0, str_len(url) - 18.0)) }
+        if str_starts_with(lu, "about:apps/theme/") {
+            st_set("ext_light", sel(str_ends_with(lu, "/light"), 1.0, 0.0))
+            apps_save()
+        }
+        st_set("app_final", "about:apps")
+        return apps_page()
+    }
+    bind t = app_target(url)
+    if t != "" { return app_route(t) }
+    if str_starts_with(lu, "about:discord") {
+        if !app_on("discord") { return app_off_page("discord") }
+        # the session the keychain kept from last time
+        if !dc_on() && kc_app_get("discord") != "" { dc_signed_in(kc_app_get("discord")) }
+        return dc_route(url)
+    }
+    if str_starts_with(lu, "about:youtube") {
+        if !app_on("youtube") { return app_off_page("youtube") }
+        return ya_route(url)
+    }
+    if str_starts_with(lu, "about:spotify") {
+        if !app_on("spotify") { return app_off_page("spotify") }
+        return sp_route(url)
+    }
+    return app_off_page("?")
+}
+
+# after an app's page is shown (focus, scroll)
+fn apps_after_show() {
+    dc_after_show()
+    return 0.0
+}
+
+# every frame
+fn apps_tick() {
+    if app_on("discord") {
+        dc_tick()
+        if st_get("dc_dirty", 0.0) > 0.5 {
+            if !dc_showing() {
+                st_set("dc_dirty", 0.0)
+            } else if !p_app_visible() {
+                # a background turn (Horizon parked): drawn when it is on screen again
+                st_set("dc_dirty", 1.0)
+            } else if p_now() - st_get("dc_drawn_at", 0.0) > 0.3 && st_get("sel_down", 0.0) < 0.5 && st_get("cm_on", 0.0) < 0.5 {
+                st_set("dc_dirty", 0.0)
+                st_set("dc_drawn_at", p_now())
+                dc_rerender()
+            }
+        }
+    }
+    if app_on("youtube") { ya_tick() }
+    if app_on("spotify") { sp_tick() }
+    return 0.0
+}
+
+# the window is closing
+fn apps_shutdown() {
+    dc_shutdown(app_on("notrace"))
+    sp_shutdown(app_on("notrace"))
+    # and the videos yt-dlp fetched for this window (Horizon's own temp folder; Downloads stay)
+    if app_on("notrace") { p_wipe_media() }
+    return 0.0
+}

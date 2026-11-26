@@ -1,0 +1,6 @@
+<p id="g">asking</p>
+<script>
+navigator.geolocation.getCurrentPosition(function (p) { document.getElementById("g").textContent = "at " + p.coords.latitude; },
+  function (e) { document.getElementById("g").textContent = "denied code " + e.code + ": " + e.message; });
+console.log("asked");
+</script>

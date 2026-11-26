@@ -1,0 +1,1325 @@
+# js.ling - Horizon's script sandbox, part 1: the tokenizer and the parser.
+# A page's <script> text is read into Horizon's own syntax tree and interpreted by jsrun.ling, with
+# the page API of jsdom.ling. Nothing is ever handed to a JavaScript engine: there is none. What is
+# understood is a practical subset (var / let / const, functions and arrows, objects, arrays,
+# if / for / for-of / for-in / while / do / switch / try, template strings, the usual operators).
+# What is not (classes, regex literals, destructuring, spread, async, generators, modules) makes
+# that one script fail to parse: it is skipped and the page keeps its markup.
+#
+# Tokens:  tk_k kind ("num" "str" "id" "op" "eof")  tk_v text  tk_nl a line break came before it
+# Syntax tree, one entry per node (st lists):
+#   xk kind   x1 x2 x3 x4 child nodes (-1 none)   xs a name / operator / string   xn a number
+#   xl the next node in a list (statements, arguments, elements, properties, parameters)
+
+# ── reading the source a window at a time (str_slice from the start of a long string is not free) ──
+
+fn JX_W() { return 256.0 }
+
+fn jx_ch(i) {
+    if i >= st_get("jx_len", 0.0) { return "" }
+    bind wb = st_get("jx_wb", 0.0 - 1000.0)
+    if i < wb || i >= wb + JX_W() {
+        st_set("jx_w", str_slice(st_get("jx_src", ""), i, JX_W()))
+        st_set("jx_wb", i)
+        bind wb = i
+    }
+    return str_slice(st_get("jx_w", ""), i - wb, 1.0)
+}
+
+fn jx_is_digit(ch) { return ch != "" && str_find("0123456789", ch) >= 0.0 }
+fn jx_is_id_start(ch) { return ch != "" && str_find("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_$", ch) >= 0.0 }
+fn jx_is_id(ch) { return ch != "" && str_find("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_$0123456789", ch) >= 0.0 }
+
+fn jx_push(kind, v) {
+    st_lpush("tk_k", kind)
+    st_lpush("tk_v", v)
+    st_lpush("tk_nl", st_get("jx_nl", 0.0))
+    st_set("jx_nl", 0.0)
+    return 0.0
+}
+
+fn jx_fail(why) {
+    if st_get("jp_err", "") == "" { st_set("jp_err", why) }
+    return 0.0
+}
+
+# the character for a code below 127 (\x41, A, String.fromCharCode)
+fn jx_chr(code) {
+    if code == 10.0 { return "\n" }
+    if code == 9.0 { return "\t" }
+    if code == 13.0 { return "\r" }
+    if code >= 32.0 && code < 127.0 {
+        bind ascii = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~"
+        return str_slice(ascii, code - 32.0, 1.0)
+    }
+    if code == 160.0 { return " " }
+    if code == 8211.0 || code == 8212.0 { return "-" }
+    if code == 8216.0 || code == 8217.0 { return "'" }
+    if code == 8220.0 || code == 8221.0 { return "\"" }
+    if code == 8226.0 || code == 183.0 { return "*" }
+    if code == 215.0 { return "x" }
+    return "?"
+}
+
+fn jx_ord(ch) {
+    if ch == "\n" { return 10.0 }
+    if ch == "\t" { return 9.0 }
+    if ch == "\r" { return 13.0 }
+    bind ascii = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~"
+    bind p = str_find(ascii, ch)
+    if p >= 0.0 { return p + 32.0 }
+    return 63.0
+}
+
+fn jx_hexval(s) {
+    bind v = 0.0
+    bind k = 0.0
+    bind d = 0.0
+    while k < str_len(s) {
+        bind d = str_find("0123456789abcdef", str_lower(str_slice(s, k, 1.0)))
+        if d < 0.0 { return v }
+        bind v = v * 16.0 + d
+        bind k = k + 1.0
+    }
+    return v
+}
+
+# a quoted string or a template's literal run, from i (just past the opening quote); returns the
+# index past the end. `q` is the closing quote; for templates (q = "`") a "${" also ends the run.
+fn jx_string(i, q) {
+    bind out = ""
+    bind k = i
+    bind ch = ""
+    bind e = ""
+    bind n = st_get("jx_len", 0.0)
+    st_set("jx_tpl_open", 0.0)
+    while k < n {
+        bind ch = jx_ch(k)
+        if ch == q {
+            st_set("jx_strv", out)
+            return k + 1.0
+        }
+        if q == "`" && ch == "$" && jx_ch(k + 1.0) == "{" {
+            st_set("jx_strv", out)
+            st_set("jx_tpl_open", 1.0)
+            return k + 2.0
+        }
+        if ch == "\\" {
+            bind e = jx_ch(k + 1.0)
+            bind k = k + 2.0
+            if e == "n" { bind out = out + "\n" }
+            else if e == "t" { bind out = out + "\t" }
+            else if e == "r" { bind out = out + "\r" }
+            else if e == "b" || e == "f" || e == "v" || e == "0" { bind out = out + "" }
+            else if e == "x" {
+                bind out = out + jx_chr(jx_hexval(jx_ch(k) + jx_ch(k + 1.0)))
+                bind k = k + 2.0
+            } else if e == "u" {
+                if jx_ch(k) == "{" {
+                    bind hx = ""
+                    while k < n && jx_ch(k) != "}" {
+                        if jx_ch(k) != "{" { bind hx = hx + jx_ch(k) }
+                        bind k = k + 1.0
+                    }
+                    bind k = k + 1.0
+                    bind out = out + jx_chr(jx_hexval(hx))
+                } else {
+                    bind out = out + jx_chr(jx_hexval(jx_ch(k) + jx_ch(k + 1.0) + jx_ch(k + 2.0) + jx_ch(k + 3.0)))
+                    bind k = k + 4.0
+                }
+            } else if e == "\n" { bind out = out + "" }
+            else { bind out = out + e }
+        } else {
+            if ch == "\n" && q != "`" {
+                jx_fail("unterminated string")
+                return n
+            }
+            bind out = out + ch
+            bind k = k + 1.0
+        }
+    }
+    jx_fail("unterminated string")
+    st_set("jx_strv", out)
+    return n
+}
+
+# a template literal run: its text, then either the end (")") or an interpolation ("+ (")
+fn jx_tpl_run(i) {
+    bind k = jx_string(i, "`")
+    jx_push("str", st_get("jx_strv", ""))
+    if st_get("jx_tpl_open", 0.0) > 0.5 {
+        jx_push("op", "+")
+        jx_push("op", "(")
+        st_lpush("jx_tpl", st_get("jx_depth", 0.0))
+    } else {
+        jx_push("op", ")")
+    }
+    return k
+}
+
+# can a "/" here start an operand (so it would be a regex literal)?
+fn jx_slash_is_regex() {
+    bind n = st_llen("tk_k")
+    if n < 0.5 { return true }
+    bind k = st_lget("tk_k", n - 1.0)
+    bind v = st_lget("tk_v", n - 1.0)
+    if k == "num" || k == "str" { return false }
+    if k == "id" { return str_find(" return typeof instanceof in of new delete void throw case do else ", " " + v + " ") >= 0.0 }
+    return !(v == ")" || v == "]" || v == "}")
+}
+
+fn jx_ops4() { return " >>>= " }
+fn jx_ops3() { return " === !== **= ... <<= >>= >>> &&= ||= ??= " }
+fn jx_ops2() { return " => == != <= >= && || ?? ?. ++ -- += -= *= /= %= &= |= ^= ** << >> " }
+fn jx_ops1() { return "{}()[];,.<>+-*/%&|^!~?:=" }
+
+# The whole source into tokens; false (and jp_err) when it uses something Horizon does not read.
+fn jx_lex(src) {
+    st_lclear("tk_k")
+    st_lclear("tk_v")
+    st_lclear("tk_nl")
+    st_lclear("jx_tpl")
+    st_set("jx_src", src)
+    st_set("jx_len", str_len(src))
+    st_set("jx_wb", 0.0 - 1000.0)
+    st_set("jx_nl", 0.0)
+    st_set("jx_depth", 0.0)
+    bind n = str_len(src)
+    bind i = 0.0
+    bind ch = ""
+    bind nx = ""
+    bind s = ""
+    bind j = 0.0
+    bind tpl_n = 0.0
+    while i < n && st_get("jp_err", "") == "" {
+        bind ch = jx_ch(i)
+        if ch == " " || ch == "\t" || ch == "\r" {
+            bind i = i + 1.0
+        } else if ch == "\n" {
+            st_set("jx_nl", 1.0)
+            bind i = i + 1.0
+        } else if ch == "/" && jx_ch(i + 1.0) == "/" {
+            while i < n && jx_ch(i) != "\n" { bind i = i + 1.0 }
+        } else if ch == "/" && jx_ch(i + 1.0) == "*" {
+            bind i = i + 2.0
+            while i < n && !(jx_ch(i) == "*" && jx_ch(i + 1.0) == "/") {
+                if jx_ch(i) == "\n" { st_set("jx_nl", 1.0) }
+                bind i = i + 1.0
+            }
+            bind i = i + 2.0
+        } else if jx_is_digit(ch) || (ch == "." && jx_is_digit(jx_ch(i + 1.0))) {
+            bind s = ""
+            if ch == "0" && (jx_ch(i + 1.0) == "x" || jx_ch(i + 1.0) == "X") {
+                bind i = i + 2.0
+                while i < n && str_find("0123456789abcdefABCDEF_", jx_ch(i)) >= 0.0 {
+                    if jx_ch(i) != "_" { bind s = s + jx_ch(i) }
+                    bind i = i + 1.0
+                }
+                jx_push("num", num_str(jx_hexval(s)))
+            } else {
+                while i < n && (jx_is_digit(jx_ch(i)) || jx_ch(i) == "." || jx_ch(i) == "_") {
+                    if jx_ch(i) != "_" { bind s = s + jx_ch(i) }
+                    bind i = i + 1.0
+                }
+                if jx_ch(i) == "e" || jx_ch(i) == "E" {
+                    bind s = s + "e"
+                    bind i = i + 1.0
+                    if jx_ch(i) == "+" || jx_ch(i) == "-" {
+                        bind s = s + jx_ch(i)
+                        bind i = i + 1.0
+                    }
+                    while i < n && jx_is_digit(jx_ch(i)) {
+                        bind s = s + jx_ch(i)
+                        bind i = i + 1.0
+                    }
+                }
+                if jx_ch(i) == "n" { jx_fail("BigInt literals are not supported") }
+                jx_push("num", s)
+            }
+        } else if jx_is_id_start(ch) {
+            bind s = ""
+            while i < n && jx_is_id(jx_ch(i)) {
+                bind s = s + jx_ch(i)
+                bind i = i + 1.0
+            }
+            jx_push("id", s)
+        } else if ch == "\"" || ch == "'" {
+            bind i = jx_string(i + 1.0, ch)
+            jx_push("str", st_get("jx_strv", ""))
+        } else if ch == "`" {
+            # a template becomes ("text" + (expr) + "text"), read straight into tokens
+            jx_push("op", "(")
+            bind i = jx_tpl_run(i + 1.0)
+        } else if ch == "/" && jx_slash_is_regex() {
+            # /pattern/flags reads as RegExp("pattern", "flags")
+            bind j = i + 1.0
+            bind pat = ""
+            bind incls = false
+            bind done = false
+            bind c2 = ""
+            while j < n && !done {
+                bind c2 = jx_ch(j)
+                if c2 == "\\" {
+                    bind pat = pat + c2 + jx_ch(j + 1.0)
+                    bind j = j + 2.0
+                } else if c2 == "\n" {
+                    bind j = n
+                } else if c2 == "/" && !incls {
+                    bind done = true
+                    bind j = j + 1.0
+                } else {
+                    if c2 == "[" { bind incls = true }
+                    if c2 == "]" { bind incls = false }
+                    bind pat = pat + c2
+                    bind j = j + 1.0
+                }
+            }
+            if !done { jx_fail("unterminated regular expression") }
+            bind flags = ""
+            while j < n && jx_is_id(jx_ch(j)) {
+                bind flags = flags + jx_ch(j)
+                bind j = j + 1.0
+            }
+            jx_push("id", "RegExp")
+            jx_push("op", "(")
+            jx_push("str", pat)
+            jx_push("op", ",")
+            jx_push("str", flags)
+            jx_push("op", ")")
+            bind i = j
+        } else {
+            bind s = ""
+            if str_find(jx_ops4(), " " + ch + jx_ch(i + 1.0) + jx_ch(i + 2.0) + jx_ch(i + 3.0) + " ") >= 0.0 { bind s = ch + jx_ch(i + 1.0) + jx_ch(i + 2.0) + jx_ch(i + 3.0) }
+            else if str_find(jx_ops3(), " " + ch + jx_ch(i + 1.0) + jx_ch(i + 2.0) + " ") >= 0.0 { bind s = ch + jx_ch(i + 1.0) + jx_ch(i + 2.0) }
+            else if str_find(jx_ops2(), " " + ch + jx_ch(i + 1.0) + " ") >= 0.0 { bind s = ch + jx_ch(i + 1.0) }
+            else if str_find(jx_ops1(), ch) >= 0.0 { bind s = ch }
+            if s == "" {
+                jx_fail("unexpected character " + ch)
+            } else if s == "?." && jx_is_digit(jx_ch(i + 2.0)) {
+                # a ? .5 : b  is a conditional, not optional chaining
+                jx_push("op", "?")
+                bind i = i + 1.0
+            } else {
+                bind i = i + str_len(s)
+                bind tpl_n = st_llen("jx_tpl")
+                if s == "{" { st_set("jx_depth", st_get("jx_depth", 0.0) + 1.0) }
+                if s == "}" && tpl_n > 0.0 && st_lget("jx_tpl", tpl_n - 1.0) == st_get("jx_depth", 0.0) {
+                    # the end of a ${...}: close it and go on with the template's text
+                    st_ldel("jx_tpl", tpl_n - 1.0)
+                    jx_push("op", ")")
+                    jx_push("op", "+")
+                    bind i = jx_tpl_run(i)
+                } else {
+                    if s == "}" { st_set("jx_depth", st_get("jx_depth", 0.0) - 1.0) }
+                    jx_push("op", s)
+                }
+            }
+        }
+    }
+    jx_push("eof", "")
+    jx_match_brackets()
+    return st_get("jp_err", "") == ""
+}
+
+# tk_match: for each opening bracket token the index of its closing one (once, so looking
+# ahead for an arrow's parameter list costs nothing)
+fn jx_match_brackets() {
+    st_lclear("tk_match")
+    st_lclear("jx_stack")
+    bind n = st_llen("tk_k")
+    bind k = 0.0
+    bind v = ""
+    bind sn = 0.0
+    while k < n {
+        st_lpush("tk_match", 0.0 - 1.0)
+        if st_lget("tk_k", k) == "op" {
+            bind v = st_lget("tk_v", k)
+            if v == "(" || v == "[" || v == "{" {
+                st_lpush("jx_stack", k)
+            } else if v == ")" || v == "]" || v == "}" {
+                bind sn = st_llen("jx_stack")
+                if sn > 0.0 {
+                    st_lset("tk_match", st_lget("jx_stack", sn - 1.0), k)
+                    st_ldel("jx_stack", sn - 1.0)
+                }
+            }
+        }
+        bind k = k + 1.0
+    }
+    return 0.0
+}
+
+# ── the syntax tree ──
+
+fn ja_new(kind) {
+    bind i = st_llen("xk")
+    st_lpush("xk", kind)
+    st_lpush("x1", 0.0 - 1.0)
+    st_lpush("x2", 0.0 - 1.0)
+    st_lpush("x3", 0.0 - 1.0)
+    st_lpush("x4", 0.0 - 1.0)
+    st_lpush("xs", "")
+    st_lpush("xn", 0.0)
+    st_lpush("xl", 0.0 - 1.0)
+    return i
+}
+fn xk(i) { return st_lget("xk", i) }
+fn x1(i) { return st_lget("x1", i) }
+fn x2(i) { return st_lget("x2", i) }
+fn x3(i) { return st_lget("x3", i) }
+fn x4(i) { return st_lget("x4", i) }
+fn xs(i) { return st_lget("xs", i) }
+fn xn(i) { return st_lget("xn", i) }
+fn xl(i) { return st_lget("xl", i) }
+fn ja_s1(i, v) { st_lset("x1", i, v) }
+fn ja_s2(i, v) { st_lset("x2", i, v) }
+fn ja_s3(i, v) { st_lset("x3", i, v) }
+fn ja_s4(i, v) { st_lset("x4", i, v) }
+fn ja_ss(i, v) { st_lset("xs", i, v) }
+fn ja_sn(i, v) { st_lset("xn", i, v) }
+fn ja_sl(i, v) { st_lset("xl", i, v) }
+
+fn ja_node(kind, a, b, s) {
+    bind i = ja_new(kind)
+    ja_s1(i, a)
+    ja_s2(i, b)
+    ja_ss(i, s)
+    return i
+}
+
+# ── the parser (recursive descent; expressions by precedence climbing, which keeps the call depth
+#    small enough for the LingOS runtime's 400-frame limit) ──
+
+fn pk() { return st_lget("tk_k", st_get("jp_i", 0.0)) }
+fn pv() { return st_lget("tk_v", st_get("jp_i", 0.0)) }
+fn pk_at(d) { return st_lget("tk_k", st_get("jp_i", 0.0) + d) }
+fn pv_at(d) { return st_lget("tk_v", st_get("jp_i", 0.0) + d) }
+fn pnl() { return st_lget("tk_nl", st_get("jp_i", 0.0)) > 0.5 }
+fn padv() {
+    bind i = st_get("jp_i", 0.0)
+    if i < st_llen("tk_k") - 1.0 { st_set("jp_i", i + 1.0) }
+    return 0.0
+}
+fn p_op(v) { return pk() == "op" && pv() == v }
+fn p_kw(v) { return pk() == "id" && pv() == v }
+fn p_eof() { return pk() == "eof" || st_get("jp_err", "") != "" }
+fn p_err(why) {
+    jx_fail(why + " (near '" + pv() + "')")
+    return 0.0 - 1.0
+}
+fn p_expect(v) {
+    if p_op(v) {
+        padv()
+        return true
+    }
+    p_err("expected " + v)
+    return false
+}
+
+# statements up to "}" (or the end); returns the first, linked by xl
+fn jp_stmts(braced) {
+    bind first = 0.0 - 1.0
+    bind last = 0.0 - 1.0
+    bind s = 0.0
+    while !p_eof() && !(braced && p_op("}")) {
+        bind s = jp_stmt()
+        if s >= 0.0 {
+            if first < 0.0 { bind first = s } else { ja_sl(last, s) }
+            bind last = s
+        }
+    }
+    return first
+}
+
+fn jp_program() {
+    st_set("jp_i", 0.0)
+    bind b = ja_new("blk")
+    ja_s1(b, jp_stmts(false))
+    if st_get("jp_err", "") != "" { return 0.0 - 1.0 }
+    return b
+}
+
+fn jp_semi() {
+    if p_op(";") {
+        padv()
+        return 0.0
+    }
+    if p_op("}") || pk() == "eof" || pnl() { return 0.0 }
+    p_err("expected ;")
+    return 0.0
+}
+
+fn jp_block() {
+    if !p_expect("{") { return 0.0 - 1.0 }
+    bind b = ja_new("blk")
+    ja_s1(b, jp_stmts(true))
+    p_expect("}")
+    return b
+}
+
+# var / let / const a = 1, b
+fn jp_var() {
+    bind v = ja_new("var")
+    ja_ss(v, pv())
+    padv()
+    bind first = 0.0 - 1.0
+    bind last = 0.0 - 1.0
+    bind d = 0.0
+    bind more = true
+    while more && !p_eof() {
+        if p_op("[") || p_op("{") {
+            # const [a, b] = e / const {x, y: z = 1} = e: a hidden variable holds e, then one
+            # plain declaration per name reads its part
+            bind pat = jp_pat()
+            if st_get("jp_err", "") != "" { return 0.0 - 1.0 }
+            if !p_expect("=") { return 0.0 - 1.0 }
+            bind ds = jp_pat_decls(pat, jp_assign())
+            bind q = 0.0
+            while q < len(ds) {
+                bind d = list_get(ds, q)
+                if first < 0.0 { bind first = d } else { ja_sl(last, d) }
+                bind last = d
+                bind q = q + 1.0
+            }
+        } else {
+            if pk() != "id" {
+                p_err("unexpected token in a declaration")
+                return 0.0 - 1.0
+            }
+            bind d = ja_new("decl")
+            ja_ss(d, pv())
+            padv()
+            if p_op("=") {
+                padv()
+                ja_s1(d, jp_assign())
+            }
+            if first < 0.0 { bind first = d } else { ja_sl(last, d) }
+            bind last = d
+        }
+        bind more = p_op(",")
+        if more { padv() }
+    }
+    ja_s1(v, first)
+    return v
+}
+
+# ── destructuring, rewritten into plain declarations ──
+# A pattern parses to ["arr", [element ...]] or ["obj", [[key, element] ...]]; an element is
+# ["skip"], ["bind", name, default], ["sub", pattern, default] or ["rest", name] (default -1).
+
+fn jp_pat() {
+    bind is_arr = p_op("[")
+    padv()
+    bind items = []
+    bind closer = sel(is_arr, "]", "}")
+    bind guard = 0.0
+    while !p_op(closer) && !p_eof() && guard < 10000.0 {
+        bind guard = guard + 1.0
+        if is_arr && p_op(",") {
+            bind items = list_push(items, ["skip"])
+            padv()
+        } else if p_op("...") {
+            padv()
+            bind items = list_push(items, sel(is_arr, ["rest", pv()], ["", ["rest", pv()]]))
+            padv()
+            if p_op(",") { padv() }
+        } else if is_arr {
+            bind items = list_push(items, jp_pat_el())
+            if p_op(",") { padv() }
+        } else {
+            # key, key: target, key = default, "str": target
+            bind key = pv()
+            padv()
+            bind el = ["bind", key, 0.0 - 1.0]
+            if p_op(":") {
+                padv()
+                bind el = jp_pat_el()
+            } else if p_op("=") {
+                padv()
+                bind el = ["bind", key, jp_assign()]
+            }
+            bind items = list_push(items, [key, el])
+            if p_op(",") { padv() }
+        }
+    }
+    p_expect(closer)
+    return [sel(is_arr, "arr", "obj"), items]
+}
+
+fn jp_pat_el() {
+    bind el = []
+    if p_op("[") || p_op("{") {
+        bind el = ["sub", jp_pat(), 0.0 - 1.0]
+    } else {
+        bind el = ["bind", pv(), 0.0 - 1.0]
+        padv()
+    }
+    if p_op("=") {
+        padv()
+        bind el = list_set(el, 2.0, jp_assign())
+    }
+    return el
+}
+
+fn jp_id_node(name) {
+    bind e = ja_new("id")
+    ja_ss(e, name)
+    return e
+}
+
+fn jp_decl_node(name, init) {
+    bind d = ja_new("decl")
+    ja_ss(d, name)
+    ja_s1(d, init)
+    return d
+}
+
+# `access` or, when it is undefined, `dflt`
+fn jp_with_default(access, dflt) {
+    if dflt < 0.0 { return access }
+    bind t = ja_new("cond")
+    ja_s1(t, ja_node("bin", access, ja_new("undef"), "==="))
+    ja_s2(t, dflt)
+    ja_s3(t, access)
+    return t
+}
+
+# the declarations a pattern stands for, the value coming from `init`
+fn jp_pat_decls(pat, init) {
+    bind n = st_get("jp_tmp", 0.0) + 1.0
+    st_set("jp_tmp", n)
+    bind tmp = "__ling_ds" + num_str(n)
+    bind out = [jp_decl_node(tmp, init)]
+    bind items = list_get(pat, 1.0)
+    bind is_arr = list_get(pat, 0.0) == "arr"
+    bind k = 0.0
+    bind el = []
+    bind acc = 0.0
+    bind sub = []
+    bind q = 0.0
+    while k < len(items) {
+        bind el = list_get(items, k)
+        if !is_arr { bind el = list_get(list_get(items, k), 1.0) }
+        if list_get(el, 0.0) == "rest" {
+            if is_arr {
+                bind c = ja_node("call", ja_node("mem", jp_id_node(tmp), 0.0 - 1.0, "slice"), 0.0 - 1.0, "")
+                bind num = ja_new("num")
+                ja_sn(num, k)
+                ja_s2(c, num)
+                bind out = list_push(out, jp_decl_node(list_get(el, 1.0), c))
+            } else {
+                bind out = list_push(out, jp_decl_node(list_get(el, 1.0), jp_id_node(tmp)))
+            }
+        } else if list_get(el, 0.0) != "skip" {
+            if is_arr {
+                bind num = ja_new("num")
+                ja_sn(num, k)
+                bind acc = ja_node("idx", jp_id_node(tmp), num, "")
+            } else {
+                bind acc = ja_node("mem", jp_id_node(tmp), 0.0 - 1.0, list_get(list_get(items, k), 0.0))
+            }
+            bind acc = jp_with_default(acc, list_get(el, 2.0))
+            if list_get(el, 0.0) == "bind" {
+                bind out = list_push(out, jp_decl_node(list_get(el, 1.0), acc))
+            } else {
+                bind sub = jp_pat_decls(list_get(el, 1.0), acc)
+                bind q = 0.0
+                while q < len(sub) {
+                    bind out = list_push(out, list_get(sub, q))
+                    bind q = q + 1.0
+                }
+            }
+        }
+        bind k = k + 1.0
+    }
+    return out
+}
+
+# ( a, b = 1 ) -> the first "param" node
+fn jp_params() {
+    bind first = 0.0 - 1.0
+    bind last = 0.0 - 1.0
+    bind p = 0.0
+    if !p_expect("(") { return 0.0 - 1.0 }
+    while !p_op(")") && !p_eof() {
+        bind rest = 0.0
+        if p_op("...") {
+            padv()
+            bind rest = 1.0
+        }
+        if pk() != "id" {
+            p_err("destructuring parameters are not supported")
+            return 0.0 - 1.0
+        }
+        bind p = ja_new("param")
+        ja_ss(p, pv())
+        ja_sn(p, rest)
+        padv()
+        if p_op("=") {
+            padv()
+            ja_s1(p, jp_assign())
+        }
+        if first < 0.0 { bind first = p } else { ja_sl(last, p) }
+        bind last = p
+        if p_op(",") { padv() }
+        else if !p_op(")") {
+            p_err("expected , or )")
+            return 0.0 - 1.0
+        }
+    }
+    p_expect(")")
+    return first
+}
+
+# function name(params) { body } (the "function" keyword already read)
+fn jp_function() {
+    bind f = ja_new("func")
+    if p_op("*") { return p_err("generators are not supported") }
+    if pk() == "id" {
+        ja_ss(f, pv())
+        padv()
+    }
+    ja_s1(f, jp_params())
+    ja_s2(f, jp_block())
+    return f
+}
+
+fn jp_stmt() {
+    bind v = pv()
+    bind s = 0.0 - 1.0
+    bind e = 0.0
+    if pk() == "op" {
+        if v == "{" { return jp_block() }
+        if v == ";" {
+            padv()
+            return ja_new("empty")
+        }
+    }
+    if pk() == "id" {
+        if v == "var" || v == "let" || v == "const" {
+            if v == "let" && pk_at(1.0) == "op" && pv_at(1.0) != "[" && pv_at(1.0) != "{" {
+                # `let` used as a plain name
+                bind v = v
+            } else {
+                bind s = jp_var()
+                jp_semi()
+                return s
+            }
+        }
+        if v == "function" {
+            padv()
+            bind s = jp_function()
+            if s >= 0.0 { st_lset("xk", s, "fndecl") }
+            return s
+        }
+        if v == "if" {
+            padv()
+            bind s = ja_new("if")
+            p_expect("(")
+            ja_s1(s, jp_expr())
+            p_expect(")")
+            ja_s2(s, jp_stmt())
+            if p_kw("else") {
+                padv()
+                ja_s3(s, jp_stmt())
+            }
+            return s
+        }
+        if v == "while" {
+            padv()
+            bind s = ja_new("while")
+            p_expect("(")
+            ja_s1(s, jp_expr())
+            p_expect(")")
+            ja_s2(s, jp_stmt())
+            return s
+        }
+        if v == "do" {
+            padv()
+            bind s = ja_new("do")
+            ja_s1(s, jp_stmt())
+            if !p_kw("while") { return p_err("expected while") }
+            padv()
+            p_expect("(")
+            ja_s2(s, jp_expr())
+            p_expect(")")
+            if p_op(";") { padv() }
+            return s
+        }
+        if v == "for" { return jp_for() }
+        if v == "return" {
+            padv()
+            bind s = ja_new("ret")
+            if !p_op(";") && !p_op("}") && pk() != "eof" && !pnl() { ja_s1(s, jp_expr()) }
+            jp_semi()
+            return s
+        }
+        if v == "break" || v == "continue" {
+            padv()
+            bind s = ja_new(sel(v == "break", "brk", "cont"))
+            if pk() == "id" && !pnl() {
+                ja_ss(s, pv())
+                padv()
+            }
+            jp_semi()
+            return s
+        }
+        if v == "throw" {
+            padv()
+            bind s = ja_new("throw")
+            ja_s1(s, jp_expr())
+            jp_semi()
+            return s
+        }
+        if v == "try" { return jp_try() }
+        if v == "switch" { return jp_switch() }
+        if v == "class" || v == "import" || v == "export" || v == "async" || v == "await" || v == "yield" || v == "with" || v == "debugger" {
+            return p_err(v + " is not supported")
+        }
+        # a label (loop:) is read and ignored
+        if pk_at(1.0) == "op" && pv_at(1.0) == ":" {
+            padv()
+            padv()
+            bind tail_r = jp_stmt()  return tail_r
+        }
+    }
+    bind s = ja_new("expr")
+    ja_s1(s, jp_expr())
+    jp_semi()
+    return s
+}
+
+fn jp_for() {
+    padv()
+    if p_kw("await") { return p_err("for await is not supported") }
+    p_expect("(")
+    bind name = ""
+    bind kind = ""
+    # for (const [k, v] of ...): the loop variable is a hidden one, the names are declared from it
+    # at the top of the body
+    if (p_kw("var") || p_kw("let") || p_kw("const")) && pk_at(1.0) == "op" && (pv_at(1.0) == "[" || pv_at(1.0) == "{") {
+        bind vk = pv()
+        padv()
+        bind pat = jp_pat()
+        if st_get("jp_err", "") != "" { return 0.0 - 1.0 }
+        bind kind = pv()
+        padv()
+        bind n = st_get("jp_tmp", 0.0) + 1.0
+        st_set("jp_tmp", n)
+        bind loopv = "__ling_fv" + num_str(n)
+        bind s = ja_new(sel(kind == "of", "forof", "forin"))
+        ja_ss(s, loopv)
+        ja_s1(s, jp_expr())
+        p_expect(")")
+        bind body = jp_stmt()
+        bind ds = jp_pat_decls(pat, jp_id_node(loopv))
+        bind v = ja_new("var")
+        ja_ss(v, sel(vk == "var", "var", "let"))
+        bind q = 1.0
+        ja_s1(v, list_get(ds, 0.0))
+        while q < len(ds) {
+            ja_sl(list_get(ds, q - 1.0), list_get(ds, q))
+            bind q = q + 1.0
+        }
+        bind blk = ja_new("blk")
+        ja_s1(blk, v)
+        ja_sl(v, body)
+        ja_s2(s, blk)
+        return s
+    }
+    # for (let x of / in ...) and for (x of / in ...)
+    if (p_kw("var") || p_kw("let") || p_kw("const")) && pk_at(1.0) == "id" && pk_at(2.0) == "id" && (pv_at(2.0) == "of" || pv_at(2.0) == "in") {
+        padv()
+        bind name = pv()
+        padv()
+        bind kind = pv()
+        padv()
+    } else if pk() == "id" && pk_at(1.0) == "id" && (pv_at(1.0) == "of" || pv_at(1.0) == "in") {
+        bind name = pv()
+        padv()
+        bind kind = pv()
+        padv()
+    }
+    bind s = 0.0
+    if kind != "" {
+        bind s = ja_new(sel(kind == "of", "forof", "forin"))
+        ja_ss(s, name)
+        ja_s1(s, jp_expr())
+        p_expect(")")
+        ja_s2(s, jp_stmt())
+        return s
+    }
+    bind s = ja_new("for")
+    if !p_op(";") {
+        if p_kw("var") || p_kw("let") || p_kw("const") {
+            ja_s1(s, jp_var())
+        } else {
+            bind e = ja_new("expr")
+            ja_s1(e, jp_expr())
+            ja_s1(s, e)
+        }
+    }
+    p_expect(";")
+    if !p_op(";") { ja_s2(s, jp_expr()) }
+    p_expect(";")
+    if !p_op(")") { ja_s3(s, jp_expr()) }
+    p_expect(")")
+    ja_s4(s, jp_stmt())
+    return s
+}
+
+fn jp_try() {
+    padv()
+    bind s = ja_new("try")
+    ja_s1(s, jp_block())
+    if p_kw("catch") {
+        padv()
+        if p_op("(") {
+            padv()
+            if pk() != "id" { return p_err("destructuring in catch is not supported") }
+            ja_ss(s, pv())
+            padv()
+            p_expect(")")
+        }
+        ja_s2(s, jp_block())
+    }
+    if p_kw("finally") {
+        padv()
+        ja_s3(s, jp_block())
+    }
+    return s
+}
+
+fn jp_switch() {
+    padv()
+    bind s = ja_new("switch")
+    p_expect("(")
+    ja_s1(s, jp_expr())
+    p_expect(")")
+    p_expect("{")
+    bind first = 0.0 - 1.0
+    bind last = 0.0 - 1.0
+    bind c = 0.0
+    bind sf = 0.0
+    bind sl = 0.0
+    bind st = 0.0
+    while !p_op("}") && !p_eof() {
+        bind c = ja_new("case")
+        if p_kw("case") {
+            padv()
+            ja_s1(c, jp_expr())
+        } else if p_kw("default") {
+            padv()
+            ja_sn(c, 1.0)
+        } else {
+            return p_err("expected case")
+        }
+        p_expect(":")
+        bind sf = 0.0 - 1.0
+        bind sl = 0.0 - 1.0
+        while !p_kw("case") && !p_kw("default") && !p_op("}") && !p_eof() {
+            bind st = jp_stmt()
+            if st >= 0.0 {
+                if sf < 0.0 { bind sf = st } else { ja_sl(sl, st) }
+                bind sl = st
+            }
+        }
+        ja_s2(c, sf)
+        if first < 0.0 { bind first = c } else { ja_sl(last, c) }
+        bind last = c
+    }
+    p_expect("}")
+    ja_s2(s, first)
+    return s
+}
+
+# a, b, c  (the comma operator)
+fn jp_expr() {
+    bind e = jp_assign()
+    bind s = 0.0
+    while p_op(",") && !p_eof() {
+        padv()
+        bind s = ja_node("seq", e, jp_assign(), "")
+        bind e = s
+    }
+    return e
+}
+
+fn jp_is_assign_op(v) { return str_find(" = += -= *= /= %= **= <<= >>= >>>= &= |= ^= &&= ||= ??= ", " " + v + " ") >= 0.0 }
+
+# is the "(" here the start of an arrow function's parameter list?
+fn jp_paren_arrow() {
+    if !p_op("(") { return false }
+    bind m = st_lget("tk_match", st_get("jp_i", 0.0))
+    if m > 0.0 { return st_lget("tk_k", m + 1.0) == "op" && st_lget("tk_v", m + 1.0) == "=>" }
+    bind d = 0.0
+    bind k = st_get("jp_i", 0.0)
+    bind n = st_llen("tk_k")
+    bind v = ""
+    while k < n {
+        bind v = st_lget("tk_v", k)
+        if st_lget("tk_k", k) == "op" {
+            if v == "(" || v == "[" || v == "{" { bind d = d + 1.0 }
+            if v == ")" || v == "]" || v == "}" {
+                bind d = d - 1.0
+                if d == 0.0 { return st_lget("tk_k", k + 1.0) == "op" && st_lget("tk_v", k + 1.0) == "=>" }
+            }
+        }
+        bind k = k + 1.0
+    }
+    return false
+}
+
+fn jp_arrow_body(f) {
+    if p_op("{") {
+        ja_s2(f, jp_block())
+    } else {
+        bind r = ja_new("ret")
+        ja_s1(r, jp_assign())
+        bind b = ja_new("blk")
+        ja_s1(b, r)
+        ja_s2(f, b)
+    }
+    ja_sn(f, 1.0)
+    return f
+}
+
+fn jp_assign() {
+    if st_get("jp_err", "") != "" { return 0.0 - 1.0 }
+    # nesting guard: every level costs a handful of Ling frames, and LingOS stops at 400
+    bind depth = st_get("jp_depth", 0.0)
+    if depth >= sel(p_is_os(), 20.0, 200.0) { return p_err("expressions nested too deeply") }
+    st_set("jp_depth", depth + 1.0)
+    bind r = jp_assign_inner()
+    st_set("jp_depth", depth)
+    return r
+}
+
+fn jp_assign_inner() {
+    if p_kw("async") && (pk_at(1.0) == "id" || (pk_at(1.0) == "op" && pv_at(1.0) == "(")) { return p_err("async functions are not supported") }
+    # x => ...
+    if pk() == "id" && pk_at(1.0) == "op" && pv_at(1.0) == "=>" {
+        bind f = ja_new("func")
+        bind p = ja_new("param")
+        ja_ss(p, pv())
+        ja_s1(f, p)
+        padv()
+        padv()
+        return jp_arrow_body(f)
+    }
+    # (a, b) => ...
+    if p_op("(") && jp_paren_arrow() {
+        bind f = ja_new("func")
+        ja_s1(f, jp_params())
+        p_expect("=>")
+        return jp_arrow_body(f)
+    }
+    bind left = jp_cond()
+    if pk() == "op" && jp_is_assign_op(pv()) {
+        bind op = pv()
+        bind k = xk(left)
+        if k != "id" && k != "mem" && k != "idx" { return p_err("cannot assign to this") }
+        padv()
+        bind a = ja_node("asg", left, jp_assign(), op)
+        return a
+    }
+    return left
+}
+
+fn jp_cond() {
+    bind c = jp_bin(1.0)
+    if p_op("?") {
+        padv()
+        bind t = ja_new("cond")
+        ja_s1(t, c)
+        ja_s2(t, jp_assign())
+        p_expect(":")
+        ja_s3(t, jp_assign())
+        return t
+    }
+    return c
+}
+
+fn jp_prec(v) {
+    if v == "??" || v == "||" { return 1.0 }
+    if v == "&&" { return 2.0 }
+    if v == "|" { return 3.0 }
+    if v == "^" { return 4.0 }
+    if v == "&" { return 5.0 }
+    if v == "==" || v == "!=" || v == "===" || v == "!==" { return 6.0 }
+    if v == "<" || v == ">" || v == "<=" || v == ">=" || v == "instanceof" || v == "in" { return 7.0 }
+    if v == "<<" || v == ">>" || v == ">>>" { return 8.0 }
+    if v == "+" || v == "-" { return 9.0 }
+    if v == "*" || v == "/" || v == "%" { return 10.0 }
+    if v == "**" { return 11.0 }
+    return 0.0 - 1.0
+}
+
+fn jp_bin(minp) {
+    bind left = jp_unary()
+    bind p = 0.0
+    bind op = ""
+    bind right = 0.0
+    bind more = true
+    while more && st_get("jp_err", "") == "" {
+        bind p = 0.0 - 1.0
+        if pk() == "op" || (pk() == "id" && (pv() == "instanceof" || pv() == "in")) { bind p = jp_prec(pv()) }
+        if p < minp {
+            bind more = false
+        } else {
+            bind op = pv()
+            padv()
+            # ** is right-associative, the rest left
+            bind right = jp_bin(sel(op == "**", p, p + 1.0))
+            bind left = ja_node(sel(op == "&&" || op == "||" || op == "??", "log", "bin"), left, right, op)
+        }
+    }
+    return left
+}
+
+fn jp_unary() {
+    bind v = pv()
+    bind u = 0.0
+    if pk() == "op" && (v == "!" || v == "-" || v == "+" || v == "~") {
+        padv()
+        return ja_node("un", jp_unary(), 0.0 - 1.0, v)
+    }
+    if pk() == "op" && (v == "++" || v == "--") {
+        padv()
+        bind u = ja_node("upd", jp_unary(), 0.0 - 1.0, v)
+        ja_sn(u, 1.0)
+        return u
+    }
+    if pk() == "id" && (v == "typeof" || v == "void" || v == "delete") {
+        padv()
+        return ja_node("un", jp_unary(), 0.0 - 1.0, v)
+    }
+    if p_kw("await") { return p_err("await is not supported") }
+    bind e = jp_postfix()
+    return e
+}
+
+fn jp_postfix() {
+    bind e = jp_call()
+    if pk() == "op" && (pv() == "++" || pv() == "--") && !pnl() {
+        bind u = ja_node("upd", e, 0.0 - 1.0, pv())
+        padv()
+        return u
+    }
+    return e
+}
+
+# ( args )
+fn jp_args() {
+    bind first = 0.0 - 1.0
+    bind last = 0.0 - 1.0
+    bind a = 0.0
+    p_expect("(")
+    while !p_op(")") && !p_eof() {
+        if p_op("...") {
+            padv()
+            bind a = ja_node("spread", jp_assign(), 0.0 - 1.0, "")
+        } else {
+            bind a = jp_assign()
+        }
+        if first < 0.0 { bind first = a } else { ja_sl(last, a) }
+        bind last = a
+        if p_op(",") { padv() } else if !p_op(")") { return p_err("expected , or )") }
+    }
+    p_expect(")")
+    return first
+}
+
+fn jp_call() {
+    bind e = 0.0
+    if p_kw("new") {
+        padv()
+        bind callee = jp_primary()
+        while p_op(".") && !p_eof() {
+            padv()
+            bind callee = ja_node("mem", callee, 0.0 - 1.0, pv())
+            padv()
+        }
+        bind e = ja_new("new")
+        ja_s1(e, callee)
+        if p_op("(") { ja_s2(e, jp_args()) }
+    } else {
+        bind e = jp_primary()
+    }
+    bind more = true
+    bind opt = 0.0
+    while more && st_get("jp_err", "") == "" {
+        if p_op(".") || p_op("?.") {
+            bind opt = sel(p_op("?."), 1.0, 0.0)
+            padv()
+            if opt > 0.5 && p_op("(") {
+                bind c = ja_node("call", e, jp_args(), "")
+                ja_sn(c, 1.0)
+                bind e = c
+            } else if opt > 0.5 && p_op("[") {
+                padv()
+                bind c = ja_node("idx", e, jp_expr(), "")
+                ja_sn(c, 1.0)
+                p_expect("]")
+                bind e = c
+            } else {
+                if pk() != "id" { return p_err("expected a property name") }
+                bind c = ja_node("mem", e, 0.0 - 1.0, pv())
+                ja_sn(c, opt)
+                padv()
+                bind e = c
+            }
+        } else if p_op("[") {
+            padv()
+            bind e = ja_node("idx", e, jp_expr(), "")
+            p_expect("]")
+        } else if p_op("(") {
+            bind e = ja_node("call", e, jp_args(), "")
+        } else {
+            bind more = false
+        }
+    }
+    return e
+}
+
+fn jp_primary() {
+    bind k = pk()
+    bind v = pv()
+    bind e = 0.0
+    if st_get("jp_err", "") != "" { return 0.0 - 1.0 }
+    if k == "num" {
+        bind e = ja_new("num")
+        ja_sn(e, to_number(v))
+        padv()
+        return e
+    }
+    if k == "str" {
+        bind e = ja_new("str")
+        ja_ss(e, v)
+        padv()
+        return e
+    }
+    if k == "id" {
+        if v == "function" {
+            padv()
+            return jp_function()
+        }
+        if v == "true" || v == "false" {
+            bind e = ja_new("bool")
+            ja_sn(e, sel(v == "true", 1.0, 0.0))
+            padv()
+            return e
+        }
+        if v == "null" {
+            padv()
+            return ja_new("null")
+        }
+        if v == "this" {
+            padv()
+            return ja_new("this")
+        }
+        if v == "class" || v == "super" || v == "import" || v == "yield" { return p_err(v + " is not supported") }
+        bind e = ja_new("id")
+        ja_ss(e, v)
+        padv()
+        return e
+    }
+    if k == "op" {
+        if v == "(" {
+            padv()
+            bind e = jp_expr()
+            p_expect(")")
+            return e
+        }
+        if v == "[" { return jp_array() }
+        if v == "{" { return jp_object() }
+    }
+    return p_err("unexpected token")
+}
+
+fn jp_array() {
+    padv()
+    bind a = ja_new("arr")
+    bind first = 0.0 - 1.0
+    bind last = 0.0 - 1.0
+    bind e = 0.0
+    while !p_op("]") && !p_eof() {
+        if p_op("...") {
+            padv()
+            bind e = ja_node("spread", jp_assign(), 0.0 - 1.0, "")
+        } else if p_op(",") {
+            bind e = ja_new("undef")
+        } else {
+            bind e = jp_assign()
+        }
+        if first < 0.0 { bind first = e } else { ja_sl(last, e) }
+        bind last = e
+        if p_op(",") { padv() } else if !p_op("]") { return p_err("expected , or ]") }
+    }
+    p_expect("]")
+    ja_s1(a, first)
+    return a
+}
+
+fn jp_object() {
+    padv()
+    bind o = ja_new("obj")
+    bind first = 0.0 - 1.0
+    bind last = 0.0 - 1.0
+    bind p = 0.0
+    bind key = ""
+    while !p_op("}") && !p_eof() {
+        bind p = ja_new("prop")
+        if p_op("...") {
+            padv()
+            ja_sn(p, 2.0)
+            ja_s1(p, jp_assign())
+        } else if p_op("[") {
+            padv()
+            ja_s2(p, jp_assign())
+            p_expect("]")
+        } else if pk() == "id" || pk() == "str" || pk() == "num" {
+            bind key = pv()
+            if pk() == "num" { bind key = num_str(to_number(key)) }
+            if pk() == "id" && (key == "get" || key == "set") && pk_at(1.0) == "id" { return p_err("getters and setters are not supported") }
+            if pk() == "id" && key == "async" && pk_at(1.0) == "id" { return p_err("async methods are not supported") }
+            ja_ss(p, key)
+            padv()
+        } else {
+            return p_err("expected a property name")
+        }
+        if xn(p) > 1.5 {
+            # ...spread: nothing more to read
+            bind key = key
+        } else if p_op("(") {
+            # a method: name(params) { body }
+            bind f = ja_new("func")
+            ja_ss(f, key)
+            ja_s1(f, jp_params())
+            ja_s2(f, jp_block())
+            ja_s1(p, f)
+        } else if p_op(",") || p_op("}") {
+            # shorthand { a }
+            bind e = ja_new("id")
+            ja_ss(e, key)
+            ja_s1(p, e)
+        } else {
+            p_expect(":")
+            ja_s1(p, jp_assign())
+        }
+        if first < 0.0 { bind first = p } else { ja_sl(last, p) }
+        bind last = p
+        if p_op(",") { padv() } else if !p_op("}") { return p_err("expected , or }") }
+    }
+    p_expect("}")
+    ja_s1(o, first)
+    return o
+}
+
+# parse `src` as a whole script; returns its block node, or -1 (the reason in jp_err)
+fn js_parse(src) {
+    st_set("jp_err", "")
+    st_set("jp_depth", 0.0)
+    if !jx_lex(src) { return 0.0 - 1.0 }
+    return jp_program()
+}

@@ -1,0 +1,27 @@
+<!DOCTYPE html><html><head><title>regex test</title></head><body><pre id="out"></pre>
+<script>
+var o = [];
+o.push("a-b_c".replace(/[-_]/g, " "));
+o.push(/(\d+)-(\d+)/.exec("x 12-34 y").slice(1).join("+"));
+o.push(/^h.llo$/i.test("HeLLo"));
+o.push("one, two,three".split(/,\s*/).join("|"));
+o.push("2026-10-29".replace(/(\d+)-(\d+)-(\d+)/, "$3/$2/$1"));
+o.push("hello world".replace(/\b\w/g, function (c) { return c.toUpperCase(); }));
+o.push(("a1b22c333".match(/\d+/g) || []).join(","));
+var m = "key=value".match(/(?<k>\w+)=(?<v>\w+)/);
+o.push(m.groups.k + ":" + m.groups.v + "@" + m.index);
+var re = /o/g, n = 0; while (re.exec("foo boo")) n++; o.push(n);
+o.push("x<y>&".replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;"));
+const [k1, , k3 = "dflt", ...rest] = "a:b".split(":").concat(["c"]);
+o.push(k1 + "," + k3 + "," + rest.length);
+const { x, y: why = 7, z: { deep } } = { x: 1, z: { deep: "D" } };
+o.push(x + "," + why + "," + deep);
+var acc = [];
+for (const [kk, vv] of [["p", 1], ["q", 2]]) acc.push(kk + vv);
+o.push(acc.join(""));
+var st = new Set(["a", "b", "a"]); st.add("c");
+var mp = new Map([["k", 1]]); mp.set("j", 2);
+var mk = []; for (const [mk1, mv1] of mp) mk.push(mk1 + mv1);
+o.push(st.size + "," + st.has("b") + "," + mp.get("j") + "," + mk.join(""));
+document.getElementById("out").textContent = o.join("\n");
+</script></body></html>

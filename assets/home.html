@@ -1,0 +1,56 @@
+<!DOCTYPE html>
+<html>
+<head>
+<title>Horizon</title>
+<style>
+  body { color: #cdd0d8; }
+  h1 { color: #6aa8ff; }
+  h3 { color: #f5f5f5; }
+  .tip { color: #8c9098; }
+  .card { background-color: #1b1b1b; padding: 12px; margin: 10px 0; border-left: 2px solid #3c3c3c; }
+  .private { background-color: #1d1724; padding: 12px; margin: 10px 0; border-left: 2px solid #9a53d6; }
+  .private b { color: #c9a2ee; }
+  .apps { display: flex; flex-wrap: wrap; gap: 18px; margin: 18px 0 8px 0; }
+  .app { display: block; width: 76px; text-align: center; color: #cdd0d8; text-decoration: none; }
+  .app .ico { display: flex; align-items: center; justify-content: center; width: 56px; height: 56px; margin: 0 auto 6px auto; border-radius: 16px; }
+  .app .nm { display: block; font-size: 13px; }
+</style>
+</head>
+<body>
+<h1>Horizon</h1>
+<p>A private web browser written in <b>Ling</b>, for the PC and LingOS. Type an address or a search above and press Enter.</p>
+<!--apps-->
+
+<div class="private">
+<h3>Private by design</h3>
+<ul>
+  <li><b>Nothing kept.</b> History lives only in this window and is gone when it closes. No cache, no cookies, no Referer.</li>
+  <li><b>No tracking parameters.</b> utm_*, fbclid, gclid and friends are taken off addresses before they are opened.</li>
+  <li><b>Scripts in a sandbox.</b> Page scripts are read by Horizon's own interpreter, never run as JavaScript: no network access, no cookies, no eval, scripts from other sites are not loaded, and a script that runs too long is stopped.</li>
+  <li><b>Location only when you say so.</b> A page that asks gets a bar under the toolbar; nothing is shared unless you click Allow.</li>
+  <li><b>Nothing to follow you.</b> Pictures, stylesheets and videos are fetched without cookies or a Referer, so other sites cannot tell where you came from. Videos load only when you click them.</li>
+</ul>
+</div>
+
+<div class="card">
+<h3>Ling Country</h3>
+<ul>
+  <li><a href="https://ling-lang.org">ling-lang.org</a> - the Ling language</li>
+  <li><a href="https://fu.ling-lang.org">fu.ling-lang.org</a> - lingfu packages</li>
+  <li><a href="https://chat.ling-lang.org">chat.ling-lang.org</a></li>
+</ul>
+</div>
+
+<div class="card">
+<h3>Elsewhere</h3>
+<ul>
+  <li><a href="https://example.com">example.com</a> - the simplest page on the web</li>
+  <li><a href="https://lite.duckduckgo.com/lite/">DuckDuckGo lite</a> - search without scripts</li>
+  <li><a href="https://text.npr.org">text.npr.org</a> - news, text only</li>
+  <li><a href="https://en.wikipedia.org/wiki/Raspberry_Pi">Wikipedia: Raspberry Pi</a></li>
+</ul>
+</div>
+
+<p class="tip">Keys: Ctrl+L or F6 the address, Ctrl+D star this page, Ctrl+B show / hide the bookmarks bar, F5 or Ctrl+R reload, Ctrl+Left / Ctrl+Right or Backspace back and forward, arrows / PageUp / PageDown / Home / End scroll. Right-click a bookmark to remove it. Ctrl+Q leaves to the desktop on LingOS.</p>
+</body>
+</html>

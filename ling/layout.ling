@@ -1,0 +1,3336 @@
+# Layout: the styled tree -> a display list in page pixels.
+#   d_k  0 rect  1 text  2 link text  3 image  4 horizontal line  5 outline
+#        6 form control (input / button / select / textarea)  7 canvas
+#        8 rounded rect (d_s radius)  9 rounded outline (d_s radius, d_b width)
+#        10 background image (d_e: 0 natural, 1 cover, 2 contain, 3 stretch)
+#        11 video (d_u its source, d_t its poster)  12 embedded page (d_u address, d_t picture)
+#        -1 hidden (cut off by an overflow: hidden box)
+#   d_x d_y d_w d_h  d_c colour  d_t text  d_s font size  d_l link index (-1)  d_b bold
+#   d_n  the element the item belongs to (clicks go to its handlers; -1 for none)
+#   d_u  a picture's address   d_e  extra (object-fit / background-size)   d_f  1 = fixed to the window
+#
+# Boxes follow CSS closely enough for real pages: blocks stack with collapsing margins,
+# inline content flows as words wrapped to the line with the real font metrics, inline-blocks
+# sit in lines as atomic boxes, flex and grid containers place their items, tables size their
+# columns from their cells, floats line up side by side, absolute / fixed boxes are placed
+# against their containing block once its size is known, relative ones are nudged.
+# A box is laid out where it goes when its size is known up front, else laid out, measured and
+# moved (d_shift) -- the display list is plain positions, so moving a range is cheap.
+
+fn LINE_K() { return 1.25 }
+
+fn d_reset() {
+    st_lclear("d_k")
+    st_lclear("d_x")
+    st_lclear("d_y")
+    st_lclear("d_w")
+    st_lclear("d_h")
+    st_lclear("d_c")
+    st_lclear("d_t")
+    st_lclear("d_s")
+    st_lclear("d_l")
+    st_lclear("d_b")
+    st_lclear("d_n")
+    st_lclear("d_u")
+    st_lclear("d_e")
+    st_lclear("d_f")
+    st_lclear("d_z")
+    st_set("ly_zused", 0.0)
+    st_set("ly_z", 0.0)
+    st_lclear("l_href")
+    st_set("d_count", 0.0)
+    st_set("l_count", 0.0)
+    return 0.0
+}
+
+fn d_add(k, x, y, w, h, c, t, s, l, b) {
+    bind i = st_get("d_count", 0.0)
+    st_lpush("d_k", k)
+    st_lpush("d_x", x)
+    st_lpush("d_y", y)
+    st_lpush("d_w", w)
+    st_lpush("d_h", h)
+    st_lpush("d_c", c)
+    st_lpush("d_t", t)
+    st_lpush("d_s", s)
+    st_lpush("d_l", l)
+    st_lpush("d_b", b)
+    # (a box with pointer-events: none is not something a click lands on)
+    st_lpush("d_n", sel(st_get("ly_noptr", 0.0) > 0.5, 0.0 - 1.0, st_get("ly_node", 0.0 - 1.0)))
+    st_lpush("d_u", "")
+    st_lpush("d_e", 0.0)
+    st_lpush("d_f", st_get("ly_fixed", 0.0))
+    st_lpush("d_z", st_get("ly_z", 0.0))
+    st_set("d_count", i + 1.0)
+    return i
+}
+
+# paint order by z-index: the display list rebuilt with lower layers first (stable)
+fn d_sort_z() {
+    if st_get("ly_zused", 0.0) < 0.5 { return 0.0 }
+    bind n = st_get("d_count", 0.0)
+    bind zs = []
+    bind k = 0.0
+    bind z = 0.0
+    while k < n {
+        bind z = st_lget("d_z", k)
+        if ly_index_of(zs, z) < 0.0 { bind zs = list_push(zs, z) }
+        bind k = k + 1.0
+    }
+    if len(zs) < 2.0 { return 0.0 }
+    # the distinct layers, lowest first
+    bind sorted = []
+    bind q = 0.0
+    while q < len(zs) {
+        bind lo = 0.0 - 1.0
+        bind j = 0.0
+        while j < len(zs) {
+            if ly_index_of(sorted, list_get(zs, j)) < 0.0 && (lo < 0.0 || list_get(zs, j) < list_get(zs, lo)) { bind lo = j }
+            bind j = j + 1.0
+        }
+        bind sorted = list_push(sorted, list_get(zs, lo))
+        bind q = q + 1.0
+    }
+    bind names = ["d_k", "d_x", "d_y", "d_w", "d_h", "d_c", "d_t", "d_s", "d_l", "d_b", "d_n", "d_u", "d_e", "d_f", "d_z"]
+    st_lclear("dz_o")
+    bind q = 0.0
+    while q < len(sorted) {
+        bind k = 0.0
+        while k < n {
+            if st_lget("d_z", k) == list_get(sorted, q) { st_lpush("dz_o", k) }
+            bind k = k + 1.0
+        }
+        bind q = q + 1.0
+    }
+    bind f = 0.0
+    bind nm = ""
+    while f < len(names) {
+        bind nm = list_get(names, f)
+        st_lclear("dz_t")
+        bind k = 0.0
+        while k < n {
+            st_lpush("dz_t", st_lget(nm, st_lget("dz_o", k)))
+            bind k = k + 1.0
+        }
+        st_lclear(nm)
+        bind k = 0.0
+        while k < n {
+            st_lpush(nm, st_lget("dz_t", k))
+            bind k = k + 1.0
+        }
+        bind f = f + 1.0
+    }
+    return 0.0
+}
+
+# move items [a, b) by (dx, dy)
+fn d_shift(a, b, dx, dy) {
+    if dx == 0.0 && dy == 0.0 { return 0.0 }
+    bind k = a
+    while k < b {
+        st_lset("d_x", k, st_lget("d_x", k) + dx)
+        st_lset("d_y", k, st_lget("d_y", k) + dy)
+        bind k = k + 1.0
+    }
+    return 0.0
+}
+
+# ── readable colours ──
+
+fn UA_TEXT() { return 15131888.0 }   # #e6e0f0, the dark look's body colour
+fn UA_LINK() { return 6990079.0 }    # #6aa8ff, the dark look's link colour
+
+# `c` moved away from the ground `bg` until the two differ by a readable amount of brightness
+# (Horizon's own dark look: strongly; a page's own colours only when they would vanish).
+fn ly_readable(c_in, bg) {
+    if bg < 0.0 { return c_rgb24(c_in) }
+    bind c = c_over(c_in, bg)
+    bind lb = c_lum(bg)
+    bind lc = c_lum(c)
+    bind need = sel(st_get("c_dark", 1.0) > 0.5, 120.0, 40.0)
+    # a page's own colour that already stands out (lighter or darker) is kept
+    if st_get("c_dark", 1.0) < 0.5 && abs(lc - lb) >= need { return c }
+    if lb >= 140.0 {
+        if c == UA_TEXT() { return 2105376.0 }
+        if c == UA_LINK() { return 1728464.0 }
+        if lb - lc >= need { return c }
+        bind want = max(0.0, lb - need - 10.0)
+        if lc < 1.0 { return c }
+        return c_mix(c, 0.0, min(1.0, max(0.0, 1.0 - want / lc)))
+    }
+    if lc - lb >= need { return c }
+    bind want = min(255.0, lb + need + 20.0)
+    if lc >= 254.0 { return c }
+    return c_mix(c, C_WHITE(), min(1.0, max(0.0, (want - lc) / (255.0 - lc))))
+}
+
+# all the text under `node`, as one string (a button's label, an option's text, textContent)
+fn ly_node_text(node) {
+    if n_tag(node) == "#text" { return n_txt(node) }
+    bind out = ""
+    bind c = n_first(node)
+    while c >= 0.0 {
+        if n_tag(c) != "script" && n_tag(c) != "style" { bind out = out + ly_node_text(c) }
+        bind c = n_next(c)
+    }
+    return out
+}
+
+fn l_add(href) {
+    bind i = st_get("l_count", 0.0)
+    st_lpush("l_href", href)
+    st_set("l_count", i + 1.0)
+    return i
+}
+
+# page text uses the page font (Daemon Sans: every script Ling speaks); the chrome keeps font.ttf
+fn ly_font() { return st_get("pfont", st_get("font", 0.0)) }
+
+# (monospace text is drawn in the page font too, so it is measured in it)
+fn ly_text_w(size, mono, text) {
+    return font_width(ly_font(), size, text)
+}
+
+# the font's own space, the same one measuring a whole phrase counts
+fn ly_space_w(size) {
+    bind key = "spw:" + num_str(size)
+    bind v = st_get(key, 0.0 - 1.0)
+    if v < 0.0 {
+        bind v = font_width(ly_font(), size, "a a") - font_width(ly_font(), size, "aa")
+        if v <= 0.0 { bind v = size * 0.28 }
+        st_set(key, v)
+    }
+    return v
+}
+
+# a line's height for text of `size` with line-height `lhv` (S_LH)
+fn ly_lh(size, lhv) {
+    if lhv > 0.0 { return size * lhv }
+    if lhv < 0.0 { return 0.0 - lhv }
+    return size * LINE_K()
+}
+
+fn ly_px(v, base) { return c_res(v, base, 0.0) }
+
+fn ly_bw(sty, side) {
+    if list_get(sty, S_BST() + side) > 0.5 { return list_get(sty, S_BWT() + side) }
+    return 0.0
+}
+
+fn ly_text_tx(t, tt) {
+    if tt == 1.0 { return str_upper(t) }
+    if tt == 2.0 { return str_lower(t) }
+    if tt == 3.0 && str_len(t) > 0.0 { return str_upper(str_slice(t, 0.0, 1.0)) + str_slice(t, 1.0, str_len(t)) }
+    return t
+}
+
+# ── pictures ──
+# Every picture a page shows is fetched once per address (image_fetch, off the main thread):
+#   imj:<url> its job, imh:<url> its handle (-2 coming, -1 failed), imsz:<url> [w, h]
+# app.ling polls the jobs (im_pending) and lays the page out again when sizes arrive.
+
+fn ly_abs_url(u) {
+    if u == "" || str_starts_with(u, "data:") || str_starts_with(u, "svg:") { return u }
+    bind base = st_get("url", "")
+    if base == "" || str_starts_with(base, "about:") { return u }
+    return url_resolve(base, u)
+}
+
+fn ly_img_request(u) {
+    if u == "" { return 0.0 - 1.0 }
+    # vfs: is a picture on this machine (the kernel reads it from disk): only Horizon's own
+    # about: pages (Discord's preview of a pasted screenshot) may show one, never a web page
+    if str_starts_with(str_lower(u), "vfs:") && !str_starts_with(st_get("url", ""), "about:") { return 0.0 - 1.0 }
+    bind h = st_get("imh:" + u, 0.0 - 3.0)
+    if h > 0.0 - 2.5 { return h }
+    if st_get("im_count", 0.0) >= 400.0 { return 0.0 - 1.0 }
+    st_set("im_count", st_get("im_count", 0.0) + 1.0)
+    if str_find(u, ".avif") >= 0.0 && str_find(u, ".avif") > str_len(u) - 12.0 {
+        st_set("imh:" + u, 0.0 - 1.0)
+        return 0.0 - 1.0
+    }
+    st_set("imj:" + u, image_fetch(u))
+    st_set("imh:" + u, 0.0 - 2.0)
+    st_lpush("im_pending", u)
+    st_lpush("im_keys", u)
+    return 0.0 - 2.0
+}
+
+# [w, h] of a fetched picture, or [0, 0] while it is coming / when it failed
+fn ly_img_natural(u) {
+    if st_get("imh:" + u, 0.0 - 3.0) < 0.0 { return [0.0, 0.0] }
+    return st_get("imsz:" + u, [0.0, 0.0])
+}
+
+# the best address in a srcset for a picture about `want` px wide
+fn ly_srcset_pick(ss, want) {
+    bind cands = str_split(ss, ",")
+    bind best = ""
+    bind best_w = 0.0
+    bind big = ""
+    bind big_w = 0.0
+    bind first = ""
+    bind k = 0.0
+    bind t = []
+    bind u = ""
+    bind d = ""
+    bind wv = 0.0
+    while k < len(cands) {
+        bind t = c_tokens(str_trim(list_get(cands, k)))
+        if len(t) >= 1.0 {
+            bind u = list_get(t, 0.0)
+            if first == "" { bind first = u }
+            bind d = sel(len(t) >= 2.0, str_lower(list_get(t, 1.0)), "1x")
+            bind wv = c_num(d)
+            if str_ends_with(d, "x") { bind wv = wv * want }
+            if wv >= want && (best == "" || wv < best_w) {
+                bind best = u
+                bind best_w = wv
+            }
+            if wv > big_w {
+                bind big = u
+                bind big_w = wv
+            }
+        }
+        bind k = k + 1.0
+    }
+    if best != "" { return best }
+    if big != "" { return big }
+    return first
+}
+
+fn ly_img_src(i, want) {
+    bind src = h_decode(h_attr(i, "src"))
+    bind lazy = h_attr(i, "data-src")
+    if lazy == "" { bind lazy = h_attr(i, "data-lazy-src") }
+    if lazy == "" { bind lazy = h_attr(i, "data-original") }
+    if lazy != "" && (src == "" || str_starts_with(src, "data:image/gif") || str_starts_with(src, "data:image/svg") || str_starts_with(src, "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB")) { bind src = h_decode(lazy) }
+    bind ss = h_decode(h_attr(i, "srcset"))
+    if ss == "" { bind ss = h_decode(h_attr(i, "data-srcset")) }
+    if ss != "" && !str_starts_with(ss, "data:") {
+        bind pick = ly_srcset_pick(ss, max(160.0, want))
+        if pick != "" { bind src = pick }
+    }
+    if src == "" && n_par(i) >= 0.0 && n_tag(n_par(i)) == "picture" {
+        bind c = n_first(n_par(i))
+        while c >= 0.0 && src == "" {
+            if n_tag(c) == "source" && str_find(str_lower(h_attr(c, "type")), "avif") < 0.0 {
+                bind src = ly_srcset_pick(h_decode(h_attr(c, "srcset")), max(160.0, want))
+            }
+            bind c = n_next(c)
+        }
+    }
+    return ly_abs_url(str_trim(src))
+}
+
+# a replaced element's content size [w, h] from its attributes, CSS and its picture's own size
+fn ly_replaced_size(i, sty, avail, nat) {
+    bind tag = n_tag(i)
+    bind nw = list_get(nat, 0.0)
+    bind nh = list_get(nat, 1.0)
+    bind ws = list_get(sty, S_WIDTH())
+    bind hs = list_get(sty, S_HEIGHT())
+    bind w = 0.0 - 1.0
+    bind h = 0.0 - 1.0
+    if !c_is_auto(ws) && ws != L_NONE() && !(c_has_pct(ws) && avail >= 99999.0) { bind w = ly_px(ws, avail) }
+    if !c_is_auto(hs) && hs != L_NONE() && !c_has_pct(hs) { bind h = ly_px(hs, 0.0) }
+    bind boxs = list_get(sty, S_BOXS()) > 0.5
+    if boxs {
+        bind hz = ly_px(list_get(sty, S_PL()), avail) + ly_px(list_get(sty, S_PR()), avail) + ly_bw(sty, 1.0) + ly_bw(sty, 3.0)
+        bind vt = ly_px(list_get(sty, S_PT()), avail) + ly_px(list_get(sty, S_PB()), avail) + ly_bw(sty, 0.0) + ly_bw(sty, 2.0)
+        if w > 0.0 { bind w = max(0.0, w - hz) }
+        if h > 0.0 { bind h = max(0.0, h - vt) }
+    }
+    # the shape: the picture's own, else the attributes', else aspect-ratio
+    bind ratio = 0.0
+    if nw > 0.0 && nh > 0.0 { bind ratio = nh / nw }
+    bind aw = to_number(h_attr(i, "width"))
+    bind ah = to_number(h_attr(i, "height"))
+    if ratio <= 0.0 && aw > 0.0 && ah > 0.0 { bind ratio = ah / aw }
+    if ratio <= 0.0 && list_get(sty, S_RATIO()) > 0.0 { bind ratio = 1.0 / list_get(sty, S_RATIO()) }
+    bind dw = 300.0
+    bind dh = 150.0
+    if tag == "img" || tag == "svg" {
+        bind dw = sel(nw > 0.0, nw, 0.0)
+        bind dh = sel(nh > 0.0, nh, 0.0)
+    }
+    if tag == "video" && ratio <= 0.0 { bind ratio = 0.5625 }
+    # an <audio> with controls: the player's bar
+    if tag == "audio" {
+        bind dw = 300.0
+        bind dh = 54.0
+        bind ratio = 0.0
+    }
+    if w < 0.0 && h < 0.0 {
+        bind w = dw
+        bind h = dh
+        if tag == "video" || tag == "iframe" {
+            bind w = sel(aw > 0.0, aw, 300.0)
+            bind h = sel(ah > 0.0, ah, w * ratio)
+        }
+        if (tag == "img" || tag == "svg") && nw <= 0.0 {
+            bind w = sel(aw > 0.0, aw, 0.0)
+            bind h = sel(ah > 0.0, ah, 0.0)
+        }
+    } else if w < 0.0 {
+        bind w = sel(ratio > 0.0, h / ratio, dw)
+    } else if h < 0.0 {
+        bind h = sel(ratio > 0.0, w * ratio, dh)
+    }
+    # max-width (100% on most pages) and the line itself
+    bind mx = list_get(sty, S_MAXW())
+    bind cap = avail
+    if !c_is_none(mx) && !c_is_auto(mx) { bind cap = min(cap, ly_px(mx, avail)) }
+    if w > cap && cap > 0.0 {
+        if ratio > 0.0 && (c_is_auto(hs) || c_has_pct(hs)) { bind h = cap * ratio } else if c_is_auto(hs) { bind h = h * cap / w }
+        bind w = cap
+    }
+    bind mh = list_get(sty, S_MAXH())
+    if !c_is_none(mh) && !c_has_pct(mh) && h > ly_px(mh, 0.0) {
+        bind nh2 = ly_px(mh, 0.0)
+        if ratio > 0.0 && c_is_auto(ws) { bind w = nh2 / ratio }
+        bind h = nh2
+    }
+    bind minw = ly_px(list_get(sty, S_MINW()), avail)
+    if w < minw { bind w = minw }
+    return [max(0.0, floor(w)), max(0.0, floor(h))]
+}
+
+# an <svg> element as markup for the rasteriser (tag names get their SVG case back; fill and
+# stroke "currentColor" take the text colour; <use href="#x"> pulls the referenced shapes in)
+fn ly_svg_case(t) {
+    bind names = " lineargradient:linearGradient radialgradient:radialGradient clippath:clipPath textpath:textPath foreignobject:foreignObject fegaussianblur:feGaussianBlur feoffset:feOffset feblend:feBlend fecolormatrix:feColorMatrix fecomposite:feComposite feflood:feFlood femerge:feMerge femergenode:feMergeNode animatetransform:animateTransform "
+    bind p = str_find(names, " " + t + ":")
+    if p < 0.0 { return t }
+    bind rest = str_slice(names, p + str_len(t) + 2.0, 40.0)
+    return str_slice(rest, 0.0, str_find(rest, " "))
+}
+
+fn ly_xml_text(t) { return str_replace(str_replace(str_replace(t, "&", "&amp;"), "<", "&lt;"), ">", "&gt;") }
+
+fn ly_svg_markup(i, top) {
+    bind tag = n_tag(i)
+    if tag == "#text" { return ly_xml_text(h_decode(n_txt(i))) }
+    if tag == "script" { return "" }
+    bind name = ly_svg_case(tag)
+    bind attrs = n_attrs(i)
+    if top {
+        if str_find(attrs, "xmlns") < 0.0 { bind attrs = attrs + " xmlns=\"http://www.w3.org/2000/svg\"" }
+        if str_find(attrs, "xmlns:xlink") < 0.0 && str_find(attrs, "xlink:") >= 0.0 { bind attrs = attrs + " xmlns:xlink=\"http://www.w3.org/1999/xlink\"" }
+        bind attrs = attrs + " color=\"" + st_get("svg_color", "#000000") + "\""
+    }
+    bind out = "<" + name
+    if attrs != "" { bind out = out + " " + attrs }
+    bind out = out + ">"
+    bind c = n_first(i)
+    while c >= 0.0 {
+        bind out = out + ly_svg_markup(c, false)
+        bind c = n_next(c)
+    }
+    if tag == "use" {
+        bind ref = h_attr(i, "href")
+        if ref == "" { bind ref = h_attr(i, "xlink:href") }
+        if str_starts_with(ref, "#") { st_set("svg_uses", st_get("svg_uses", "") + " " + str_slice(ref, 1.0, str_len(ref))) }
+    }
+    return out + "</" + name + ">"
+}
+
+fn ly_by_id(id) {
+    if st_get("idmap_n", 0.0 - 1.0) != n_count() {
+        bind k = 0.0
+        bind n = n_count()
+        while k < n {
+            if n_tag(k) != "#text" && str_find(n_attrs(k), "id=") >= 0.0 {
+                bind v = h_attr(k, "id")
+                if v != "" { st_set("idm:" + v, k) }
+            }
+            bind k = k + 1.0
+        }
+        st_set("idmap_n", n)
+    }
+    return st_get("idm:" + id, 0.0 - 1.0)
+}
+
+fn ly_hex(c) {
+    bind h = "0123456789abcdef"
+    bind v = c_rgb24(max(0.0, c))
+    bind out = ""
+    bind k = 0.0
+    bind d = 0.0
+    while k < 6.0 {
+        bind d = floor(v / pow(16.0, 5.0 - k))
+        bind v = v - d * pow(16.0, 5.0 - k)
+        bind out = out + str_slice(h, d, 1.0)
+        bind k = k + 1.0
+    }
+    return "#" + out
+}
+
+# an inline <svg> rasterised at w x h; its address for the picture cache ("svg:<node>:<w>x<h>")
+fn ly_svg_url(i, w, h, color) {
+    bind u = "svg:" + num_str(i) + ":" + num_str(w) + "x" + num_str(h) + ":" + num_str(color)
+    if st_get("imh:" + u, 0.0 - 3.0) > 0.0 - 2.5 { return u }
+    st_set("svg_color", ly_hex(color))
+    st_set("svg_uses", "")
+    bind m = ly_svg_markup(i, true)
+    bind uses = str_split(str_trim(st_get("svg_uses", "")), " ")
+    bind defs = ""
+    bind k = 0.0
+    bind ref = 0.0 - 1.0
+    while k < len(uses) && k < 40.0 {
+        if list_get(uses, k) != "" {
+            bind ref = ly_by_id(list_get(uses, k))
+            if ref >= 0.0 && str_find(m, "id=\"" + list_get(uses, k) + "\"") < 0.0 {
+                bind defs = defs + str_replace(str_replace(ly_svg_markup(ref, false), "<symbol", "<symbol"), "</symbol>", "</symbol>")
+            }
+        }
+        bind k = k + 1.0
+    }
+    if defs != "" {
+        bind gt = str_find(m, ">")
+        bind m = str_slice(m, 0.0, gt + 1.0) + "<defs>" + defs + "</defs>" + str_slice(m, gt + 1.0, str_len(m))
+    }
+    bind hd = image_svg(m, w, h)
+    st_set("imh:" + u, hd)
+    st_set("imsz:" + u, [w, h])
+    st_lpush("im_keys", u)
+    if hd >= 0.0 { st_lpush("im_handles", hd) }
+    return u
+}
+
+# ── inline flow ──
+# The words of the current run live in lists keyed by the run's depth (w<d>_*), so a box laid
+# out inside a line (an inline-block) has runs of its own:
+#   t text  s size  c colour  b bold  u underline  l link  m mono  k kind  sp space before
+#   bw bh  box size  n node  bg background  lh line height  ra rb  the items of an atomic box
+#   va vertical-align  nw no wrap here  url picture address  ex extra
+# kinds: 0 word, 1 picture, 2 line break, 3 control, 4 canvas, 5 atomic box (already laid out
+# at 0,0: moved into place), 6 spacer, 7 video, 8 embedded page
+
+fn wp() { return st_get("wpre", "w0_") }
+
+fn w_reset() {
+    bind p = wp()
+    st_lclear(p + "t")
+    st_lclear(p + "s")
+    st_lclear(p + "c")
+    st_lclear(p + "b")
+    st_lclear(p + "u")
+    st_lclear(p + "l")
+    st_lclear(p + "m")
+    st_lclear(p + "k")
+    st_lclear(p + "sp")
+    st_lclear(p + "bw")
+    st_lclear(p + "bh")
+    st_lclear(p + "n")
+    st_lclear(p + "bg")
+    st_lclear(p + "lh")
+    st_lclear(p + "ra")
+    st_lclear(p + "rb")
+    st_lclear(p + "va")
+    st_lclear(p + "nw")
+    st_lclear(p + "url")
+    st_lclear(p + "ex")
+    st_lclear(p + "ls")
+    st_lclear(p + "gr")
+    st_set(p + "count", 0.0)
+    st_set(p + "pending", 0.0)
+    return 0.0
+}
+
+fn w_push() {
+    bind d = st_get("wdepth", 0.0) + 1.0
+    st_set("wdepth", d)
+    st_set("wpre", "w" + num_str(d) + "_")
+    return 0.0
+}
+
+fn w_pop() {
+    bind d = max(0.0, st_get("wdepth", 0.0) - 1.0)
+    st_set("wdepth", d)
+    st_set("wpre", "w" + num_str(d) + "_")
+    return 0.0
+}
+
+fn w_add(t, sty, link, kind, bw, bh) {
+    bind p = wp()
+    st_lpush(p + "t", t)
+    st_lpush(p + "s", list_get(sty, S_SIZE()))
+    st_lpush(p + "c", list_get(sty, S_COLOR()))
+    st_lpush(p + "b", list_get(sty, S_BOLD()))
+    st_lpush(p + "u", list_get(sty, S_UNDER()))
+    st_lpush(p + "l", link)
+    st_lpush(p + "m", list_get(sty, S_MONO()))
+    st_lpush(p + "k", kind)
+    st_lpush(p + "sp", st_get(p + "pending", 0.0))
+    st_lpush(p + "bw", bw)
+    st_lpush(p + "bh", bh)
+    st_lpush(p + "n", st_get("w_node", 0.0 - 1.0))
+    st_lpush(p + "bg", st_get("w_ibg", 0.0 - 1.0))
+    st_lpush(p + "lh", ly_lh(list_get(sty, S_SIZE()), list_get(sty, S_LH())))
+    st_lpush(p + "ra", st_get("w_ra", 0.0))
+    st_lpush(p + "rb", st_get("w_rb", 0.0))
+    st_lpush(p + "va", list_get(sty, S_VALIGN()))
+    st_lpush(p + "nw", sel(list_get(sty, S_PRE()) == 1.0 || list_get(sty, S_PRE()) == 2.0, 1.0, 0.0))
+    st_lpush(p + "url", st_get("w_url", ""))
+    st_lpush(p + "ex", st_get("w_ex", 0.0))
+    st_lpush(p + "ls", list_get(sty, S_LSP()))
+    st_lpush(p + "gr", st_get("w_igrad", 0.0))
+    st_set(p + "pending", 0.0)
+    st_set(p + "count", st_get(p + "count", 0.0) + 1.0)
+    st_set("w_url", "")
+    st_set("w_ex", 0.0)
+    return 0.0
+}
+
+fn w_space() {
+    st_set(wp() + "pending", 1.0)
+    return 0.0
+}
+
+fn w_text(txt, sty, link) {
+    bind pre = list_get(sty, S_PRE())
+    bind tt = list_get(sty, S_TT())
+    if pre == 1.0 || pre == 3.0 {
+        bind lines = str_split(str_replace(txt, "\r", ""), "\n")
+        bind k = 0.0
+        bind ln = ""
+        while k < len(lines) {
+            bind ln = list_get(lines, k)
+            if k > 0.0 { w_add("", sty, link, 2.0, 0.0, 0.0) }
+            if ln != "" {
+                bind ln = str_replace(ln, "\t", "    ")
+                if pre == 3.0 { w_words(ly_text_tx(ln, tt), sty, link) } else { w_add(ly_text_tx(ln, tt), sty, link, 0.0, 0.0, 0.0) }
+            }
+            bind k = k + 1.0
+        }
+        return 0.0
+    }
+    bind flat = str_replace(str_replace(str_replace(txt, "\n", " "), "\t", " "), "\r", " ")
+    w_words(ly_text_tx(flat, tt), sty, link)
+    return 0.0
+}
+
+fn w_words(flat, sty, link) {
+    bind parts = str_split(flat, " ")
+    bind n = len(parts)
+    bind k = 0.0
+    bind p = ""
+    bind size = list_get(sty, S_SIZE())
+    bind run_w = st_get("run_w", 800.0)
+    while k < n {
+        bind p = list_get(parts, k)
+        if p == "" {
+            w_space()
+        } else {
+            if str_len(p) * size * 0.45 > run_w && list_get(sty, S_PRE()) != 2.0 { w_long_word(p, sty, link, run_w) } else { w_add(p, sty, link, 0.0, 0.0, 0.0) }
+            if k < n - 1.0 { w_space() }
+        }
+        bind k = k + 1.0
+    }
+    return 0.0
+}
+
+# a word wider than the line (a long address): cut into pieces that fit
+fn w_long_word(p, sty, link, run_w) {
+    bind size = list_get(sty, S_SIZE())
+    bind mono = list_get(sty, S_MONO())
+    bind wd = ly_text_w(size, mono, p)
+    if wd <= run_w {
+        w_add(p, sty, link, 0.0, 0.0, 0.0)
+        return 0.0
+    }
+    bind per = max(4.0, floor(str_len(p) * run_w / wd * 0.95))
+    bind k = 0.0
+    bind first = true
+    while k < str_len(p) {
+        if !first { st_set(wp() + "pending", 0.0) }
+        w_add(str_slice(p, k, min(per, str_len(p) - k)), sty, link, 0.0, 0.0, 0.0)
+        # allow a break between the pieces
+        st_lset(wp() + "nw", st_get(wp() + "count", 1.0) - 1.0, 0.0 - 1.0)
+        bind first = false
+        bind k = k + per
+    }
+    return 0.0
+}
+
+# is this element laid out as one box inside a line?
+fn ly_atomic(disp) { return disp == D_IBLOCK() || disp == D_IFLEX() || disp == D_IGRID() }
+fn ly_blockish(disp) { return disp == D_BLOCK() || disp == D_LIST() || disp == D_FLEX() || disp == D_GRID() || disp == D_TABLE() || disp == D_ROW() || disp == D_CELL() || disp == D_ROWS() || disp == D_CAPTION() }
+
+# Flatten node `i` (inline content) into words.
+fn w_collect(i, ps, link) {
+    bind tag = n_tag(i)
+    if tag == "#text" {
+        st_set("w_node", n_par(i))
+        w_text(n_txt(i), ps, link)
+        return 0.0
+    }
+    bind sty = c_style(i, ps)
+    bind disp = list_get(sty, S_DISPLAY())
+    if disp < 0.5 { return 0.0 }
+    bind pos = list_get(sty, S_POS())
+    if pos == 2.0 || pos == 3.0 {
+        ly_abs_add(i, ps, st_get("run_x", 0.0), st_get("run_y", 0.0), pos == 3.0)
+        return 0.0
+    }
+    st_set("w_node", i)
+    bind lk = link
+    bind bw = 0.0
+    bind bh = 0.0
+    bind size = list_get(sty, S_SIZE())
+    bind run_w = st_get("run_w", 800.0)
+    if tag == "a" {
+        bind href = h_attr(i, "href")
+        if href != "" { bind lk = l_add(href) }
+    }
+    if tag == "br" {
+        w_add("", sty, lk, 2.0, 0.0, 0.0)
+        return 0.0
+    }
+    if tag == "canvas" {
+        # a scripted drawing surface (js.ling paints it); its fallback content is not shown
+        bind bw = to_number(h_attr(i, "width"))
+        bind bh = to_number(h_attr(i, "height"))
+        if bw <= 0.0 { bind bw = 300.0 }
+        if bh <= 0.0 { bind bh = 150.0 }
+        w_add("", sty, lk, 4.0, min(bw, 1600.0), min(bh, 1200.0))
+        return 0.0
+    }
+    if tag == "input" || tag == "button" || tag == "select" || tag == "textarea" {
+        if str_lower(h_attr(i, "type")) == "hidden" { return 0.0 }
+        bind sz = ly_control_size(i, sty, run_w)
+        st_set("w_node", i)
+        w_add("", sty, lk, 3.0, list_get(sz, 0.0), list_get(sz, 1.0))
+        return 0.0
+    }
+    if tag == "img" || tag == "svg" || tag == "video" || tag == "audio" || tag == "iframe" || tag == "embed" {
+        w_replaced(i, sty, lk, run_w)
+        return 0.0
+    }
+    if ly_atomic(disp) || list_get(sty, S_FLOAT()) > 0.5 || ly_blockish(disp) {
+        # an inline-block (or a float, or a block inside a link): laid out as a box of its own,
+        # at 0,0 for now; the line moves it into place
+        bind full = ly_blockish(disp) && list_get(sty, S_FLOAT()) < 0.5
+        # (the breaks around a block in a line are soft: an empty line they leave has no height)
+        if full {
+            st_set("w_ex", 1.0)
+            w_add("", sty, lk, 2.0, 0.0, 0.0)
+        }
+        w_push()
+        bind keep_link = st_get("ly_link", 0.0 - 1.0)
+        st_set("ly_link", lk)
+        bind a = st_get("d_count", 0.0)
+        bind hh = ly_box(i, 0.0, 0.0, run_w, ps, sel(full, run_w, 0.0 - 1.0))
+        bind ow = st_get("lb_ow", 0.0)
+        bind b = st_get("d_count", 0.0)
+        st_set("ly_link", keep_link)
+        w_pop()
+        st_set("w_ra", a)
+        st_set("w_rb", b)
+        st_set("w_node", i)
+        w_add("", sty, lk, 5.0, ow, hh)
+        st_set("w_ra", 0.0)
+        st_set("w_rb", 0.0)
+        if full {
+            st_set("w_ex", 1.0)
+            w_add("", sty, lk, 2.0, 0.0, 0.0)
+        }
+        return 0.0
+    }
+    # text a gradient shows through (background-clip: text)
+    bind keep_grad = st_get("w_igrad", 0.0)
+    if list_get(sty, S_CLIPTXT()) > 0.5 && len(list_get(sty, S_BGL())) > 0.0 { st_set("w_igrad", list_get(list_get(list_get(sty, S_BGL()), 0.0), 2.0)) }
+    # an inline element: its horizontal margin + border + padding as spacers, its background
+    # behind its words
+    bind left = ly_px(list_get(sty, S_ML()), run_w) + ly_bw(sty, 3.0) + ly_px(list_get(sty, S_PL()), run_w)
+    bind right = ly_px(list_get(sty, S_MR()), run_w) + ly_bw(sty, 1.0) + ly_px(list_get(sty, S_PR()), run_w)
+    bind keep_bg = st_get("w_ibg", 0.0 - 1.0)
+    bind bg = list_get(sty, S_BG())
+    if bg >= 0.0 { st_set("w_ibg", c_over(bg, st_get("ly_bg", c_ground()))) }
+    if left > 0.5 && left < 400.0 { w_add("", sty, lk, 6.0, left, 0.0) }
+    bind bef = st_lget("n_bef", i)
+    if bef != 0.0 && bef != "" { w_text(bef, sty, lk) }
+    w_collect_children(i, sty, lk)
+    bind aft = st_lget("n_aft", i)
+    if aft != 0.0 && aft != "" {
+        st_set("w_node", i)
+        w_text(aft, sty, lk)
+    }
+    if right > 0.5 && right < 400.0 {
+        st_set("w_node", i)
+        w_add("", sty, lk, 6.0, right, 0.0)
+    }
+    st_set("w_ibg", keep_bg)
+    st_set("w_igrad", keep_grad)
+    return 0.0
+}
+
+# the colour at t (0..1) along a gradient's stops [[colour, pos] ...] (pos -1: spread evenly)
+fn ly_grad_at(stops, t_in) {
+    bind n = len(stops)
+    if n < 1.0 { return 0.0 }
+    if n == 1.0 { return list_get(list_get(stops, 0.0), 0.0) }
+    bind t = max(0.0, min(1.0, t_in))
+    bind k = 0.0
+    bind pa = 0.0
+    bind pb = 0.0
+    bind ca = 0.0
+    bind cb = 0.0
+    while k < n - 1.0 {
+        bind pa = list_get(list_get(stops, k), 1.0)
+        bind pb = list_get(list_get(stops, k + 1.0), 1.0)
+        if pa < 0.0 { bind pa = k / (n - 1.0) }
+        if pb < 0.0 { bind pb = (k + 1.0) / (n - 1.0) }
+        if t <= pb || k == n - 2.0 {
+            bind ca = list_get(list_get(stops, k), 0.0)
+            bind cb = list_get(list_get(stops, k + 1.0), 0.0)
+            bind f = sel(pb > pa, (t - pa) / (pb - pa), 0.0)
+            bind f = max(0.0, min(1.0, f))
+            if ca < 0.0 { return cb }
+            if cb < 0.0 { return ca }
+            bind a = c_alpha(ca) + (c_alpha(cb) - c_alpha(ca)) * f
+            return c_with_alpha(c_mix(c_rgb24(ca), c_rgb24(cb), f), a)
+        }
+        bind k = k + 1.0
+    }
+    return list_get(list_get(stops, n - 1.0), 0.0)
+}
+
+# what a layer looks like on average (for keeping text readable over it)
+fn ly_layer_avg(layer, under) {
+    if list_get(layer, 0.0) == 2.0 { return c_over(c_with_alpha(c_rgb24(list_get(layer, 2.0)), c_alpha(list_get(layer, 2.0)) * list_get(layer, 4.0) / list_get(layer, 3.0)), under) }
+    bind st1 = list_get(layer, 2.0)
+    return c_over(ly_grad_at(st1, 0.5), under)
+}
+
+fn w_collect_children(i, sty, lk) {
+    bind kl = ly_child_list(i)
+    bind k = 0.0
+    while k < len(kl) {
+        w_collect(list_get(kl, k), sty, lk)
+        bind k = k + 1.0
+    }
+    return 0.0
+}
+
+# a node's children for layout: its ::before box, the tree's children, its ::after box
+fn ly_child_list(i) {
+    bind out = []
+    bind pb = st_lget("n_pb", i)
+    if pb > 0.5 { bind out = list_push(out, pb - 1.0) }
+    bind c = n_first(i)
+    while c >= 0.0 {
+        bind out = list_push(out, c)
+        bind c = n_next(c)
+    }
+    bind pa = st_lget("n_pa", i)
+    if pa > 0.5 { bind out = list_push(out, pa - 1.0) }
+    return out
+}
+
+# form controls: their own sizes, unless the page sizes them
+fn ly_control_size(i, sty, avail) {
+    bind tag = n_tag(i)
+    bind size = list_get(sty, S_SIZE())
+    bind t = f_type(i)
+    bind bh = floor(min(size, 15.0) * 1.3 + 10.0)
+    bind bw = 200.0
+    if t == "checkbox" || t == "radio" {
+        bind bw = 14.0
+        bind bh = 14.0
+    } else if f_is_button(i) || tag == "button" {
+        bind bw = font_width(ly_font(), min(size, 15.0), f_button_label(i)) + 28.0
+    } else if tag == "textarea" {
+        bind cols = to_number(h_attr(i, "cols"))
+        bind rows = to_number(h_attr(i, "rows"))
+        if cols <= 0.0 { bind cols = 40.0 }
+        if rows <= 0.0 { bind rows = 3.0 }
+        bind bw = min(cols * 8.0 + 12.0, 640.0)
+        bind bh = rows * floor(min(size, 15.0) * 1.3) + 10.0
+    } else if tag == "select" {
+        bind opts = f_options(i)
+        bind bw = 60.0
+        bind k = 0.0
+        while k < len(opts) {
+            bind bw = max(bw, font_width(ly_font(), min(size, 15.0), f_option_text(list_get(opts, k))) + 34.0)
+            bind k = k + 1.0
+        }
+        bind bw = min(bw, 360.0)
+    } else {
+        bind cols = to_number(h_attr(i, "size"))
+        bind bw = sel(cols > 0.0, min(cols * 8.0 + 16.0, 480.0), 200.0)
+    }
+    if t != "checkbox" && t != "radio" {
+        # the page's padding and borders make the control's height
+        bind pv = ly_px(list_get(sty, S_PT()), avail) + ly_px(list_get(sty, S_PB()), avail) + ly_bw(sty, 0.0) + ly_bw(sty, 2.0)
+        if pv > 0.0 && tag != "textarea" { bind bh = max(bh, floor(min(size, 15.0) * 1.35 + pv)) }
+        bind ws = list_get(sty, S_WIDTH())
+        # (a percentage means nothing while the natural size is being measured)
+        if !c_is_auto(ws) && ws != L_NONE() && !(c_has_pct(ws) && avail >= 99999.0) { bind bw = max(20.0, ly_px(ws, avail)) }
+        bind hs = list_get(sty, S_HEIGHT())
+        if !c_is_auto(hs) && !c_has_pct(hs) && ly_px(hs, 0.0) > 8.0 { bind bh = ly_px(hs, 0.0) }
+    }
+    return [min(bw, avail), bh]
+}
+
+# an <img>, <svg>, <video> or <iframe> inside a line
+fn w_replaced(i, sty, lk, run_w) {
+    bind tag = n_tag(i)
+    bind nat = [0.0, 0.0]
+    bind u = ""
+    bind kind = 1.0
+    if tag == "img" {
+        bind u = ly_img_src(i, run_w)
+        bind aw = to_number(h_attr(i, "width"))
+        bind ah = to_number(h_attr(i, "height"))
+        # a tracking pixel
+        if aw > 0.0 && aw <= 2.0 && ah > 0.0 && ah <= 2.0 { return 0.0 }
+        if u != "" {
+            ly_img_request(u)
+            bind nat = ly_img_natural(u)
+        }
+    }
+    if tag == "audio" {
+        bind kind = 7.0
+        bind u = ly_audio_src(i)
+    }
+    if tag == "video" {
+        bind kind = 7.0
+        bind u = ly_video_src(i)
+        bind poster = ly_abs_url(h_decode(h_attr(i, "poster")))
+        if poster != "" {
+            ly_img_request(poster)
+            bind nat = ly_img_natural(poster)
+        }
+    }
+    if tag == "iframe" || tag == "embed" {
+        bind kind = 8.0
+        bind u = ly_abs_url(h_decode(h_attr(i, "src")))
+        if u == "" { bind u = ly_abs_url(h_decode(h_attr(i, "data-src"))) }
+        if u == "" { return 0.0 }
+    }
+    bind sz = ly_replaced_size(i, sty, run_w, nat)
+    bind w = list_get(sz, 0.0)
+    bind h = list_get(sz, 1.0)
+    if tag == "svg" {
+        if w <= 0.0 || h <= 0.0 {
+            bind vb = str_split(str_trim(str_replace(h_attr(i, "viewbox"), ",", " ")), " ")
+            bind size = list_get(sty, S_SIZE())
+            bind w = sel(w > 0.0, w, size * 1.2)
+            bind h = sel(h > 0.0, h, w)
+            if len(vb) >= 4.0 && to_number(list_get(vb, 2.0)) > 0.0 && w > 0.0 { bind h = floor(w * to_number(list_get(vb, 3.0)) / to_number(list_get(vb, 2.0))) }
+        }
+        if w < 1.0 || h < 1.0 { return 0.0 }
+        bind u = ly_svg_url(i, min(w, 2048.0), min(h, 2048.0), ly_readable(list_get(sty, S_COLOR()), st_get("ly_bg", c_ground())))
+    }
+    if tag == "img" && w <= 0.0 && h <= 0.0 {
+        # not here yet (or it failed): a small placeholder, or its alt text
+        bind alt = h_attr(i, "alt")
+        if st_get("imh:" + u, 0.0 - 3.0) == 0.0 - 1.0 || u == "" {
+            if alt != "" { w_text(alt, sty, lk) }
+            return 0.0
+        }
+        bind w = 16.0
+        bind h = 16.0
+    }
+    st_set("w_url", u)
+    st_set("w_ex", list_get(sty, S_FIT()))
+    st_set("w_node", i)
+    # the box's own margin + border + padding around the picture
+    bind ml = ly_px(list_get(sty, S_ML()), run_w) + ly_px(list_get(sty, S_PL()), run_w) + ly_bw(sty, 3.0)
+    bind mr = ly_px(list_get(sty, S_MR()), run_w) + ly_px(list_get(sty, S_PR()), run_w) + ly_bw(sty, 1.0)
+    if ml > 0.5 && ml < 200.0 { w_add("", sty, lk, 6.0, ml, 0.0) }
+    st_set("w_url", u)
+    st_set("w_ex", list_get(sty, S_FIT()))
+    if tag == "video" { st_set("w_ex", ly_abs_url(h_decode(h_attr(i, "poster")))) }
+    w_add(h_attr(i, "alt"), sty, lk, kind, w, h)
+    if mr > 0.5 && mr < 200.0 { w_add("", sty, lk, 6.0, mr, 0.0) }
+    return 0.0
+}
+
+fn ly_video_src(i) {
+    bind src = h_decode(h_attr(i, "src"))
+    bind c = n_first(i)
+    while c >= 0.0 && src == "" {
+        if n_tag(c) == "source" {
+            bind ty = str_lower(h_attr(c, "type"))
+            bind s = h_decode(h_attr(c, "src"))
+            if s != "" && (ty == "" || str_find(ty, "mp4") >= 0.0) && !str_ends_with(str_lower(s), ".webm") { bind src = s }
+        }
+        bind c = n_next(c)
+    }
+    return ly_abs_url(src)
+}
+
+# an <audio>'s address: its src, else its first <source>
+fn ly_audio_src(i) {
+    bind src = h_decode(h_attr(i, "src"))
+    bind c = n_first(i)
+    while c >= 0.0 && src == "" {
+        if n_tag(c) == "source" { bind src = h_decode(h_attr(c, "src")) }
+        bind c = n_next(c)
+    }
+    return ly_abs_url(src)
+}
+
+# Flow the collected words into lines at (x, y) within width w. Returns the height.
+fn w_flow(x, y, w, align) {
+    bind p = wp()
+    bind n = st_get(p + "count", 0.0)
+    if n < 0.5 { return 0.0 }
+    bind ly = y
+    bind lx = x
+    bind line_start = 0.0
+    bind k = 0.0
+    bind kind = 0.0
+    bind size = 16.0
+    bind wd = 0.0
+    bind spw = 0.0
+    bind t = ""
+    bind brk = false
+    bind can = false
+    bind lh = 0.0
+    bind prevk = 0.0 - 1.0
+    while k <= n {
+        bind brk = k == n
+        if !brk {
+            bind kind = st_lget(p + "k", k)
+            bind size = st_lget(p + "s", k)
+            bind t = st_lget(p + "t", k)
+            if kind == 2.0 {
+                bind brk = true
+                bind wd = 0.0
+            } else if kind == 0.0 {
+                bind wd = ly_text_w(size, st_lget(p + "m", k), t) + st_lget(p + "ls", k) * str_len(t)
+            } else {
+                bind wd = st_lget(p + "bw", k)
+            }
+            bind spw = 0.0
+            if st_lget(p + "sp", k) > 0.5 && lx > x { bind spw = ly_space_w(size) }
+            # a line may break at a space, around a box, or between the pieces of a long word
+            bind can = spw > 0.0 || kind == 1.0 || kind == 3.0 || kind == 4.0 || kind == 5.0 || kind == 7.0 || kind == 8.0 || prevk == 1.0 || prevk == 5.0 || st_lget(p + "nw", k) < 0.0
+            if st_lget(p + "nw", k) > 0.5 && spw > 0.0 && k > 0.0 && st_lget(p + "nw", k - 1.0) > 0.5 { bind can = false }
+            if !brk && can && lx > x && lx + spw + wd > x + w + 0.5 {
+                bind lh = w_emit_line(line_start, k, x, ly, lx - x, w, align)
+                bind ly = ly + lh
+                bind lx = x
+                bind line_start = k
+                bind spw = 0.0
+            }
+        }
+        if brk {
+            bind soft = k < n && st_lget(p + "ex", k) == 1.0
+            if k > line_start || (k < n && lx == x && !soft) {
+                bind lh = w_emit_line(line_start, k, x, ly, lx - x, w, align)
+                if lh < 1.0 && k < n && !soft && k == line_start { bind lh = ly_lh(size, 0.0) }
+                bind ly = ly + lh
+            }
+            bind lx = x
+            bind line_start = k + 1.0
+            bind prevk = 0.0 - 1.0
+        } else {
+            st_lset(p + "bw", k, wd)
+            st_lset(p + "sp", k, spw)
+            bind lx = lx + spw + wd
+            bind prevk = kind
+        }
+        bind k = k + 1.0
+    }
+    return ly - y
+}
+
+# Emit words [a, b) as one line at y; the content is `used` wide. Returns the line's height.
+# Text sits on a common baseline; boxes sit on it too (or middle / top / bottom).
+fn w_emit_line(a, b, x, y, used, w, align) {
+    bind p = wp()
+    bind k = a
+    bind kind = 0.0
+    bind size = 0.0
+    bind lhw = 0.0
+    bind bh = 0.0
+    bind base = 0.0
+    bind desc = 0.0
+    bind tall = 0.0
+    bind va = 0.0
+    bind any = false
+    # pass 1: the baseline and the line's height
+    while k < b {
+        bind kind = st_lget(p + "k", k)
+        if kind != 2.0 {
+            bind any = true
+            bind size = st_lget(p + "s", k)
+            if kind == 0.0 || kind == 6.0 {
+                bind lhw = st_lget(p + "lh", k)
+                bind base = max(base, (lhw - size) / 2.0 + size * 0.8)
+                bind desc = max(desc, (lhw - size) / 2.0 + size * 0.2)
+            } else {
+                bind bh = st_lget(p + "bh", k)
+                bind va = st_lget(p + "va", k)
+                if va == 0.0 { bind base = max(base, bh) } else { bind tall = max(tall, bh) }
+            }
+        }
+        bind k = k + 1.0
+    }
+    if !any { return 0.0 }
+    bind lh = max(base + desc, tall)
+    if lh < 1.0 { return 0.0 }
+    bind off = 0.0
+    if align == 1.0 { bind off = max(0.0, floor((w - used) / 2.0)) }
+    if align == 2.0 { bind off = max(0.0, w - used) }
+    bind lx = x + off
+    bind k = a
+    bind wd = 0.0
+    bind c = 0.0
+    bind t = ""
+    bind link = 0.0 - 1.0
+    bind ty = 0.0
+    bind by = 0.0
+    bind bg = 0.0
+    bind spw = 0.0
+    bind under = st_get("ly_bg", c_ground())
+    bind it = 0.0
+    # inline elements' backgrounds first, all of them (a padding after a word must not cover
+    # it): behind each word, and the space before it when the word before had the same one
+    bind bk = a
+    bind bxl = lx
+    bind bbg = 0.0
+    bind bsp = 0.0
+    bind bsz = 0.0
+    bind bkd = 0.0
+    while bk < b {
+        bind bkd = st_lget(p + "k", bk)
+        if bkd != 2.0 {
+            bind bsp = st_lget(p + "sp", bk)
+            bind bbg = st_lget(p + "bg", bk)
+            if bbg >= 0.0 && (bkd == 0.0 || bkd == 6.0) {
+                bind bsz = st_lget(p + "s", bk)
+                bind lead = sel(bsp > 0.0 && bk > a && st_lget(p + "bg", bk - 1.0) == bbg, bsp, 0.0)
+                st_set("ly_node", st_lget(p + "n", bk))
+                d_add(0.0, bxl + bsp - lead, y + base - bsz * 0.9, st_lget(p + "bw", bk) + lead, bsz * 1.25, bbg, "", 0.0, st_lget(p + "l", bk), 0.0)
+            }
+            bind bxl = bxl + bsp + st_lget(p + "bw", bk)
+        }
+        bind bk = bk + 1.0
+    }
+    while k < b {
+        bind kind = st_lget(p + "k", k)
+        if kind != 2.0 {
+            bind spw = st_lget(p + "sp", k)
+            bind size = st_lget(p + "s", k)
+            bind wd = st_lget(p + "bw", k)
+            bind c = st_lget(p + "c", k)
+            bind t = st_lget(p + "t", k)
+            bind link = st_lget(p + "l", k)
+            bind bg = st_lget(p + "bg", k)
+            st_set("ly_node", st_lget(p + "n", k))
+            bind lx = lx + spw
+            bind under2 = sel(bg >= 0.0, bg, under)
+            if kind == 0.0 {
+                bind c = ly_readable(c, under2)
+                bind ty = y + base - size * 0.8
+                bind lsp = st_lget(p + "ls", k)
+                bind grad = st_lget(p + "gr", k)
+                if lsp > 0.05 || grad != 0.0 {
+                    # spaced letters, or text coloured by a gradient: one item per letter
+                    bind q = 0.0
+                    bind cxp = lx
+                    bind ch1 = ""
+                    bind cwid = 0.0
+                    bind gcol = c
+                    while q < str_len(t) {
+                        bind ch1 = str_slice(t, q, 1.0)
+                        bind cwid = ly_text_w(size, st_lget(p + "m", k), ch1)
+                        if grad != 0.0 { bind gcol = ly_readable(ly_grad_at(grad, (cxp - x) / max(1.0, used)), under2) }
+                        d_add(sel(link >= 0.0, 2.0, 1.0), cxp, ty, cwid + lsp, size * 1.25, gcol, ch1, size, link, st_lget(p + "b", k))
+                        bind cxp = cxp + cwid + lsp
+                        bind q = q + 1.0
+                    }
+                } else {
+                    d_add(sel(link >= 0.0, 2.0, 1.0), lx, ty, wd, size * 1.25, c, t, size, link, st_lget(p + "b", k))
+                }
+                if st_lget(p + "u", k) > 0.5 { d_add(4.0, lx, ty + size * 0.98, wd, max(1.0, floor(size / 14.0)), c, "", 0.0, link, 0.0) }
+            } else if kind != 6.0 {
+                bind bh = st_lget(p + "bh", k)
+                bind va = st_lget(p + "va", k)
+                bind by = y + base - bh
+                if va == 1.0 { bind by = y + floor((lh - bh) / 2.0) }
+                if va == 2.0 { bind by = y }
+                if va == 3.0 { bind by = y + lh - bh }
+                if kind == 5.0 {
+                    d_shift(st_lget(p + "ra", k), st_lget(p + "rb", k), lx, by)
+                } else if kind == 1.0 {
+                    bind it = d_add(3.0, lx, by, wd, bh, ly_readable(c, under), t, size, link, 0.0)
+                    st_lset("d_u", it, st_lget(p + "url", k))
+                    st_lset("d_e", it, st_lget(p + "ex", k))
+                } else if kind == 3.0 {
+                    d_add(6.0, lx, by, wd, bh, ly_readable(c, under), "", size, link, 0.0)
+                } else if kind == 4.0 {
+                    d_add(7.0, lx, by, wd, bh, c, "", size, link, 0.0)
+                } else if kind == 7.0 {
+                    bind it = d_add(11.0, lx, by, wd, bh, c, st_lget(p + "ex", k), size, link, 0.0)
+                    st_lset("d_u", it, st_lget(p + "url", k))
+                } else if kind == 8.0 {
+                    bind it = d_add(12.0, lx, by, wd, bh, ly_readable(c, under), "", size, link, 0.0)
+                    st_lset("d_u", it, st_lget(p + "url", k))
+                }
+            }
+            bind lx = lx + wd
+        }
+        bind k = k + 1.0
+    }
+    return lh
+}
+
+# ── absolute and fixed boxes ──
+# Each positioned box opens a frame (ab<depth>); absolute descendants are deferred into it as
+# [node, parent style, static x, static y, fixed] and laid out when the box's size is known.
+# Fixed ones go to the root frame and are placed against the window.
+
+fn ly_abs_push() {
+    bind d = st_get("ab_depth", 0.0) + 1.0
+    st_set("ab_depth", d)
+    st_lclear("ab" + num_str(d))
+    return 0.0
+}
+
+fn ly_abs_add(i, ps, sx, sy, fixed) {
+    bind key = "ab" + num_str(sel(fixed, 0.0, st_get("ab_depth", 0.0)))
+    st_lpush(key, i)
+    st_lpush(key, ps)
+    st_lpush(key, sx)
+    st_lpush(key, sy)
+    st_lpush(key, sel(fixed, 1.0, 0.0))
+    return 0.0
+}
+
+# lay the frame's boxes out against the padding box (px, py, pw, ph) and close the frame
+fn ly_abs_flush(px, py, pw, ph) {
+    bind d = st_get("ab_depth", 0.0)
+    bind key = "ab" + num_str(d)
+    bind k = 0.0
+    while k < st_llen(key) {
+        ly_abs_one(st_lget(key, k), st_lget(key, k + 1.0), st_lget(key, k + 2.0), st_lget(key, k + 3.0), st_lget(key, k + 4.0) > 0.5, px, py, pw, ph)
+        bind k = k + 5.0
+    }
+    st_lclear(key)
+    if d > 0.0 { st_set("ab_depth", d - 1.0) }
+    return 0.0
+}
+
+fn ly_abs_one(i, ps, sx, sy, fixed, px_in, py_in, pw_in, ph_in) {
+    bind sty = c_style(i, ps)
+    if list_get(sty, S_HIDE()) > 0.5 || list_get(sty, S_DISPLAY()) < 0.5 { return 0.0 }
+    # a heavily blurred blob (an ambient glow) is all but invisible: left out
+    if list_get(sty, S_BLUR()) >= 24.0 { return 0.0 }
+    bind px = px_in
+    bind py = py_in
+    bind pw = pw_in
+    bind ph = ph_in
+    if fixed {
+        bind px = 0.0
+        bind py = 0.0
+        bind pw = st_get("ly_vw", 1024.0)
+        bind ph = st_get("ly_vh", 700.0)
+    }
+    bind lt = list_get(sty, S_LEFT())
+    bind rt = list_get(sty, S_RIGHT())
+    bind tp = list_get(sty, S_TOP())
+    bind bt = list_get(sty, S_BOTTOM())
+    bind ws = list_get(sty, S_WIDTH())
+    bind ml = ly_px(list_get(sty, S_ML()), pw)
+    bind mr = ly_px(list_get(sty, S_MR()), pw)
+    bind ow = 0.0 - 1.0
+    if !c_is_auto(ws) {
+        bind ow = 0.0
+    } else if !c_is_auto(lt) && !c_is_auto(rt) {
+        bind ow = max(0.0, pw - ly_px(lt, pw) - ly_px(rt, pw))
+    }
+    bind keep_fixed = st_get("ly_fixed", 0.0)
+    if fixed { st_set("ly_fixed", 1.0) }
+    bind a = st_get("d_count", 0.0)
+    bind avail = pw
+    if !c_is_auto(lt) { bind avail = max(40.0, pw - ly_px(lt, pw)) }
+    bind h = ly_box(i, 0.0, 0.0, sel(ow > 0.0, ow, avail), ps, sel(ow > 0.0, ow, sel(c_is_auto(ws), 0.0 - 1.0, 0.0)))
+    bind bw = st_get("lb_ow", 0.0)
+    bind b = st_get("d_count", 0.0)
+    bind decos = st_get("lb_deco", [])
+    bind bby = st_get("lb_by", 0.0)
+    st_set("ly_fixed", keep_fixed)
+    # stretched between top and bottom
+    if !c_is_auto(tp) && !c_is_auto(bt) && c_is_auto(list_get(sty, S_HEIGHT())) {
+        bind want = ph - ly_px(tp, ph) - ly_px(bt, ph)
+        if want > h {
+            ly_deco_resize(decos, bby, want - ly_px(list_get(sty, S_MT()), pw) - ly_px(list_get(sty, S_MB()), pw))
+            bind h = want
+        }
+    }
+    # visually hidden (1px boxes, see-through ones), or a window-sized overlay (a menu's
+    # backdrop, a dialog) that a script would show later
+    bind solid = list_get(sty, S_BG()) >= 0.0 && c_alpha(list_get(sty, S_BG())) >= 0.3
+    if bw <= 2.0 || list_get(sty, S_OPAC()) < 0.05 || (fixed && solid && h > st_get("ly_vh", 700.0) * 0.7 && bw > pw * 0.7) {
+        ly_hide_range(a, b)
+        return 0.0
+    }
+    bind x = sx
+    if !c_is_auto(lt) {
+        bind x = px + ly_px(lt, pw)
+    } else if !c_is_auto(rt) {
+        bind x = px + pw - ly_px(rt, pw) - bw
+    }
+    bind y = sy
+    if !c_is_auto(tp) {
+        bind y = py + ly_px(tp, ph)
+    } else if !c_is_auto(bt) {
+        bind y = py + ph - ly_px(bt, ph) - h
+    }
+    d_shift(a, b, x, y)
+    return 0.0
+}
+
+fn ly_hide_range(a, b) {
+    bind k = a
+    while k < b {
+        st_lset("d_k", k, 0.0 - 1.0)
+        st_lset("d_n", k, 0.0 - 1.0)
+        bind k = k + 1.0
+    }
+    return 0.0
+}
+
+# ── measuring ──
+# [max-content, min-content] widths of node i's margin box (cached for one layout pass).
+
+fn ly_measure(i, ps) {
+    if st_lget("m_f", i) > 0.5 { return st_lget("m_v", i) }
+    bind r = ly_measure_do(i, ps)
+    st_lset("m_v", i, r)
+    st_lset("m_f", i, 1.0)
+    return r
+}
+
+# a child's widths as its parent counts them: absolute / fixed boxes take no room
+fn ly_measure_child(c, ps) {
+    if n_tag(c) != "#text" {
+        bind pos = list_get(c_style(c, ps), S_POS())
+        if pos == 2.0 || pos == 3.0 { return [0.0, 0.0] }
+    }
+    bind r = ly_measure(c, ps)
+    return r
+}
+
+fn ly_hz(sty, base) {
+    return ly_px(list_get(sty, S_ML()), base) + ly_px(list_get(sty, S_MR()), base) + ly_px(list_get(sty, S_PL()), base) + ly_px(list_get(sty, S_PR()), base) + ly_bw(sty, 1.0) + ly_bw(sty, 3.0)
+}
+
+fn ly_measure_do(i, ps) {
+    bind tag = n_tag(i)
+    if tag == "#text" {
+        bind t = str_trim(str_replace(str_replace(n_txt(i), "\n", " "), "\t", " "))
+        if t == "" { return [0.0, 0.0] }
+        bind size = list_get(ps, S_SIZE())
+        bind mx = ly_text_w(size, list_get(ps, S_MONO()), ly_text_tx(t, list_get(ps, S_TT()))) + list_get(ps, S_LSP()) * str_len(t)
+        if list_get(ps, S_PRE()) == 2.0 || list_get(ps, S_PRE()) == 1.0 { return [mx, mx] }
+        # the longest word, roughly
+        bind words = str_split(t, " ")
+        bind longest = ""
+        bind k = 0.0
+        while k < len(words) {
+            if str_len(list_get(words, k)) > str_len(longest) { bind longest = list_get(words, k) }
+            bind k = k + 1.0
+        }
+        bind mn = ly_text_w(size, list_get(ps, S_MONO()), longest)
+        return [mx, min(mn, mx)]
+    }
+    bind sty = c_style(i, ps)
+    bind disp = list_get(sty, S_DISPLAY())
+    if disp < 0.5 { return [0.0, 0.0] }
+    bind hz = ly_hz(sty, 0.0)
+    bind ws = list_get(sty, S_WIDTH())
+    bind boxs = list_get(sty, S_BOXS()) > 0.5
+    bind pad = hz - ly_px(list_get(sty, S_ML()), 0.0) - ly_px(list_get(sty, S_MR()), 0.0)
+    if ws > 0.0 - 9000000.0 && ws >= 0.0 {
+        bind ow = ws + hz
+        if boxs { bind ow = ws + hz - pad }
+        return [ow, ow]
+    }
+    if tag == "img" || tag == "svg" || tag == "video" || tag == "audio" || tag == "iframe" || tag == "canvas" || tag == "embed" {
+        bind nat = [0.0, 0.0]
+        if tag == "img" {
+            bind u = ly_img_src(i, 800.0)
+            bind nat = ly_img_natural(u)
+        }
+        bind sz = ly_replaced_size(i, sty, 100000.0, nat)
+        if tag == "canvas" {
+            bind cw = to_number(h_attr(i, "width"))
+            bind sz = [sel(cw > 0.0, cw, 300.0), 0.0]
+        }
+        if tag == "svg" && list_get(sz, 0.0) <= 0.0 { bind sz = [list_get(sty, S_SIZE()) * 1.2, 0.0] }
+        bind wv = list_get(sz, 0.0) + hz
+        # max-width: 100% pictures can shrink to nothing
+        bind mn = wv
+        if c_has_pct(list_get(sty, S_MAXW())) { bind mn = 0.0 }
+        return [wv, mn]
+    }
+    if tag == "input" || tag == "button" || tag == "select" || tag == "textarea" {
+        bind sz = ly_control_size(i, sty, 100000.0)
+        return [list_get(sz, 0.0) + ly_px(list_get(sty, S_ML()), 0.0) + ly_px(list_get(sty, S_MR()), 0.0), list_get(sz, 0.0)]
+    }
+    bind row = ((disp == D_FLEX() || disp == D_IFLEX()) && (list_get(sty, S_FDIR()) == 0.0 || list_get(sty, S_FDIR()) == 2.0)) || disp == D_ROW()
+    # a grid with as many columns as items (a button's icon / label / icon) adds up like a row
+    bind gn = 0.0
+    if disp == D_GRID() || disp == D_IGRID() {
+        bind gn = max(ly_grid_count_hint(list_get(sty, S_GCOLS())), list_get(ly_grid_areas(list_get(sty, S_GAREAS())), 1.0))
+        ly_grid_areas_clear()
+        bind nkids = 0.0
+        bind kq2 = 0.0
+        bind gkl = ly_child_list(i)
+        while kq2 < len(gkl) {
+            if !ly_text_blank(list_get(gkl, kq2)) { bind nkids = nkids + 1.0 }
+            bind kq2 = kq2 + 1.0
+        }
+        if gn > 1.0 && nkids <= gn { bind row = true }
+    }
+    bind gap = ly_px(list_get(sty, S_GAPC()), 0.0)
+    bind mx = 0.0
+    bind mn = 0.0
+    bind run_mx = 0.0
+    bind run_mn = 0.0
+    bind cnt = 0.0
+    bind kl = ly_child_list(i)
+    bind kq = 0.0
+    bind c = 0.0
+    bind m = []
+    bind cs = []
+    bind cd = 0.0
+    bind bef = st_lget("n_bef", i)
+    if bef != 0.0 && bef != "" { bind run_mx = ly_text_w(list_get(sty, S_SIZE()), 0.0, bef) + 4.0 }
+    while kq < len(kl) {
+        bind c = list_get(kl, kq)
+        bind m = ly_measure_child(c, sty)
+        if list_get(m, 0.0) > 0.0 || list_get(m, 1.0) > 0.0 {
+            if row {
+                bind mx = mx + list_get(m, 0.0) + sel(cnt > 0.0, gap, 0.0)
+                if list_get(sty, S_FWRAP()) > 0.5 { bind mn = max(mn, list_get(m, 1.0)) } else { bind mn = mn + list_get(m, 1.0) + sel(cnt > 0.0, gap, 0.0) }
+                bind cnt = cnt + 1.0
+            } else {
+                bind cd = 1.0
+                bind fl = false
+                if n_tag(c) != "#text" {
+                    bind cs = c_style(c, sty)
+                    bind cd = list_get(cs, S_DISPLAY())
+                    # floats line up side by side, so a shrink-wrapped box holding them is their sum
+                    bind fl = list_get(cs, S_FLOAT()) > 0.5
+                }
+                if (cd == D_INLINE() || ly_atomic(cd) || fl) && !(disp == D_GRID() || disp == D_FLEX() || disp == D_IFLEX() || disp == D_IGRID()) {
+                    # inline content adds up along the line
+                    bind run_mx = run_mx + list_get(m, 0.0) + 4.0
+                    bind run_mn = max(run_mn, list_get(m, 1.0))
+                } else {
+                    bind mx = max(mx, max(run_mx, list_get(m, 0.0)))
+                    bind mn = max(mn, max(run_mn, list_get(m, 1.0)))
+                    bind run_mx = 0.0
+                    bind run_mn = 0.0
+                }
+            }
+        }
+        bind kq = kq + 1.0
+    }
+    bind mx = max(mx, run_mx)
+    bind mn = max(mn, run_mn)
+    if (disp == D_GRID() || disp == D_IGRID()) && !row {
+        bind n = ly_grid_count_hint(list_get(sty, S_GCOLS()))
+        if n > 1.0 { bind mx = mx * n + gap * (n - 1.0) }
+    }
+    if disp == D_TABLE() { bind mx = mx + 4.0 }
+    bind mxw = list_get(sty, S_MAXW())
+    if mxw > 0.0 - 9000000.0 && mxw >= 0.0 {
+        bind lim = sel(boxs, mxw - pad, mxw)
+        bind mx = min(mx, lim)
+        bind mn = min(mn, lim)
+    }
+    bind minw = list_get(sty, S_MINW())
+    if minw > 0.0 {
+        bind mx = max(mx, minw)
+        bind mn = max(mn, minw)
+    }
+    return [mx + hz, mn + hz]
+}
+
+fn ly_grid_count_hint(cols) {
+    if cols == "" || cols == "none" { return 1.0 }
+    if str_starts_with(cols, "repeat(") {
+        bind n = c_num(str_trim(str_slice(cols, 7.0, 10.0)))
+        if n >= 1.0 { return n }
+        return 1.0
+    }
+    return len(c_tokens(cols))
+}
+
+# ── boxes ──
+# ly_box lays out element i in a box `avail` wide at (x, y) and returns its outer height
+# (margins included). fitw > 0: the margin box is exactly fitw wide; -1: shrink to fit.
+# Afterwards: lb_ow the margin box's width, lb_deco its background / border items
+# [[item, role, width] ...] (for stretching), lb_by its border box top, lb_mt / lb_mb margins.
+
+fn ly_box(i, x, y, avail, ps, fitw) {
+    bind sty = c_style(i, ps)
+    bind disp = list_get(sty, S_DISPLAY())
+    st_set("lb_ow", 0.0)
+    st_set("lb_deco", [])
+    st_set("lb_mt", 0.0)
+    st_set("lb_mb", 0.0)
+    if disp < 0.5 { return 0.0 }
+    bind tag = n_tag(i)
+    bind mt = ly_px(list_get(sty, S_MT()), avail)
+    bind mb = ly_px(list_get(sty, S_MB()), avail)
+    bind mlv = list_get(sty, S_ML())
+    bind mrv = list_get(sty, S_MR())
+    bind ml = ly_px(mlv, avail)
+    bind mr = ly_px(mrv, avail)
+    bind bt = ly_bw(sty, 0.0)
+    bind br = ly_bw(sty, 1.0)
+    bind bb = ly_bw(sty, 2.0)
+    bind bl = ly_bw(sty, 3.0)
+    bind pt = ly_px(list_get(sty, S_PT()), avail)
+    bind pr = ly_px(list_get(sty, S_PR()), avail)
+    bind pb = ly_px(list_get(sty, S_PB()), avail)
+    bind pl = ly_px(list_get(sty, S_PL()), avail)
+    bind boxs = list_get(sty, S_BOXS()) > 0.5
+    bind padh = pl + pr + bl + br
+    bind ws = list_get(sty, S_WIDTH())
+    bind replaced = tag == "img" || tag == "svg" || tag == "video" || tag == "audio" || tag == "iframe" || tag == "canvas" || tag == "embed"
+    # a table made of rows inside a block (display: block on <table>, as Markdown styles do)
+    # still lays out as a table, in an anonymous table box
+    bind as_table = disp == D_TABLE() || (disp == D_BLOCK() && ly_table_kids(i, sty))
+    bind shrink = fitw < 0.0 || ((as_table || replaced) && fitw == 0.0) || (list_get(sty, S_WFIT()) > 0.5 && fitw == 0.0)
+    # the border box's width
+    bind bbw = 0.0
+    if fitw > 0.0 {
+        bind bbw = fitw - ml - mr
+    } else if !c_is_auto(ws) && ws != L_NONE() {
+        bind bbw = ly_px(ws, avail)
+        if !boxs { bind bbw = bbw + padh }
+    } else if shrink {
+        bind m = ly_measure(i, ps)
+        bind bbw = max(min(list_get(m, 0.0), avail), list_get(m, 1.0)) - ml - mr
+        if as_table { bind bbw = min(bbw, avail - ml - mr) }
+    } else {
+        bind bbw = avail - ml - mr
+    }
+    if fitw <= 0.0 || !c_is_auto(ws) {
+        bind mxw = list_get(sty, S_MAXW())
+        if !c_is_none(mxw) && !c_is_auto(mxw) {
+            bind lim = ly_px(mxw, avail) + sel(boxs, 0.0, padh)
+            if bbw > lim { bind bbw = lim }
+        }
+        bind mnw = list_get(sty, S_MINW())
+        if mnw != 0.0 {
+            bind lim = ly_px(mnw, avail) + sel(boxs, 0.0, padh)
+            if bbw < lim { bind bbw = lim }
+        }
+    }
+    bind bbw = max(0.0, bbw)
+    # auto margins centre a box narrower than its line
+    if fitw == 0.0 {
+        bind room = avail - bbw - ml - mr
+        if room > 0.5 {
+            if c_is_auto(mlv) && c_is_auto(mrv) {
+                bind ml = ml + floor(room / 2.0)
+            } else if c_is_auto(mlv) {
+                bind ml = ml + room
+            } else if (replaced || disp == D_TABLE()) && list_get(ps, S_ALIGN()) == 1.0 {
+                bind ml = ml + floor(room / 2.0)
+            } else if (replaced || disp == D_TABLE()) && list_get(ps, S_ALIGN()) == 2.0 {
+                bind ml = ml + room
+            }
+        }
+    }
+    bind bx = x + ml
+    bind by = y + mt
+    bind pos = list_get(sty, S_POS())
+    bind start = st_get("d_count", 0.0)
+    bind under = st_get("ly_bg", c_ground())
+    bind keep_link = st_get("ly_link", 0.0 - 1.0)
+    # a positioned box with a z-index paints in that layer (with everything in it)
+    bind keep_z = st_get("ly_z", 0.0)
+    bind keep_np = st_get("ly_noptr", 0.0)
+    st_set("ly_noptr", list_get(sty, S_NOPTR()))
+    if pos != 0.0 && list_get(sty, S_Z()) != 0.0 {
+        st_set("ly_z", list_get(sty, S_Z()))
+        st_set("ly_zused", 1.0)
+    }
+    # a link laid out as a box (a card, a block or flex <a>): everything in it goes there
+    if tag == "a" && h_attr(i, "href") != "" { st_set("ly_link", l_add(h_attr(i, "href"))) }
+    bind link = st_get("ly_link", 0.0 - 1.0)
+    st_set("ly_node", i)
+    # background and borders first (their heights are set once the content is laid out)
+    bind decos = []
+    bind bg = list_get(sty, S_BG())
+    bind rad = list_get(sty, S_RADIUS())
+    bind it = 0.0
+    bind mask = list_get(sty, S_MASK())
+    if mask != "" && mask != 0.0 {
+        # an icon: the box's colour through the picture's shape
+        bind mu = ly_abs_url(mask)
+        ly_img_request(mu)
+        bind tint = sel(bg >= 0.0, c_over(bg, under), ly_readable(list_get(sty, S_COLOR()), under))
+        bind it = d_add(10.0, bx, by, bbw, 0.0, tint, "", 0.0, link, 1.0)
+        st_lset("d_u", it, mu)
+        st_lset("d_e", it, 2.0)
+        bind decos = list_push(decos, [it, 0.0, 0.0])
+        bind bg = 0.0 - 1.0
+    }
+    if bg >= 0.0 {
+        bind col = c_over(bg, under)
+        if rad > 0.5 || rad < 0.0 { bind it = d_add(8.0, bx, by, bbw, 0.0, col, "", rad, link, 0.0) } else { bind it = d_add(0.0, bx, by, bbw, 0.0, col, "", 0.0, link, 0.0) }
+        bind decos = list_push(decos, [it, 0.0, 0.0])
+        st_set("ly_bg", col)
+    }
+    bind bgimg = list_get(sty, S_BGIMG())
+    if bgimg != "" && bgimg != 0.0 {
+        bind bu = ly_abs_url(bgimg)
+        ly_img_request(bu)
+        bind it = d_add(10.0, bx, by, bbw, 0.0, 0.0, "", 0.0, link, 0.0)
+        st_lset("d_u", it, bu)
+        st_lset("d_e", it, list_get(sty, S_BGSIZE()))
+        bind decos = list_push(decos, [it, 0.0, 0.0])
+        # text over a picture: keep the page's colours as they are
+        if bg < 0.0 { st_set("ly_bg", 0.0 - 2.0) }
+    }
+    # gradient and hatching layers, bottom one first (text that shows a gradient through it
+    # draws none)
+    bind layers = list_get(sty, S_BGL())
+    if len(layers) > 0.0 && list_get(sty, S_CLIPTXT()) < 0.5 {
+        bind q = len(layers) - 1.0
+        bind ground = st_get("ly_bg", under)
+        if ground < 0.0 { bind ground = under }
+        bind tile = list_get(sty, S_TILE())
+        while q >= 0.0 {
+            bind lay = list_get(layers, q)
+            # a tiled hairline gradient (linear-gradient(c 1px, transparent 1px) / 40px 40px):
+            # lines every tile
+            if tile > 1.0 && list_get(lay, 0.0) == 1.0 && len(list_get(lay, 2.0)) >= 2.0 {
+                bind s0 = list_get(list_get(lay, 2.0), 0.0)
+                if list_get(s0, 1.0) < 0.0 - 1.5 && list_get(s0, 0.0) >= 0.0 { bind lay = [3.0, list_get(lay, 1.0), list_get(s0, 0.0), tile, max(1.0, 0.0 - 2.0 - list_get(s0, 1.0))] }
+            }
+            bind it = d_add(13.0, bx, by, bbw, 0.0, 0.0, lay, rad, link, 0.0)
+            bind decos = list_push(decos, [it, 0.0, 0.0])
+            bind ground = ly_layer_avg(list_get(layers, q), ground)
+            bind q = q - 1.0
+        }
+        st_set("ly_bg", ground)
+    }
+    if bt + br + bb + bl > 0.0 {
+        bind decos = ly_borders(sty, bx, by, bbw, rad, decos, link)
+    }
+    # a box-shadow ring: an outline inside or around the border box
+    bind ring = list_get(sty, S_RING())
+    if len(ring) >= 3.0 {
+        bind rw = list_get(ring, 0.0)
+        bind rc = list_get(ring, 1.0)
+        if rc == 0.0 - 2.0 { bind rc = list_get(sty, S_COLOR()) }
+        if rc >= 0.0 && rw > 0.0 {
+            bind rc = c_over(rc, under)
+            if list_get(ring, 2.0) > 0.5 {
+                bind it = d_add(9.0, bx, by, bbw, 0.0, rc, "", max(0.0, rad), link, rw)
+                bind decos = list_push(decos, [it, 0.0, 0.0])
+            } else {
+                bind it = d_add(9.0, bx - rw, by - rw, bbw + 2.0 * rw, 0.0, rc, "", max(0.0, rad), link, rw)
+                bind decos = list_push(decos, [it, 5.0, rw])
+            }
+        }
+    }
+    bind cx = bx + bl + pl
+    bind cy = by + bt + pt
+    bind cw = max(0.0, bbw - padh)
+    # a definite height (for centring flex content in it)
+    bind hs = list_get(sty, S_HEIGHT())
+    bind dh = 0.0 - 1.0
+    if !c_is_auto(hs) && !c_has_pct(hs) && hs != L_NONE() {
+        bind dh = ly_px(hs, 0.0)
+        if boxs { bind dh = max(0.0, dh - pt - pb - bt - bb) }
+    }
+    bind minh = list_get(sty, S_MINH())
+    bind mnh = 0.0
+    if minh != 0.0 && !c_has_pct(minh) {
+        bind mnh = ly_px(minh, 0.0)
+        if boxs { bind mnh = max(0.0, mnh - pt - pb - bt - bb) }
+    }
+    if list_get(sty, S_RATIO()) > 0.0 && dh < 0.0 { bind mnh = max(mnh, bbw / list_get(sty, S_RATIO()) - pt - pb - bt - bb) }
+    if pos != 0.0 { ly_abs_push() }
+    bind keep_rx = st_get("run_x", 0.0)
+    bind keep_ry = st_get("run_y", 0.0)
+    bind keep_rw = st_get("run_w", 800.0)
+    bind content = 0.0
+    bind keep_grad = st_get("w_igrad", 0.0)
+    if list_get(sty, S_CLIPTXT()) > 0.5 && len(list_get(sty, S_BGL())) > 0.0 { st_set("w_igrad", list_get(list_get(list_get(sty, S_BGL()), 0.0), 2.0)) }
+    if replaced {
+        bind content = ly_block_replaced(i, sty, cx, cy, cw, link)
+    } else if tag == "hr" {
+        bind content = 0.0
+        if bt + bb < 0.5 {
+            d_add(4.0, cx, cy, cw, 1.0, c_mix(under, sel(c_lum(under) > 140.0, 0.0, C_WHITE()), 0.25), "", 0.0, 0.0 - 1.0, 0.0)
+            bind content = 1.0
+        }
+    } else if disp == D_FLEX() || disp == D_IFLEX() {
+        bind content = ly_flex(i, sty, cx, cy, cw, max(dh, mnh))
+    } else if disp == D_GRID() || disp == D_IGRID() {
+        bind content = ly_grid(i, sty, cx, cy, cw, max(dh, mnh))
+    } else if as_table {
+        bind content = ly_table(i, sty, cx, cy, cw)
+    } else {
+        if disp == D_LIST() { ly_marker(i, sty, cx, cy) }
+        bind content = ly_flow(i, sty, cx, cy, cw)
+    }
+    st_set("run_x", keep_rx)
+    st_set("run_y", keep_ry)
+    st_set("run_w", keep_rw)
+    st_set("w_igrad", keep_grad)
+    bind ch = content
+    if dh >= 0.0 { bind ch = dh }
+    bind maxh = list_get(sty, S_MAXH())
+    if !c_is_none(maxh) && !c_has_pct(maxh) && !c_is_auto(maxh) { bind ch = min(ch, ly_px(maxh, 0.0) - sel(boxs, pt + pb + bt + bb, 0.0)) }
+    bind ch = max(ch, mnh)
+    bind ch = max(0.0, ch)
+    bind bbh = bt + pt + ch + pb + bb
+    # overflow: hidden with a height: what falls below the box is not shown
+    if list_get(sty, S_OVER()) > 0.5 && ch < content - 1.0 { ly_clip_below(start, st_get("d_count", 0.0), by + bbh) }
+    ly_deco_resize(decos, by, bbh)
+    if pos != 0.0 { ly_abs_flush(bx + bl, by + bt, bbw - bl - br, bbh - bt - bb) }
+    if pos == 1.0 {
+        # relative: nudged after layout, keeping its place in the flow
+        bind dx = 0.0
+        bind dy = 0.0
+        if !c_is_auto(list_get(sty, S_LEFT())) { bind dx = ly_px(list_get(sty, S_LEFT()), avail) } else if !c_is_auto(list_get(sty, S_RIGHT())) { bind dx = 0.0 - ly_px(list_get(sty, S_RIGHT()), avail) }
+        if !c_is_auto(list_get(sty, S_TOP())) { bind dy = ly_px(list_get(sty, S_TOP()), 0.0) } else if !c_is_auto(list_get(sty, S_BOTTOM())) { bind dy = 0.0 - ly_px(list_get(sty, S_BOTTOM()), 0.0) }
+        if abs(dx) < 2000.0 && abs(dy) < 2000.0 { d_shift(start, st_get("d_count", 0.0), dx, dy) }
+    }
+    st_set("ly_bg", under)
+    st_set("ly_link", keep_link)
+    st_set("ly_z", keep_z)
+    st_set("ly_noptr", keep_np)
+    st_set("lb_ow", bbw + ml + mr)
+    st_set("lb_deco", decos)
+    st_set("lb_by", by)
+    st_set("lb_mt", mt)
+    st_set("lb_mb", mb)
+    st_set("lb_bbh", bbh)
+    return mt + bbh + mb
+}
+
+# border items for the four sides: rects, or one rounded outline when the corners are round
+fn ly_borders(sty, bx, by, bbw, rad, decos_in, link) {
+    bind decos = decos_in
+    bind under = st_get("ly_bg", c_ground())
+    bind ink = list_get(sty, S_COLOR())
+    bind k = 0.0
+    bind wd = 0.0
+    bind col = 0.0
+    bind it = 0.0
+    bind uniform = ly_bw(sty, 0.0) == ly_bw(sty, 1.0) && ly_bw(sty, 1.0) == ly_bw(sty, 2.0) && ly_bw(sty, 2.0) == ly_bw(sty, 3.0)
+    if (rad > 0.5 || rad < 0.0) && uniform {
+        bind col = list_get(sty, S_BCT())
+        if col == 0.0 - 2.0 { bind col = ink }
+        if col >= 0.0 {
+            bind it = d_add(9.0, bx, by, bbw, 0.0, c_over(col, under), "", rad, link, ly_bw(sty, 0.0))
+            bind decos = list_push(decos, [it, 0.0, 0.0])
+        }
+        return decos
+    }
+    while k < 4.0 {
+        bind wd = ly_bw(sty, k)
+        bind col = list_get(sty, S_BCT() + k)
+        if col == 0.0 - 2.0 { bind col = ink }
+        if wd > 0.0 && col >= 0.0 {
+            bind col = c_over(col, under)
+            if k == 0.0 { bind it = d_add(0.0, bx, by, bbw, wd, col, "", 0.0, link, 0.0) }
+            if k == 1.0 { bind it = d_add(0.0, bx + bbw - wd, by, wd, 0.0, col, "", 0.0, link, 0.0) }
+            if k == 2.0 { bind it = d_add(0.0, bx, by, bbw, wd, col, "", 0.0, link, 0.0) }
+            if k == 3.0 { bind it = d_add(0.0, bx, by, wd, 0.0, col, "", 0.0, link, 0.0) }
+            bind decos = list_push(decos, [it, k + 1.0, wd])
+        }
+        bind k = k + 1.0
+    }
+    return decos
+}
+
+# the background / border items of a box whose border box is now bbh tall
+fn ly_deco_resize(decos, by, bbh) {
+    bind k = 0.0
+    bind d = []
+    bind it = 0.0
+    bind role = 0.0
+    while k < len(decos) {
+        bind d = list_get(decos, k)
+        bind it = list_get(d, 0.0)
+        bind role = list_get(d, 1.0)
+        if role == 0.0 || role == 2.0 || role == 4.0 { st_lset("d_h", it, bbh) }
+        if role == 5.0 { st_lset("d_h", it, bbh + 2.0 * list_get(d, 2.0)) }
+        if role == 3.0 { st_lset("d_y", it, st_lget("d_y", it) + (by + bbh - list_get(d, 2.0)) - st_lget("d_y", it)) }
+        bind k = k + 1.0
+    }
+    return 0.0
+}
+
+fn ly_clip_below(a, b, limit) {
+    bind k = a
+    while k < b {
+        if st_lget("d_y", k) >= limit - 1.0 && st_lget("d_k", k) >= 0.0 {
+            st_lset("d_k", k, 0.0 - 1.0)
+            st_lset("d_n", k, 0.0 - 1.0)
+        } else if st_lget("d_y", k) + st_lget("d_h", k) > limit && (st_lget("d_k", k) == 0.0 || st_lget("d_k", k) == 3.0 || st_lget("d_k", k) == 10.0 || st_lget("d_k", k) == 8.0) {
+            st_lset("d_h", k, max(0.0, limit - st_lget("d_y", k)))
+        }
+        bind k = k + 1.0
+    }
+    return 0.0
+}
+
+# a list item's bullet or number, left of its first line
+fn ly_marker(i, sty, cx, cy) {
+    bind ls = list_get(sty, S_LIST())
+    if ls < 0.5 { return 0.0 }
+    bind size = list_get(sty, S_SIZE())
+    bind col = ly_readable(list_get(sty, S_COLOR()), st_get("ly_bg", c_ground()))
+    bind lh = ly_lh(size, list_get(sty, S_LH()))
+    if ls == 2.0 {
+        bind start = 1.0
+        if n_par(i) >= 0.0 && h_attr(n_par(i), "start") != "" { bind start = to_number(h_attr(n_par(i), "start")) }
+        bind num = ly_li_index(i) + start - 1.0
+        if h_attr(i, "value") != "" { bind num = to_number(h_attr(i, "value")) }
+        bind t = num_str(num) + "."
+        bind tw = ly_text_w(size, 0.0, t)
+        d_add(1.0, cx - tw - 6.0, cy + (lh - size) / 2.0, tw, size * 1.25, col, t, size, 0.0 - 1.0, 0.0)
+    } else {
+        bind r = max(2.0, floor(size * 0.18))
+        bind kind = sel(ls == 3.0, 9.0, 8.0)
+        d_add(kind, cx - size * 0.9, cy + floor(lh / 2.0) - r, r * 2.0, r * 2.0, col, "", r, 0.0 - 1.0, 1.0)
+    }
+    return 0.0
+}
+
+# Which li this is among its parent's li children (1-based), for <ol>.
+fn ly_li_index(i) {
+    bind p = n_par(i)
+    if p < 0.0 { return 1.0 }
+    bind c = n_first(p)
+    bind n = 0.0
+    while c >= 0.0 {
+        if n_tag(c) == "li" {
+            bind n = n + 1.0
+            if c == i { return n }
+        }
+        bind c = n_next(c)
+    }
+    return n
+}
+
+# an img / svg / video / iframe as a block of its own
+fn ly_block_replaced(i, sty, cx, cy, cw, link) {
+    w_reset()
+    st_set("run_w", cw)
+    w_replaced(i, sty, link, cw)
+    # the replaced word is the box itself here: its own margins are the block's
+    bind p = wp()
+    bind n = st_get(p + "count", 0.0)
+    bind k = 0.0
+    bind h = 0.0
+    while k < n {
+        if st_lget(p + "k", k) != 6.0 {
+            st_lset(p + "sp", k, 0.0)
+            st_lset(p + "va", k, 2.0)
+            bind h = max(h, st_lget(p + "bh", k))
+        }
+        bind k = k + 1.0
+    }
+    # just the picture (the spacers were the box's margins, which ly_box already has)
+    bind keep = []
+    bind k = 0.0
+    while k < n {
+        if st_lget(p + "k", k) == 6.0 { st_lset(p + "bw", k, 0.0) }
+        bind k = k + 1.0
+    }
+    w_flow(cx, cy, cw, 0.0)
+    return h
+}
+
+# the children a box lays out: display: contents ones give theirs instead
+fn ly_kids(i, sty) {
+    bind out = []
+    bind kl = ly_child_list(i)
+    bind kq = 0.0
+    bind c = 0.0
+    bind cs = []
+    bind sub = []
+    bind k = 0.0
+    while kq < len(kl) {
+        bind c = list_get(kl, kq)
+        if n_tag(c) != "#text" {
+            bind cs = c_style(c, sty)
+            if list_get(cs, S_DISPLAY()) == D_CONTENTS() {
+                bind sub = ly_kids(c, cs)
+                bind k = 0.0
+                while k < len(sub) {
+                    bind out = list_push(out, list_get(sub, k))
+                    bind k = k + 1.0
+                }
+            } else {
+                bind out = list_push(out, [c, sty])
+            }
+        } else {
+            bind out = list_push(out, [c, sty])
+        }
+        bind kq = kq + 1.0
+    }
+    return out
+}
+
+fn ly_is_inline_kid(c, ps) {
+    if n_tag(c) == "#text" { return true }
+    bind s = c_style(c, ps)
+    bind d = list_get(s, S_DISPLAY())
+    if list_get(s, S_FLOAT()) > 0.5 && !ly_blockish(d) { return true }
+    return d == D_INLINE() || ly_atomic(d)
+}
+
+fn ly_text_blank(c) {
+    return n_tag(c) == "#text" && str_trim(str_replace(str_replace(str_replace(n_txt(c), "\n", " "), "\t", " "), "\r", " ")) == ""
+}
+
+# Block flow: block children stack (adjacent margins collapse), inline children flow in runs,
+# floated blocks line up side by side, absolute ones wait for the containing block.
+fn ly_flow(i, sty, cx, cy0, cw) {
+    bind kids = ly_kids(i, sty)
+    bind cy = cy0
+    bind run_open = false
+    bind align = list_get(sty, S_ALIGN())
+    bind prev_mb = 0.0
+    bind k = 0.0
+    bind c = 0.0
+    bind ps = []
+    bind cs = []
+    bind disp = 0.0
+    bind pos = 0.0
+    bind h = 0.0
+    bind mt = 0.0
+    bind collapse = 0.0
+    # floats: the row being filled
+    bind f_on = false
+    bind f_top = 0.0
+    bind f_h = 0.0
+    bind f_left = cx
+    bind f_right = cx + cw
+    bind fw = 0.0
+    bind m = []
+    bind a = 0.0
+    bind link = st_get("ly_link", 0.0 - 1.0)
+    bind bef = st_lget("n_bef", i)
+    bind aft = st_lget("n_aft", i)
+    if bef != 0.0 && bef != "" {
+        w_reset()
+        st_set("run_w", cw)
+        bind run_open = true
+        st_set("w_node", i)
+        w_text(bef, sty, link)
+    }
+    while k < len(kids) {
+        bind c = list_get(list_get(kids, k), 0.0)
+        bind ps = list_get(list_get(kids, k), 1.0)
+        bind skip = false
+        if ly_is_inline_kid(c, ps) {
+            if !run_open && !ly_text_blank(c) {
+                w_reset()
+                st_set("run_w", cw)
+                st_set("run_x", cx)
+                st_set("run_y", cy)
+                bind run_open = true
+            }
+            if run_open { w_collect(c, ps, link) }
+            bind skip = true
+        } else {
+            bind cs = c_style(c, ps)
+            bind disp = list_get(cs, S_DISPLAY())
+            bind pos = list_get(cs, S_POS())
+            if disp < 0.5 { bind skip = true }
+            if !skip && (pos == 2.0 || pos == 3.0) {
+                ly_abs_add(c, ps, cx, cy, pos == 3.0)
+                bind skip = true
+            }
+        }
+        if !skip {
+            if run_open {
+                bind h = ly_run_flush(cx, cy, cw, align, f_on, f_top, f_h, f_left, f_right)
+                if f_on && st_get("run_beside", 0.0) > 0.5 {
+                    bind cy = max(cy, f_top + max(f_h, h))
+                    bind f_on = false
+                } else {
+                    bind cy = cy + h
+                }
+                bind run_open = false
+                if h > 0.0 { bind prev_mb = 0.0 }
+            }
+            if list_get(cs, S_FLOAT()) > 0.5 {
+                # side by side with the floats before it, while they fit
+                bind m = ly_measure(c, ps)
+                bind fw = min(cw, max(list_get(m, 0.0), list_get(m, 1.0)))
+                if !c_is_auto(list_get(cs, S_WIDTH())) { bind fw = 0.0 }
+                if !f_on {
+                    bind f_on = true
+                    bind f_top = cy
+                    bind f_h = 0.0
+                    bind f_left = cx
+                    bind f_right = cx + cw
+                }
+                bind a = st_get("d_count", 0.0)
+                bind h = ly_box(c, 0.0, 0.0, cw, ps, sel(fw > 0.0, fw, 0.0 - 1.0))
+                bind fw = st_get("lb_ow", 0.0)
+                if fw > f_right - f_left + 0.5 && f_h > 0.0 {
+                    bind f_top = f_top + f_h
+                    bind f_h = 0.0
+                    bind f_left = cx
+                    bind f_right = cx + cw
+                }
+                if list_get(cs, S_FLOAT()) == 1.0 {
+                    d_shift(a, st_get("d_count", 0.0), f_left, f_top)
+                    bind f_left = f_left + fw
+                } else {
+                    d_shift(a, st_get("d_count", 0.0), f_right - fw, f_top)
+                    bind f_right = f_right - fw
+                }
+                bind f_h = max(f_h, h)
+                bind prev_mb = 0.0
+            } else {
+                # a block after floats goes beside them while there is room (an avatar and its
+                # text), below them when it clears them or the room is too narrow
+                bind beside = false
+                if f_on {
+                    if list_get(cs, S_CLEAR()) < 0.5 && f_right - f_left >= max(160.0, cw * 0.3) && (f_left > cx || f_right < cx + cw) && cy < f_top + f_h {
+                        bind beside = true
+                    } else {
+                        bind cy = max(cy, f_top + f_h)
+                        bind f_on = false
+                    }
+                }
+                if beside {
+                    bind gl = sel(f_left > cx, 10.0, 0.0)
+                    bind gr = sel(f_right < cx + cw, 10.0, 0.0)
+                    bind by0 = max(cy, f_top)
+                    bind h = ly_box(c, f_left + gl, by0, f_right - f_left - gl - gr, ps, 0.0)
+                    bind cy = by0 + h
+                    bind prev_mb = st_get("lb_mb", 0.0)
+                    if cy >= f_top + f_h { bind f_on = false }
+                } else {
+                    bind mt = ly_px(list_get(cs, S_MT()), cw)
+                    bind collapse = 0.0
+                    if mt > 0.0 && prev_mb > 0.0 { bind collapse = min(mt, prev_mb) }
+                    bind h = ly_box(c, cx, cy - collapse, cw, ps, 0.0)
+                    if h > 0.0 || st_get("lb_ow", 0.0) > 0.0 {
+                        bind cy = cy - collapse + h
+                        bind prev_mb = st_get("lb_mb", 0.0)
+                    }
+                }
+            }
+        }
+        bind k = k + 1.0
+    }
+    if aft != 0.0 && aft != "" {
+        if !run_open {
+            w_reset()
+            st_set("run_w", cw)
+            bind run_open = true
+        }
+        st_set("w_node", i)
+        w_text(aft, sty, link)
+    }
+    if run_open {
+        bind h = ly_run_flush(cx, cy, cw, align, f_on, f_top, f_h, f_left, f_right)
+        if f_on && st_get("run_beside", 0.0) > 0.5 {
+            bind cy = max(cy, f_top + max(f_h, h))
+            bind f_on = false
+        } else {
+            bind cy = cy + h
+        }
+    }
+    if f_on { bind cy = max(cy, f_top + f_h) }
+    return cy - cy0
+}
+
+# an inline run: beside the floats of the row when there is room for it, else below them
+fn ly_run_flush(cx, cy, cw, align, f_on, f_top, f_h, f_left, f_right) {
+    st_set("run_beside", 0.0)
+    if f_on && f_right - f_left >= max(160.0, cw * 0.3) {
+        st_set("run_beside", 1.0)
+        bind h = w_flow(f_left + sel(f_left > cx, 12.0, 0.0), f_top, f_right - f_left - sel(f_left > cx, 12.0, 0.0) - sel(f_right < cx + cw, 12.0, 0.0), align)
+        return h
+    }
+    bind y = cy
+    if f_on { bind y = max(cy, f_top + f_h) }
+    bind h = w_flow(cx, y, cw, align)
+    return h + (y - cy)
+}
+
+# ── flex ──
+
+fn ly_flex_items(i, sty) {
+    bind kids = ly_kids(i, sty)
+    bind out = []
+    bind k = 0.0
+    bind c = 0.0
+    bind ps = []
+    bind cs = []
+    bind ord = []
+    while k < len(kids) {
+        bind c = list_get(list_get(kids, k), 0.0)
+        bind ps = list_get(list_get(kids, k), 1.0)
+        if n_tag(c) == "#text" {
+            if !ly_text_blank(c) { bind out = list_push(out, [c, ps, 0.0]) }
+        } else {
+            bind cs = c_style(c, ps)
+            if list_get(cs, S_DISPLAY()) > 0.5 {
+                if list_get(cs, S_POS()) == 2.0 || list_get(cs, S_POS()) == 3.0 {
+                    ly_abs_add(c, ps, 0.0, 0.0, list_get(cs, S_POS()) == 3.0)
+                } else {
+                    bind out = list_push(out, [c, ps, list_get(cs, S_ORDER())])
+                }
+            }
+        }
+        bind k = k + 1.0
+    }
+    # order: a stable insertion sort (lists are short)
+    bind n = len(out)
+    bind k = 1.0
+    bind j = 0.0
+    bind cur = []
+    bind sorted = out
+    while k < n {
+        bind cur = list_get(sorted, k)
+        bind j = k - 1.0
+        while j >= 0.0 && list_get(list_get(sorted, j), 2.0) > list_get(cur, 2.0) {
+            bind sorted = list_set(sorted, j + 1.0, list_get(sorted, j))
+            bind j = j - 1.0
+        }
+        bind sorted = list_set(sorted, j + 1.0, cur)
+        bind k = k + 1.0
+    }
+    return sorted
+}
+
+# a text run inside a flex / grid container, as an item of its own
+fn ly_anon(c, ps, x, y, w) {
+    bind keep_rw = st_get("run_w", 800.0)
+    w_push()
+    w_reset()
+    st_set("run_w", w)
+    w_collect(c, ps, st_get("ly_link", 0.0 - 1.0))
+    bind h = w_flow(x, y, w, list_get(ps, S_ALIGN()))
+    w_pop()
+    st_set("run_w", keep_rw)
+    st_set("lb_ow", w)
+    st_set("lb_deco", [])
+    return h
+}
+
+fn ly_flex(i, sty, cx, cy, cw, dh) {
+    bind items = ly_flex_items(i, sty)
+    bind n = len(items)
+    if n < 0.5 { return 0.0 }
+    bind dir = list_get(sty, S_FDIR())
+    if dir == 1.0 || dir == 3.0 {
+        bind r = ly_flex_col(i, sty, items, cx, cy, cw, dh)
+        return r
+    }
+    if dir == 2.0 {
+        # row-reverse: the other way round
+        bind rev = []
+        bind k = n - 1.0
+        while k >= 0.0 {
+            bind rev = list_push(rev, list_get(items, k))
+            bind k = k - 1.0
+        }
+        bind items = rev
+    }
+    bind gap = ly_px(list_get(sty, S_GAPC()), cw)
+    bind rgap = ly_px(list_get(sty, S_GAPR()), cw)
+    bind wrap = list_get(sty, S_FWRAP()) > 0.5
+    # hypothetical sizes: [basis, min, max, grow, shrink, auto margin left, right]
+    bind sizes = []
+    bind k = 0.0
+    bind c = 0.0
+    bind ps = []
+    bind cs = []
+    bind m = []
+    bind basis = 0.0
+    bind bv = 0.0
+    bind hz = 0.0
+    bind pad = 0.0
+    bind mn = 0.0
+    bind mx = 0.0
+    while k < n {
+        bind c = list_get(list_get(items, k), 0.0)
+        bind ps = list_get(list_get(items, k), 1.0)
+        bind m = ly_measure(c, ps)
+        if n_tag(c) == "#text" {
+            bind sizes = list_push(sizes, [list_get(m, 0.0), list_get(m, 1.0), 100000.0, 0.0, 1.0, 0.0, 0.0])
+        } else {
+            bind cs = c_style(c, ps)
+            bind hz = ly_hz(cs, cw)
+            bind pad = hz - ly_px(list_get(cs, S_ML()), cw) - ly_px(list_get(cs, S_MR()), cw)
+            bind bv = list_get(cs, S_BASIS())
+            if c_is_auto(bv) { bind bv = list_get(cs, S_WIDTH()) }
+            if c_is_auto(bv) || bv == L_NONE() {
+                bind basis = list_get(m, 0.0)
+            } else {
+                bind basis = ly_px(bv, cw) + hz
+                if list_get(cs, S_BOXS()) > 0.5 { bind basis = basis - pad }
+            }
+            bind mn = list_get(m, 1.0)
+            if list_get(cs, S_OVER()) > 0.5 { bind mn = hz }
+            if list_get(cs, S_MINW()) != 0.0 { bind mn = ly_px(list_get(cs, S_MINW()), cw) + hz }
+            bind mn = min(mn, max(basis, hz))
+            bind mx = 100000.0
+            if !c_is_none(list_get(cs, S_MAXW())) { bind mx = ly_px(list_get(cs, S_MAXW()), cw) + sel(list_get(cs, S_BOXS()) > 0.5, hz - pad, hz) }
+            bind sizes = list_push(sizes, [min(basis, mx), mn, mx, list_get(cs, S_GROW()), list_get(cs, S_SHRINK()), sel(c_is_auto(list_get(cs, S_ML())), 1.0, 0.0), sel(c_is_auto(list_get(cs, S_MR())), 1.0, 0.0)])
+        }
+        bind k = k + 1.0
+    }
+    # lines
+    bind y = cy
+    bind start = 0.0
+    bind total_h = 0.0
+    bind lines = 0.0
+    while start < n {
+        bind end = start
+        bind used = 0.0
+        while end < n && (!wrap || end == start || used + gap + list_get(list_get(sizes, end), 0.0) <= cw + 0.5) {
+            bind used = used + sel(end > start, gap, 0.0) + list_get(list_get(sizes, end), 0.0)
+            bind end = end + 1.0
+        }
+        bind lh = ly_flex_line(i, sty, items, sizes, start, end, cx, y, cw, gap, used, sel(lines < 0.5 && !wrap, dh, 0.0 - 1.0))
+        bind y = y + lh
+        bind start = end
+        bind lines = lines + 1.0
+        if start < n { bind y = y + rgap }
+    }
+    bind total_h = y - cy
+    return total_h
+}
+
+# one flex line [a, b): sizes settle, items are laid out, then aligned across the line
+fn ly_flex_line(i, sty, items, sizes, a, b, cx, y, cw, gap, used, dh) {
+    bind free = cw - used
+    bind ws = []
+    bind k = a
+    bind grow = 0.0
+    bind shrink = 0.0
+    bind autos = 0.0
+    bind s = []
+    while k < b {
+        bind s = list_get(sizes, k)
+        bind grow = grow + list_get(s, 3.0)
+        bind shrink = shrink + list_get(s, 4.0) * list_get(s, 0.0)
+        bind autos = autos + list_get(s, 5.0) + list_get(s, 6.0)
+        bind k = k + 1.0
+    }
+    bind k = a
+    bind wv = 0.0
+    bind left_over = free
+    while k < b {
+        bind s = list_get(sizes, k)
+        bind wv = list_get(s, 0.0)
+        if free > 0.0 && grow > 0.0 {
+            bind wv = min(list_get(s, 2.0), wv + free * list_get(s, 3.0) / grow)
+        } else if free < 0.0 && shrink > 0.0 {
+            bind wv = max(list_get(s, 1.0), wv + free * list_get(s, 4.0) * list_get(s, 0.0) / shrink)
+        }
+        bind ws = list_push(ws, wv)
+        bind left_over = left_over - (wv - list_get(s, 0.0))
+        bind k = k + 1.0
+    }
+    # what space is left goes to auto margins, else justify-content
+    bind just = list_get(sty, S_JUSTIFY())
+    bind x0 = cx
+    bind between = 0.0
+    bind per_auto = 0.0
+    if left_over > 0.5 {
+        if autos > 0.0 {
+            bind per_auto = left_over / autos
+        } else if just == 1.0 {
+            bind x0 = cx + floor(left_over / 2.0)
+        } else if just == 2.0 {
+            bind x0 = cx + left_over
+        } else if just == 3.0 && b - a > 1.0 {
+            bind between = left_over / (b - a - 1.0)
+        } else if just == 4.0 {
+            bind between = left_over / (b - a)
+            bind x0 = cx + between / 2.0
+        } else if just == 5.0 {
+            bind between = left_over / (b - a + 1.0)
+            bind x0 = cx + between
+        }
+    }
+    # lay each item out at its width
+    bind x = x0
+    bind recs = []
+    bind k = a
+    bind c = 0.0
+    bind ps = []
+    bind st0 = 0.0
+    bind h = 0.0
+    bind lh = 0.0
+    bind wv = 0.0
+    while k < b {
+        bind c = list_get(list_get(items, k), 0.0)
+        bind ps = list_get(list_get(items, k), 1.0)
+        bind s = list_get(sizes, k)
+        bind wv = list_get(ws, k - a)
+        bind x = x + list_get(s, 5.0) * per_auto
+        bind st0 = st_get("d_count", 0.0)
+        if n_tag(c) == "#text" {
+            bind h = ly_anon(c, ps, x, y, max(1.0, wv))
+        } else {
+            bind h = ly_box(c, x, y, cw, ps, max(1.0, wv))
+        }
+        bind recs = list_push(recs, [st0, st_get("d_count", 0.0), h, st_get("lb_deco", []), st_get("lb_by", y), st_get("lb_mt", 0.0), st_get("lb_mb", 0.0), c, ps])
+        bind lh = max(lh, h)
+        bind x = x + wv + gap + between + list_get(s, 6.0) * per_auto
+        bind k = k + 1.0
+    }
+    if dh > lh { bind lh = dh }
+    # across the line: stretch (the default), start, centre, end
+    bind ai = list_get(sty, S_ALIGNI())
+    bind k = 0.0
+    bind r = []
+    bind al = 0.0
+    bind cs = []
+    while k < len(recs) {
+        bind r = list_get(recs, k)
+        bind al = ai
+        bind c = list_get(r, 7.0)
+        if n_tag(c) != "#text" {
+            bind cs = c_style(c, list_get(r, 8.0))
+            if list_get(cs, S_ALIGNS()) >= 0.0 { bind al = list_get(cs, S_ALIGNS()) }
+            if c_is_auto(list_get(cs, S_MT())) && c_is_auto(list_get(cs, S_MB())) { bind al = 2.0 }
+        }
+        bind h = list_get(r, 2.0)
+        if h < lh - 0.5 {
+            if al == 0.0 && n_tag(c) != "#text" && c_is_auto(list_get(cs, S_HEIGHT())) {
+                ly_deco_resize(list_get(r, 3.0), list_get(r, 4.0), lh - list_get(r, 5.0) - list_get(r, 6.0))
+            } else if al == 2.0 {
+                d_shift(list_get(r, 0.0), list_get(r, 1.0), 0.0, floor((lh - h) / 2.0))
+            } else if al == 3.0 {
+                d_shift(list_get(r, 0.0), list_get(r, 1.0), 0.0, lh - h)
+            }
+        }
+        bind k = k + 1.0
+    }
+    return lh
+}
+
+fn ly_flex_col(i, sty, items, cx, cy, cw, dh) {
+    bind gap = ly_px(list_get(sty, S_GAPR()), cw)
+    bind ai = list_get(sty, S_ALIGNI())
+    bind y = cy
+    bind k = 0.0
+    bind n = len(items)
+    bind c = 0.0
+    bind ps = []
+    bind cs = []
+    bind al = 0.0
+    bind h = 0.0
+    bind a = 0.0
+    bind ow = 0.0
+    bind starts = []
+    while k < n {
+        bind c = list_get(list_get(items, k), 0.0)
+        bind ps = list_get(list_get(items, k), 1.0)
+        bind a = st_get("d_count", 0.0)
+        bind starts = list_push(starts, a)
+        if n_tag(c) == "#text" {
+            bind h = ly_anon(c, ps, cx, y, cw)
+        } else {
+            bind cs = c_style(c, ps)
+            bind al = ai
+            if list_get(cs, S_ALIGNS()) >= 0.0 { bind al = list_get(cs, S_ALIGNS()) }
+            if al == 0.0 || !c_is_auto(list_get(cs, S_WIDTH())) {
+                bind h = ly_box(c, cx, y, cw, ps, 0.0)
+            } else {
+                bind h = ly_box(c, cx, y, cw, ps, 0.0 - 1.0)
+                bind ow = st_get("lb_ow", 0.0)
+                if al == 2.0 { d_shift(a, st_get("d_count", 0.0), floor((cw - ow) / 2.0), 0.0) }
+                if al == 3.0 { d_shift(a, st_get("d_count", 0.0), cw - ow, 0.0) }
+            }
+        }
+        bind y = y + h
+        if k < n - 1.0 { bind y = y + gap }
+        bind k = k + 1.0
+    }
+    bind used = y - cy
+    # a definite height: justify-content places the column in it
+    if dh > used + 0.5 {
+        bind free = dh - used
+        bind just = list_get(sty, S_JUSTIFY())
+        bind off = 0.0
+        if just == 1.0 { bind off = floor(free / 2.0) }
+        if just == 2.0 { bind off = free }
+        if off > 0.0 { d_shift(list_get(starts, 0.0), st_get("d_count", 0.0), 0.0, off) }
+        if just == 3.0 && n > 1.0 {
+            bind k = 1.0
+            while k < n {
+                d_shift(list_get(starts, k), st_get("d_count", 0.0), 0.0, free / (n - 1.0))
+                bind k = k + 1.0
+            }
+        }
+        return dh
+    }
+    return used
+}
+
+# ── grid ──
+
+# the column tracks of grid-template-columns for a content width cw: [[kind, value, min]]
+# kind 0 px, 1 fr
+fn ly_grid_tracks(cols, cw, gap) {
+    bind toks = c_tokens(cols)
+    bind out = []
+    bind k = 0.0
+    bind t = ""
+    while k < len(toks) {
+        bind t = list_get(toks, k)
+        if str_starts_with(t, "repeat(") {
+            bind inner = str_slice(t, 7.0, str_len(t) - 8.0)
+            bind comma = str_find(inner, ",")
+            bind cnt = str_trim(str_slice(inner, 0.0, comma))
+            bind what = c_tokens(str_trim(str_slice(inner, comma + 1.0, str_len(inner))))
+            bind times = c_num(cnt)
+            if cnt == "auto-fill" || cnt == "auto-fit" {
+                # as many as fit at the track's minimum
+                bind one = ly_grid_track(list_get(what, 0.0), cw)
+                bind tmin = sel(list_get(one, 0.0) == 0.0, list_get(one, 1.0), list_get(one, 2.0))
+                if tmin < 1.0 { bind tmin = 200.0 }
+                bind times = max(1.0, floor((cw + gap) / (tmin + gap)))
+            }
+            bind j = 0.0
+            bind q = 0.0
+            while j < min(times, 48.0) {
+                bind q = 0.0
+                while q < len(what) {
+                    bind out = list_push(out, ly_grid_track(list_get(what, q), cw))
+                    bind q = q + 1.0
+                }
+                bind j = j + 1.0
+            }
+        } else if str_starts_with(t, "[") || str_ends_with(t, "]") || st_get("gl_open", 0.0) > 0.5 {
+            # a line name ([content-start]): where the next track begins
+            if str_starts_with(t, "[") { st_set("gl_open", 1.0) }
+            bind nm = str_trim(str_replace(str_replace(t, "[", ""), "]", ""))
+            if nm != "" && st_get("gl:" + nm, 0.0 - 1.0) < 0.0 {
+                st_set("gl:" + nm, len(out))
+                st_lpush("gl_names", "gl:" + nm)
+            }
+            if str_ends_with(t, "]") { st_set("gl_open", 0.0) }
+        } else {
+            bind out = list_push(out, ly_grid_track(t, cw))
+        }
+        bind k = k + 1.0
+    }
+    st_set("gl_open", 0.0)
+    return out
+}
+
+fn ly_grid_lines_clear() {
+    bind n = st_llen("gl_names")
+    bind k = 0.0
+    while k < n {
+        st_del(st_lget("gl_names", k))
+        bind k = k + 1.0
+    }
+    st_lclear("gl_names")
+    return 0.0
+}
+
+# a named area from named lines (name-start / name-end): [start, span], or [-1, 1]
+fn ly_grid_named(name, n) {
+    bind a = st_get("gl:" + name + "-start", 0.0 - 1.0)
+    bind b = st_get("gl:" + name + "-end", 0.0 - 1.0)
+    if a < 0.0 { bind a = st_get("gl:" + name, 0.0 - 1.0) }
+    if a >= 0.0 && b > a { return [a, b - a] }
+    if a >= 0.0 { return [a, 1.0] }
+    return [0.0 - 1.0, 1.0]
+}
+
+fn ly_grid_track(t, cw) {
+    if str_ends_with(t, "fr") && c_is_numeric(t) { return [1.0, c_num(t), 0.0] }
+    if str_starts_with(t, "minmax(") {
+        bind inner = str_slice(t, 7.0, str_len(t) - 8.0)
+        bind parts = c_split_top(inner, ",")
+        bind lo = str_trim(list_get(parts, 0.0))
+        bind hi = str_trim(list_get(parts, len(parts) - 1.0))
+        bind lov = c_len(lo)
+        bind lpx = sel(lov == L_BAD() || c_is_auto(lov), 0.0, ly_px(lov, cw))
+        if str_ends_with(hi, "fr") { return [1.0, c_num(hi), lpx] }
+        if hi == "auto" || hi == "max-content" || hi == "min-content" { return [2.0, sel(hi == "min-content", 1.0, 0.0), lpx] }
+        bind hv = c_len(hi)
+        if hv == L_BAD() || c_is_auto(hv) { return [1.0, 1.0, lpx] }
+        return [0.0, max(lpx, ly_px(hv, cw)), lpx]
+    }
+    if t == "auto" || t == "max-content" || str_starts_with(t, "fit-content") { return [2.0, 0.0, 0.0] }
+    if t == "min-content" { return [2.0, 1.0, 0.0] }
+    bind v = c_len(t)
+    if v == L_BAD() || c_is_auto(v) { return [1.0, 1.0, 0.0] }
+    return [0.0, ly_px(v, cw), 0.0]
+}
+
+# grid-template-areas: each name's rectangle -> ga:<name> [row, col, rows, cols]; [rows, cols]
+fn ly_grid_areas(areas_in) {
+    st_set("ga_names", [])
+    if areas_in == "" || areas_in == 0.0 { return [0.0, 0.0] }
+    bind parts = str_split(str_replace(str_lower(areas_in), "'", "\""), "\"")
+    bind r = 0.0
+    bind k = 1.0
+    bind ncols = 0.0
+    bind toks = []
+    bind j = 0.0
+    bind name = ""
+    bind a = []
+    while k < len(parts) {
+        bind toks = c_tokens(list_get(parts, k))
+        bind ncols = max(ncols, len(toks))
+        bind j = 0.0
+        while j < len(toks) {
+            bind name = list_get(toks, j)
+            if !str_starts_with(name, ".") {
+                if !st_has_area(name) {
+                    st_set("ga:" + name, [r, j, 1.0, 1.0])
+                    st_set("ga_names", list_push(st_get("ga_names", []), name))
+                } else {
+                    bind a = st_get("ga:" + name, [r, j, 1.0, 1.0])
+                    bind r0 = min(list_get(a, 0.0), r)
+                    bind c0 = min(list_get(a, 1.0), j)
+                    bind r1 = max(list_get(a, 0.0) + list_get(a, 2.0), r + 1.0)
+                    bind c1 = max(list_get(a, 1.0) + list_get(a, 3.0), j + 1.0)
+                    st_set("ga:" + name, [r0, c0, r1 - r0, c1 - c0])
+                }
+            }
+            bind j = j + 1.0
+        }
+        bind r = r + 1.0
+        bind k = k + 2.0
+    }
+    return [r, ncols]
+}
+
+fn st_has_area(name) {
+    bind names = st_get("ga_names", [])
+    bind k = 0.0
+    while k < len(names) {
+        if list_get(names, k) == name { return true }
+        bind k = k + 1.0
+    }
+    return false
+}
+
+fn ly_grid_areas_clear() {
+    bind names = st_get("ga_names", [])
+    bind k = 0.0
+    while k < len(names) {
+        st_del("ga:" + list_get(names, k))
+        bind k = k + 1.0
+    }
+    st_set("ga_names", [])
+    return 0.0
+}
+
+# a grid-column / grid-row value -> [start (-1 auto), span] for n tracks
+fn ly_grid_line(v, n) {
+    if v == "" || v == 0.0 || v == "auto" { return [0.0 - 1.0, 1.0] }
+    bind parts = str_split(v, "/")
+    bind a = str_trim(list_get(parts, 0.0))
+    bind b = sel(len(parts) >= 2.0, str_trim(list_get(parts, 1.0)), "auto")
+    bind start = 0.0 - 1.0
+    bind span = 1.0
+    if str_starts_with(a, "span") {
+        bind span = max(1.0, c_num(str_trim(str_slice(a, 4.0, str_len(a)))))
+    } else if c_is_numeric(a) {
+        bind la = c_num(a)
+        if la < 0.0 { bind la = n + 2.0 + la }
+        bind start = max(0.0, la - 1.0)
+    } else if a != "auto" {
+        # a named line or area (content, content-start ...)
+        bind nl = ly_grid_named(a, n)
+        if str_ends_with(a, "-start") && st_get("gl:" + a, 0.0 - 1.0) >= 0.0 { bind nl = [st_get("gl:" + a, 0.0), 1.0] }
+        if list_get(nl, 0.0) >= 0.0 {
+            bind start = list_get(nl, 0.0)
+            bind span = list_get(nl, 1.0)
+        } else if str_find(a, "full") >= 0.0 || str_find(a, "wide") >= 0.0 || str_find(a, "breakout") >= 0.0 {
+            bind start = 0.0
+            bind span = n
+        }
+    }
+    if !str_starts_with(b, "span") && !c_is_numeric(b) && b != "auto" && start >= 0.0 {
+        bind be = st_get("gl:" + b, 0.0 - 1.0)
+        if be < 0.0 { bind be = st_get("gl:" + b + "-end", 0.0 - 1.0) }
+        if be > start { bind span = be - start }
+    }
+    if str_starts_with(b, "span") {
+        bind span = max(1.0, c_num(str_trim(str_slice(b, 4.0, str_len(b)))))
+    } else if c_is_numeric(b) {
+        bind lb = c_num(b)
+        if lb < 0.0 { bind lb = n + 2.0 + lb }
+        if start >= 0.0 && lb - 1.0 > start { bind span = lb - 1.0 - start }
+        if start < 0.0 && lb > 1.0 {
+            bind start = max(0.0, lb - 2.0)
+            bind span = 1.0
+        }
+    }
+    return [start, max(1.0, span)]
+}
+
+fn ly_grid_free(r, c, rs, cs, nt) {
+    if c + cs > nt { return false }
+    bind y = r
+    bind x = 0.0
+    while y < r + rs {
+        bind x = c
+        while x < c + cs {
+            if st_get("go:" + num_str(y) + ":" + num_str(x), 0.0) > 0.5 { return false }
+            bind x = x + 1.0
+        }
+        bind y = y + 1.0
+    }
+    return true
+}
+
+fn ly_grid_take(r, c, rs, cs) {
+    bind y = r
+    bind x = 0.0
+    bind key = ""
+    while y < r + rs {
+        bind x = c
+        while x < c + cs {
+            bind key = "go:" + num_str(y) + ":" + num_str(x)
+            st_set(key, 1.0)
+            st_lpush("go_keys", key)
+            bind x = x + 1.0
+        }
+        bind y = y + 1.0
+    }
+    return 0.0
+}
+
+fn ly_grid(i, sty, cx, cy, cw, dh) {
+    bind gap = ly_px(list_get(sty, S_GAPC()), cw)
+    bind rgap = ly_px(list_get(sty, S_GAPR()), cw)
+    bind ar = ly_grid_areas(list_get(sty, S_GAREAS()))
+    bind tracks = ly_grid_tracks(list_get(sty, S_GCOLS()), cw, gap)
+    while len(tracks) < list_get(ar, 1.0) {
+        bind tracks = list_push(tracks, [1.0, 1.0, 0.0])
+    }
+    if len(tracks) < 1.0 { bind tracks = [[1.0, 1.0, 0.0]] }
+    bind nt = len(tracks)
+    bind k = 0.0
+    bind t = []
+    # placement: areas and line numbers first, then the rest in the free cells, row by row
+    bind items = ly_flex_items(i, sty)
+    bind n = len(items)
+    bind placed = []
+    bind cur_r = 0.0
+    bind cur_c = 0.0
+    bind c = 0.0
+    bind ps = []
+    bind cs = []
+    bind r0 = 0.0
+    bind c0 = 0.0
+    bind rs = 1.0
+    bind csp = 1.0
+    bind area = ""
+    bind a = []
+    bind lc = []
+    bind lr = []
+    bind nrows = 0.0
+    bind guard = 0.0
+    bind rr = 0.0
+    bind cc = 0.0
+    st_lclear("go_keys")
+    bind k = 0.0
+    while k < n {
+        bind c = list_get(list_get(items, k), 0.0)
+        bind ps = list_get(list_get(items, k), 1.0)
+        bind r0 = 0.0 - 1.0
+        bind c0 = 0.0 - 1.0
+        bind rs = 1.0
+        bind csp = 1.0
+        if n_tag(c) != "#text" {
+            bind cs = c_style(c, ps)
+            bind area = list_get(cs, S_GAREA())
+            if area != "" && area != 0.0 && st_has_area(area) {
+                bind a = st_get("ga:" + area, [0.0, 0.0, 1.0, 1.0])
+                bind r0 = list_get(a, 0.0)
+                bind c0 = list_get(a, 1.0)
+                bind rs = list_get(a, 2.0)
+                bind csp = list_get(a, 3.0)
+            } else if area != "" && area != 0.0 && str_find(area, "/") < 0.0 && list_get(ly_grid_named(area, nt), 0.0) >= 0.0 {
+                # an area made by named lines (grid-area: content)
+                bind a = ly_grid_named(area, nt)
+                bind c0 = list_get(a, 0.0)
+                bind csp = list_get(a, 1.0)
+            } else {
+                bind lc = ly_grid_line(list_get(cs, S_GCOLV()), nt)
+                bind lr = ly_grid_line(list_get(cs, S_GROWV()), max(1.0, list_get(ar, 0.0)))
+                if list_get(cs, S_GSPAN()) < 0.0 && list_get(lc, 0.0) < 0.0 { bind lc = [0.0, nt] }
+                bind c0 = list_get(lc, 0.0)
+                bind csp = list_get(lc, 1.0)
+                bind r0 = list_get(lr, 0.0)
+                bind rs = list_get(lr, 1.0)
+            }
+        }
+        bind csp = min(csp, nt)
+        if c0 >= 0.0 && c0 + csp > nt { bind c0 = max(0.0, nt - csp) }
+        if r0 < 0.0 {
+            # the next free place at or after the cursor
+            bind rr = cur_r
+            bind cc = sel(c0 >= 0.0, c0, cur_c)
+            bind guard = 0.0
+            while !ly_grid_free(rr, cc, rs, csp, nt) && guard < 4000.0 {
+                if c0 >= 0.0 {
+                    bind rr = rr + 1.0
+                } else {
+                    bind cc = cc + 1.0
+                    if cc + csp > nt {
+                        bind cc = 0.0
+                        bind rr = rr + 1.0
+                    }
+                }
+                bind guard = guard + 1.0
+            }
+            bind r0 = rr
+            bind c0 = cc
+            bind cur_r = rr
+            bind cur_c = cc + csp
+            if cur_c >= nt {
+                bind cur_c = 0.0
+                bind cur_r = cur_r + 1.0
+            }
+        } else if c0 < 0.0 {
+            bind cc = 0.0
+            while cc < nt && !ly_grid_free(r0, cc, rs, csp, nt) {
+                bind cc = cc + 1.0
+            }
+            bind c0 = min(cc, max(0.0, nt - csp))
+        }
+        ly_grid_take(r0, c0, rs, csp)
+        bind placed = list_push(placed, [c, ps, r0, c0, rs, csp])
+        bind nrows = max(nrows, r0 + rs)
+        bind k = k + 1.0
+    }
+    # widths: fixed tracks; content tracks as wide as what sits in them alone; the fr ones
+    # share what is left (and without fr tracks, auto ones take it)
+    bind cont = []
+    bind k = 0.0
+    while k < nt {
+        bind cont = list_push(cont, 0.0)
+        bind k = k + 1.0
+    }
+    bind k = 0.0
+    bind pl = []
+    bind mm = []
+    bind tk = []
+    while k < len(placed) {
+        bind pl = list_get(placed, k)
+        if list_get(pl, 5.0) == 1.0 {
+            bind tk = list_get(tracks, list_get(pl, 3.0))
+            if list_get(tk, 0.0) == 2.0 {
+                bind mm = ly_measure(list_get(pl, 0.0), list_get(pl, 1.0))
+                bind cont = list_set(cont, list_get(pl, 3.0), max(list_get(cont, list_get(pl, 3.0)), sel(list_get(tk, 1.0) > 0.5, list_get(mm, 1.0), list_get(mm, 0.0))))
+            }
+        }
+        bind k = k + 1.0
+    }
+    bind fixed = 0.0
+    bind frs = 0.0
+    bind autos = 0.0
+    bind k = 0.0
+    while k < nt {
+        bind t = list_get(tracks, k)
+        if list_get(t, 0.0) == 0.0 { bind fixed = fixed + list_get(t, 1.0) }
+        if list_get(t, 0.0) == 1.0 { bind frs = frs + list_get(t, 1.0) }
+        if list_get(t, 0.0) == 2.0 {
+            bind fixed = fixed + max(list_get(t, 2.0), list_get(cont, k))
+            bind autos = autos + 1.0
+        }
+        bind k = k + 1.0
+    }
+    bind rest = max(0.0, cw - gap * (nt - 1.0) - fixed)
+    bind widths = []
+    bind lefts = []
+    bind xx = cx
+    bind k = 0.0
+    bind wv = 0.0
+    while k < nt {
+        bind t = list_get(tracks, k)
+        if list_get(t, 0.0) == 0.0 { bind wv = list_get(t, 1.0) }
+        if list_get(t, 0.0) == 1.0 { bind wv = max(list_get(t, 2.0), sel(frs > 0.0, rest * list_get(t, 1.0) / frs, 0.0)) }
+        if list_get(t, 0.0) == 2.0 {
+            bind wv = max(list_get(t, 2.0), list_get(cont, k))
+            if frs <= 0.0 && autos > 0.0 && list_get(t, 1.0) < 0.5 { bind wv = wv + rest / autos }
+        }
+        bind widths = list_push(widths, wv)
+        bind k = k + 1.0
+    }
+    # too wide: minmax() tracks give way down to their minimums
+    bind total = gap * (nt - 1.0)
+    bind slack = 0.0
+    bind k = 0.0
+    while k < nt {
+        bind total = total + list_get(widths, k)
+        bind t = list_get(tracks, k)
+        if list_get(t, 0.0) == 0.0 && list_get(t, 2.0) < list_get(widths, k) { bind slack = slack + list_get(widths, k) - list_get(t, 2.0) }
+        bind k = k + 1.0
+    }
+    if total > cw + 0.5 && slack > 0.0 {
+        bind over = min(slack, total - cw)
+        bind k = 0.0
+        while k < nt {
+            bind t = list_get(tracks, k)
+            if list_get(t, 0.0) == 0.0 && list_get(t, 2.0) < list_get(widths, k) {
+                bind widths = list_set(widths, k, list_get(widths, k) - over * (list_get(widths, k) - list_get(t, 2.0)) / slack)
+            }
+            bind k = k + 1.0
+        }
+    }
+    bind k = 0.0
+    while k < nt {
+        bind lefts = list_push(lefts, xx)
+        bind xx = xx + list_get(widths, k) + gap
+        bind k = k + 1.0
+    }
+    bind gk = st_llen("go_keys")
+    bind k = 0.0
+    while k < gk {
+        st_del(st_lget("go_keys", k))
+        bind k = k + 1.0
+    }
+    st_lclear("go_keys")
+    ly_grid_areas_clear()
+    ly_grid_lines_clear()
+    # rows, top to bottom: each row as tall as its tallest single-row item; items that span
+    # rows make their last row tall enough
+    bind ji = list_get(sty, S_JITEMS())
+    bind tops = []
+    bind recs = []
+    bind y = cy
+    bind r = 0.0
+    bind rowh = 0.0
+    bind p = []
+    bind st0 = 0.0
+    bind h = 0.0
+    bind wd = 0.0
+    bind x = 0.0
+    bind ow = 0.0
+    bind off = 0.0
+    bind any = false
+    bind rc = []
+    bind lastc = 0.0
+    while r < nrows {
+        bind tops = list_push(tops, y)
+        bind rowh = 0.0
+        bind any = false
+        bind k = 0.0
+        while k < len(placed) {
+            bind p = list_get(placed, k)
+            if list_get(p, 2.0) == r {
+                bind any = true
+                bind c = list_get(p, 0.0)
+                bind ps = list_get(p, 1.0)
+                bind x = list_get(lefts, list_get(p, 3.0))
+                bind lastc = list_get(p, 3.0) + list_get(p, 5.0) - 1.0
+                bind wd = list_get(lefts, lastc) + list_get(widths, lastc) - x
+                bind st0 = st_get("d_count", 0.0)
+                if n_tag(c) == "#text" {
+                    bind h = ly_anon(c, ps, x, y, wd)
+                } else if ji == 2.0 || ji == 1.0 || ji == 3.0 {
+                    bind h = ly_box(c, 0.0, y, wd, ps, 0.0 - 1.0)
+                    bind ow = st_get("lb_ow", 0.0)
+                    bind off = 0.0
+                    if ji == 2.0 { bind off = floor((wd - ow) / 2.0) }
+                    if ji == 3.0 { bind off = wd - ow }
+                    d_shift(st0, st_get("d_count", 0.0), x + off, 0.0)
+                } else {
+                    bind h = ly_box(c, x, y, wd, ps, max(1.0, wd))
+                }
+                bind recs = list_push(recs, [st0, st_get("d_count", 0.0), h, st_get("lb_deco", []), st_get("lb_by", y), st_get("lb_mt", 0.0), st_get("lb_mb", 0.0), c, ps, r, list_get(p, 4.0)])
+                if list_get(p, 4.0) == 1.0 { bind rowh = max(rowh, h) }
+            }
+            bind k = k + 1.0
+        }
+        # items spanning rows that end here
+        bind k = 0.0
+        while k < len(recs) {
+            bind rc = list_get(recs, k)
+            if list_get(rc, 10.0) > 1.0 && list_get(rc, 9.0) + list_get(rc, 10.0) - 1.0 == r {
+                bind rowh = max(rowh, list_get(rc, 2.0) - (y - list_get(tops, list_get(rc, 9.0))))
+            }
+            bind k = k + 1.0
+        }
+        bind y = y + rowh
+        if r < nrows - 1.0 && (any || rowh > 0.0) { bind y = y + rgap }
+        bind r = r + 1.0
+    }
+    # a set height taller than the rows: the rows share the rest (align-content: normal)
+    if dh > y - cy + 0.5 && nrows > 0.0 {
+        bind extra = (dh - (y - cy)) / nrows
+        bind k = 0.0
+        while k < len(recs) {
+            bind rc = list_get(recs, k)
+            bind rr0 = list_get(rc, 9.0)
+            if rr0 > 0.0 { d_shift(list_get(rc, 0.0), list_get(rc, 1.0), 0.0, rr0 * extra) }
+            bind recs = list_set(recs, k, list_set(rc, 4.0, list_get(rc, 4.0) + rr0 * extra))
+            bind k = k + 1.0
+        }
+        bind k = 0.0
+        while k < len(tops) {
+            bind tops = list_set(tops, k, list_get(tops, k) + k * extra)
+            bind k = k + 1.0
+        }
+        bind y = cy + dh
+    }
+    bind bottom = y
+    # each item across its area: stretched (the default), or start / centre / end
+    bind ai = list_get(sty, S_ALIGNI())
+    bind k = 0.0
+    bind al = 0.0
+    bind area_h = 0.0
+    bind last = 0.0
+    while k < len(recs) {
+        bind rc = list_get(recs, k)
+        bind h = list_get(rc, 2.0)
+        bind c = list_get(rc, 7.0)
+        bind last = list_get(rc, 9.0) + list_get(rc, 10.0)
+        bind area_h = sel(last < len(tops), list_get(tops, min(last, len(tops) - 1.0)) - rgap, bottom) - list_get(tops, list_get(rc, 9.0))
+        bind al = ai
+        if n_tag(c) != "#text" {
+            bind cs = c_style(c, list_get(rc, 8.0))
+            if list_get(cs, S_ALIGNS()) >= 0.0 { bind al = list_get(cs, S_ALIGNS()) }
+        }
+        if h < area_h - 0.5 {
+            if al == 0.0 && n_tag(c) != "#text" && c_is_auto(list_get(cs, S_HEIGHT())) {
+                ly_deco_resize(list_get(rc, 3.0), list_get(rc, 4.0), area_h - list_get(rc, 5.0) - list_get(rc, 6.0))
+            } else if al == 2.0 {
+                d_shift(list_get(rc, 0.0), list_get(rc, 1.0), 0.0, floor((area_h - h) / 2.0))
+            } else if al == 3.0 {
+                d_shift(list_get(rc, 0.0), list_get(rc, 1.0), 0.0, area_h - h)
+            }
+        }
+        bind k = k + 1.0
+    }
+    return bottom - cy
+}
+
+# ── tables ──
+
+# the rows of a table, through thead / tbody / tfoot: [[tr, its parent style] ...]; captions
+# go to tb_caps
+fn ly_table_rows(i, sty) {
+    bind out = []
+    bind kids = ly_kids(i, sty)
+    bind k = 0.0
+    bind c = 0.0
+    bind ps = []
+    bind cs = []
+    bind d = 0.0
+    bind sub = []
+    bind j = 0.0
+    st_set("tb_caps", [])
+    while k < len(kids) {
+        bind c = list_get(list_get(kids, k), 0.0)
+        bind ps = list_get(list_get(kids, k), 1.0)
+        if n_tag(c) != "#text" {
+            bind cs = c_style(c, ps)
+            bind d = list_get(cs, S_DISPLAY())
+            if d == D_ROW() {
+                bind out = list_push(out, [c, ps])
+            } else if d == D_ROWS() {
+                bind sub = ly_kids(c, cs)
+                bind j = 0.0
+                while j < len(sub) {
+                    if n_tag(list_get(list_get(sub, j), 0.0)) != "#text" && list_get(c_style(list_get(list_get(sub, j), 0.0), cs), S_DISPLAY()) > 0.5 { bind out = list_push(out, list_get(sub, j)) }
+                    bind j = j + 1.0
+                }
+            } else if d == D_CAPTION() {
+                st_set("tb_caps", list_push(st_get("tb_caps", []), [c, ps]))
+            }
+        }
+        bind k = k + 1.0
+    }
+    return out
+}
+
+fn ly_row_cells(tr, ps) {
+    bind rs = c_style(tr, ps)
+    bind out = []
+    bind kids = ly_kids(tr, rs)
+    bind k = 0.0
+    bind c = 0.0
+    while k < len(kids) {
+        bind c = list_get(list_get(kids, k), 0.0)
+        if n_tag(c) != "#text" && list_get(c_style(c, rs), S_DISPLAY()) > 0.5 { bind out = list_push(out, [c, rs]) }
+        bind k = k + 1.0
+    }
+    return out
+}
+
+# are a block's children table rows / row groups (an anonymous table around them)?
+fn ly_table_kids(i, sty) {
+    bind c = n_first(i)
+    bind any = false
+    bind d = 0.0
+    while c >= 0.0 {
+        if n_tag(c) != "#text" {
+            bind d = list_get(c_style(c, sty), S_DISPLAY())
+            if d == D_ROW() || d == D_ROWS() { bind any = true }
+            if d != D_ROW() && d != D_ROWS() && d != D_CAPTION() && d != D_NONE() { return false }
+        } else if !ly_text_blank(c) {
+            return false
+        }
+        bind c = n_next(c)
+    }
+    return any
+}
+
+fn ly_colspan(c) {
+    bind n = to_number(h_attr(c, "colspan"))
+    if n < 1.0 { return 1.0 }
+    return min(n, 64.0)
+}
+
+fn ly_table_spacing(i, sty) {
+    bind cs = h_attr(i, "cellspacing")
+    if cs != "" { return max(0.0, to_number(cs)) }
+    return max(0.0, ly_px(list_get(sty, S_GAPC()), 0.0))
+}
+
+fn ly_rowspan(c) {
+    bind n = to_number(h_attr(c, "rowspan"))
+    if n < 1.0 { return 1.0 }
+    return min(n, 500.0)
+}
+
+fn ly_table(i, sty, cx, cy, cw) {
+    bind rows = ly_table_rows(i, sty)
+    bind caps = st_get("tb_caps", [])
+    # a "table" with no rows (a figure shown as display: table): its content sits in one
+    # anonymous cell, laid out as plain flow with its captions where they are
+    if len(rows) < 1.0 {
+        bind r = ly_flow(i, sty, cx, cy, cw)
+        return r
+    }
+    bind sp = ly_table_spacing(i, sty)
+    bind y = cy
+    bind k = 0.0
+    bind h = 0.0
+    while k < len(caps) {
+        bind h = ly_box(list_get(list_get(caps, k), 0.0), cx, y, cw, list_get(list_get(caps, k), 1.0), 0.0)
+        bind y = y + h
+        bind k = k + 1.0
+    }
+    # place every cell on the grid: a cell that spans rows keeps its columns taken below it
+    # cells: [node, parent style, row, col, rowspan, colspan]
+    bind cells = []
+    bind nrow = len(rows)
+    bind ncol = 0.0
+    bind r = 0.0
+    bind rc = []
+    bind j = 0.0
+    bind col = 0.0
+    bind cell = 0.0
+    bind cs = 1.0
+    bind rs = 1.0
+    bind q = 0.0
+    st_lclear("tbo_keys")
+    while r < nrow {
+        bind rc = ly_row_cells(list_get(list_get(rows, r), 0.0), list_get(list_get(rows, r), 1.0))
+        bind col = 0.0
+        bind j = 0.0
+        while j < len(rc) {
+            bind cell = list_get(list_get(rc, j), 0.0)
+            while st_get("tbo:" + num_str(r) + ":" + num_str(col), 0.0) > 0.5 { bind col = col + 1.0 }
+            bind cs = ly_colspan(cell)
+            bind rs = min(ly_rowspan(cell), nrow - r)
+            bind q = 0.0
+            while q < rs {
+                bind c2 = 0.0
+                while c2 < cs {
+                    bind key = "tbo:" + num_str(r + q) + ":" + num_str(col + c2)
+                    st_set(key, 1.0)
+                    st_lpush("tbo_keys", key)
+                    bind c2 = c2 + 1.0
+                }
+                bind q = q + 1.0
+            }
+            bind cells = list_push(cells, [cell, list_get(list_get(rc, j), 1.0), r, col, rs, cs])
+            bind col = col + cs
+            bind ncol = max(ncol, col)
+            bind j = j + 1.0
+        }
+        bind r = r + 1.0
+    }
+    bind q = 0.0
+    while q < st_llen("tbo_keys") {
+        st_del(st_lget("tbo_keys", q))
+        bind q = q + 1.0
+    }
+    st_lclear("tbo_keys")
+    if ncol < 1.0 { return y - cy }
+    # columns: each single-column cell's max / min content, then spanning cells share out
+    # what their columns lack
+    bind cmax = []
+    bind cmin = []
+    bind cfix = []
+    bind q = 0.0
+    while q < ncol {
+        bind cmax = list_push(cmax, 0.0)
+        bind cmin = list_push(cmin, 0.0)
+        bind cfix = list_push(cfix, 0.0 - 1.0)
+        bind q = q + 1.0
+    }
+    bind k = 0.0
+    bind ce = []
+    bind m = []
+    bind wv = 0.0
+    while k < len(cells) {
+        bind ce = list_get(cells, k)
+        if list_get(ce, 5.0) == 1.0 {
+            bind col = list_get(ce, 3.0)
+            bind m = ly_measure(list_get(ce, 0.0), list_get(ce, 1.0))
+            bind cmax = list_set(cmax, col, max(list_get(cmax, col), list_get(m, 0.0)))
+            bind cmin = list_set(cmin, col, max(list_get(cmin, col), list_get(m, 1.0)))
+            bind wv = list_get(c_style(list_get(ce, 0.0), list_get(ce, 1.0)), S_WIDTH())
+            if c_is_pct(wv) { bind cfix = list_set(cfix, col, max(list_get(cfix, col), ly_px(wv, cw))) }
+        }
+        bind k = k + 1.0
+    }
+    bind k = 0.0
+    bind have = 0.0
+    bind havemin = 0.0
+    while k < len(cells) {
+        bind ce = list_get(cells, k)
+        if list_get(ce, 5.0) > 1.0 {
+            bind col = list_get(ce, 3.0)
+            bind cs = list_get(ce, 5.0)
+            bind m = ly_measure(list_get(ce, 0.0), list_get(ce, 1.0))
+            bind have = sp * (cs - 1.0)
+            bind havemin = sp * (cs - 1.0)
+            bind q = col
+            while q < col + cs {
+                bind have = have + list_get(cmax, q)
+                bind havemin = havemin + list_get(cmin, q)
+                bind q = q + 1.0
+            }
+            bind q = col
+            while q < col + cs {
+                if list_get(m, 0.0) > have { bind cmax = list_set(cmax, q, list_get(cmax, q) + (list_get(m, 0.0) - have) / cs) }
+                if list_get(m, 1.0) > havemin { bind cmin = list_set(cmin, q, list_get(cmin, q) + (list_get(m, 1.0) - havemin) / cs) }
+                bind q = q + 1.0
+            }
+        }
+        bind k = k + 1.0
+    }
+    # the widths: what the columns want when it fits, else squeezed toward their minimums
+    bind room = cw - sp * (ncol + 1.0)
+    bind sum_max = 0.0
+    bind sum_min = 0.0
+    bind q = 0.0
+    while q < ncol {
+        if list_get(cfix, q) > 0.0 { bind cmax = list_set(cmax, q, max(list_get(cmin, q), list_get(cfix, q))) }
+        bind sum_max = sum_max + list_get(cmax, q)
+        bind sum_min = sum_min + list_get(cmin, q)
+        bind q = q + 1.0
+    }
+    bind widths = []
+    bind wide = !c_is_auto(list_get(sty, S_WIDTH()))
+    bind q = 0.0
+    while q < ncol {
+        if sum_max <= room {
+            bind wv = list_get(cmax, q)
+            if wide && sum_max > 0.0 { bind wv = wv + (room - sum_max) * list_get(cmax, q) / sum_max }
+        } else if sum_min >= room {
+            bind wv = list_get(cmin, q)
+        } else {
+            bind wv = list_get(cmin, q) + (room - sum_min) * sel(sum_max - sum_min > 0.0, (list_get(cmax, q) - list_get(cmin, q)) / (sum_max - sum_min), 1.0 / ncol)
+        }
+        bind widths = list_push(widths, max(0.0, floor(wv)))
+        bind q = q + 1.0
+    }
+    bind lefts = []
+    bind xx = cx + sp
+    bind q = 0.0
+    while q < ncol {
+        bind lefts = list_push(lefts, xx)
+        bind xx = xx + list_get(widths, q) + sp
+        bind q = q + 1.0
+    }
+    bind tw = xx - cx
+    # the rows, top to bottom; a cell spanning rows makes its last row tall enough
+    bind y = y + sp
+    bind tops = []
+    bind heights = []
+    bind recs = []
+    bind r = 0.0
+    bind rowh = 0.0
+    bind x = 0.0
+    bind w2 = 0.0
+    bind st0 = 0.0
+    bind tr = 0.0
+    bind trs = []
+    bind rbg = 0.0
+    bind rbis = []
+    bind keep_bg = st_get("ly_bg", c_ground())
+    while r < nrow {
+        bind tops = list_push(tops, y)
+        bind tr = list_get(list_get(rows, r), 0.0)
+        bind trs = c_style(tr, list_get(list_get(rows, r), 1.0))
+        bind rbg = list_get(trs, S_BG())
+        bind rbi = 0.0 - 1.0
+        if rbg >= 0.0 {
+            st_set("ly_node", tr)
+            bind rbi = d_add(0.0, cx, y, min(cw, tw), 0.0, c_over(rbg, keep_bg), "", 0.0, 0.0 - 1.0, 0.0)
+            st_set("ly_bg", c_over(rbg, keep_bg))
+        }
+        bind rbis = list_push(rbis, rbi)
+        bind rowh = 0.0
+        bind k = 0.0
+        while k < len(cells) {
+            bind ce = list_get(cells, k)
+            if list_get(ce, 2.0) == r {
+                bind col = list_get(ce, 3.0)
+                bind cs = min(list_get(ce, 5.0), ncol - col)
+                bind x = list_get(lefts, col)
+                bind w2 = list_get(lefts, col + cs - 1.0) + list_get(widths, col + cs - 1.0) - x
+                bind st0 = st_get("d_count", 0.0)
+                bind h = ly_box(list_get(ce, 0.0), x, y, w2, list_get(ce, 1.0), max(1.0, w2))
+                bind recs = list_push(recs, [st0, st_get("d_count", 0.0), h, st_get("lb_deco", []), st_get("lb_by", y), list_get(ce, 0.0), list_get(ce, 1.0), r, list_get(ce, 4.0)])
+                if list_get(ce, 4.0) == 1.0 { bind rowh = max(rowh, h) }
+            }
+            bind k = k + 1.0
+        }
+        st_set("ly_bg", keep_bg)
+        # cells spanning rows that end here
+        bind k = 0.0
+        bind rr = []
+        while k < len(recs) {
+            bind rr = list_get(recs, k)
+            if list_get(rr, 8.0) > 1.0 && list_get(rr, 7.0) + list_get(rr, 8.0) - 1.0 == r {
+                bind rowh = max(rowh, list_get(rr, 2.0) - (y - list_get(tops, list_get(rr, 7.0))))
+            }
+            bind k = k + 1.0
+        }
+        bind heights = list_push(heights, rowh)
+        if rbi >= 0.0 { st_lset("d_h", rbi, rowh) }
+        bind y = y + rowh + sp
+        bind r = r + 1.0
+    }
+    # each cell as tall as the rows it spans, its content placed by vertical-align (middle by default)
+    bind k = 0.0
+    bind cellh = 0.0
+    bind nd = 0.0
+    bind va = 0.0
+    bind last = 0.0
+    while k < len(recs) {
+        bind rr = list_get(recs, k)
+        bind last = list_get(rr, 7.0) + list_get(rr, 8.0) - 1.0
+        bind cellh = list_get(tops, last) + list_get(heights, last) - list_get(tops, list_get(rr, 7.0))
+        bind h = list_get(rr, 2.0)
+        ly_deco_resize(list_get(rr, 3.0), list_get(rr, 4.0), cellh)
+        if h < cellh - 0.5 {
+            bind va = list_get(c_style(list_get(rr, 5.0), list_get(rr, 6.0)), S_VALIGN())
+            bind nd = len(list_get(rr, 3.0))
+            if va == 1.0 || va == 0.0 { d_shift(list_get(rr, 0.0) + nd, list_get(rr, 1.0), 0.0, floor((cellh - h) / 2.0)) }
+            if va == 3.0 { d_shift(list_get(rr, 0.0) + nd, list_get(rr, 1.0), 0.0, cellh - h) }
+        }
+        bind k = k + 1.0
+    }
+    return y - cy
+}
+
+# ── the page ──
+
+# The whole page at width w; returns its height.
+fn ly_page(w) {
+    d_reset()
+    st_lclear("m_f")
+    st_lclear("m_v")
+    st_set("wdepth", 0.0)
+    st_set("wpre", "w0_")
+    st_set("ab_depth", 0.0)
+    st_lclear("ab0")
+    st_set("ly_fixed", 0.0)
+    st_set("ly_link", 0.0 - 1.0)
+    st_set("w_ibg", 0.0 - 1.0)
+    st_set("ly_vw", w)
+    bind root = 0.0
+    bind body = 0.0 - 1.0
+    bind html = 0.0 - 1.0
+    bind c = n_first(root)
+    while c >= 0.0 {
+        if n_tag(c) == "html" {
+            bind html = c
+            bind cc = n_first(c)
+            while cc >= 0.0 {
+                if n_tag(cc) == "body" { bind body = cc }
+                bind cc = n_next(cc)
+            }
+        }
+        if n_tag(c) == "body" { bind body = c }
+        bind c = n_next(c)
+    }
+    bind base = c_base_style()
+    # the canvas ground: html's background, else body's (CSS propagates it to the whole view)
+    bind ground = 0.0 - 1.0
+    bind hs = base
+    if html >= 0.0 {
+        bind hs = c_style(html, base)
+        bind ground = list_get(hs, S_BG())
+    }
+    bind bs = []
+    if ground < 0.0 && body >= 0.0 {
+        bind bs = c_style(body, hs)
+        bind ground = list_get(bs, S_BG())
+    }
+    if ground < 0.0 { bind ground = c_ground() }
+    bind ground = c_over(ground, c_ground())
+    st_set("page_bg", ground)
+    st_set("ly_bg", ground)
+    st_set("ly_node", 0.0 - 1.0)
+    bind h = 0.0
+    if html >= 0.0 && body >= 0.0 && n_par(body) == html {
+        # html's own box (its padding, its absolute children) around body's
+        bind h = ly_box(html, 0.0, 0.0, w, base, 0.0)
+    } else if body >= 0.0 {
+        bind h = ly_box(body, 0.0, 0.0, w, hs, 0.0)
+    } else {
+        bind h = ly_flow(root, base, 0.0, 0.0, w)
+    }
+    # the page's background was painted as the ground: not again as a box
+    bind vh = st_get("ly_vh", 700.0)
+    ly_abs_flush(0.0, 0.0, w, max(h, vh))
+    d_sort_z()
+    # the page is as tall as what is in it
+    bind n = st_get("d_count", 0.0)
+    bind k = 0.0
+    bind bottom = h
+    while k < n {
+        if st_lget("d_f", k) < 0.5 && st_lget("d_k", k) >= 0.0 { bind bottom = max(bottom, st_lget("d_y", k) + st_lget("d_h", k)) }
+        bind k = k + 1.0
+    }
+    return min(bottom, h + 4000.0)
+}
+
+# where `v` is in `l` (-1 when it is not); list_find is the runtime's search by predicate
+fn ly_index_of(l, v) {
+    bind k = 0.0
+    while k < len(l) {
+        if list_get(l, k) == v { return k }
+        bind k = k + 1.0
+    }
+    return 0.0 - 1.0
+}

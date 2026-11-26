@@ -1,0 +1,394 @@
+# Horizon on LingOS (the in-kernel app runtime): the kernel hands out only
+# what was typed since the last poll, so the URL field keeps its own buffer;
+# http_get is the kernel's netstack + TLS, with http_header for redirects.
+# The kernel's client keeps no cookies and sends no Referer (private by default).
+
+fn p_is_os() { return true }
+
+fn p_text_set(v) {
+    st_set("os_tbuf", v)
+    st_set("os_text", "")
+    text_poll()
+    return 0.0
+}
+
+fn p_text_poll() {
+    bind pend = st_get("os_text", "") + text_poll()
+    st_set("os_text", "")
+    bind buf = st_get("os_tbuf", "")
+    if key_pressed("backspace") && str_len(buf) > 0.0 { bind buf = str_slice(buf, 0.0, str_len(buf) - 1.0) }
+    # every typed character except the control ones (the kernel's input method sends finished text
+    # in any script; Backspace is the key above) -- Enter stays, the address field submits on it.
+    # Ling strings have no escapes for control characters: url_decode makes the set.
+    bind controls = st_get("os_ctl", "")
+    if controls == "" {
+        bind controls = url_decode("%00%01%02%03%04%05%06%07%08%09%0B%0C%0D%0E%0F%10%11%12%13%14%15%16%17%18%19%1A%1B%1C%1D%1E%1F%7F")
+        st_set("os_ctl", controls)
+    }
+    bind i = 0.0
+    bind ch = ""
+    while i < str_len(pend) {
+        bind ch = str_slice(pend, i, 1.0)
+        if str_find(controls, ch) < 0.0 { bind buf = buf + ch }
+        bind i = i + 1.0
+    }
+    st_set("os_tbuf", buf)
+    return buf
+}
+
+# Cookies (cookies.rs in the kernel): first-party only, kept sealed on the card.
+fn p_cookie_site(u) {
+    os_cookie_site(u)
+    return 0.0
+}
+fn p_cookies_clear() {
+    os_cookies_clear()
+    return 0.0
+}
+fn p_cookies_on() { return os_cookies_enabled() }
+fn p_cookies_toggle() {
+    os_cookies_set_enabled(!os_cookies_enabled())
+    return 0.0
+}
+fn p_cookie_note() {
+    if !os_cookies_enabled() { return "cookies off" }
+    return "first-party cookies only (" + num_str(os_cookies_count()) + " kept)"
+}
+
+fn p_arg(name, d) { return d }
+fn p_header(name) { return http_header(name) }
+fn p_now() { return os_uptime() }
+
+# Long CPU phases (parsing, styling, layout, page scripts) call this: every ~80 ms it presents the
+# frame already on screen, so the pointer keeps moving, the desktop's daemons and tasks keep their
+# turn, and a heavy page never freezes the whole system. The page itself is not redrawn (its lists
+# are half built at those moments).
+fn p_busy() {
+    bind t = os_uptime()
+    if t - st_get("busy_at", 0.0) > 0.08 {
+        st_set("busy_at", t)
+        present()
+    }
+    return 0.0
+}
+fn p_quit() { close_window() }
+fn p_bookmarks_path() { return "horizon_bookmarks.txt" }
+# LingOS has no GPS / location driver yet: "" (asked pages hear "position unavailable")
+fn p_location() { return "" }
+
+# Wait for a background http job (the kernel runs it on a green thread).
+# While the body streams in, fetch_tick (app.ling) animates the loading line
+# for a top-level navigation and just sleeps for a sub-resource fetch --
+# either way every other green thread (the wallet node, Messenger) keeps
+# running instead of stalling for the whole page load.
+fn p_job_wait(job) {
+    bind t0 = os_uptime()
+    bind out = http_job_poll(job)
+    while out == "" {
+        # never wait forever on a stuck fetch: give the page an error instead of a frozen window
+        if os_uptime() - t0 > 60.0 { return "ERROR: timed out waiting for " + job }
+        fetch_tick()
+        bind out = http_job_poll(job)
+    }
+    return out
+}
+
+fn p_http_get(u) {
+    st_set("p_post", 0.0)
+    bind body = p_job_wait(http_get_async(u))
+    if str_starts_with(body, "ERROR:") { return "" }
+    if str_find(str_lower(http_header("transfer-encoding")), "chunked") >= 0.0 { return p_dechunk(body) }
+    return body
+}
+
+fn p_http_post(u, body) {
+    bind out = p_job_wait(http_post_async(u, body, "application/x-www-form-urlencoded"))
+    st_set("p_post", 1.0)
+    st_set("p_post_status", sel(out == "" || str_starts_with(out, "ERROR:"), 0.0, 200.0))
+    if str_starts_with(out, "ERROR:") { return "" }
+    if str_find(str_lower(http_header("transfer-encoding")), "chunked") >= 0.0 { return p_dechunk(out) }
+    return out
+}
+
+fn p_http_status() {
+    if st_get("p_post", 0.0) > 0.5 { return st_get("p_post_status", 0.0) }
+    return http_get_status()
+}
+
+# HTTP/1.1 chunked bodies, which the kernel's client hands over undecoded: drop the size lines.
+# Sizes count bytes and Ling strings count characters, so a chunk's end is found as the last
+# "\r\n<hex>\r\n" at or before where `size` characters would end (characters <= bytes).
+fn p_is_hex_line(s) {
+    if s == "" || str_len(s) > 8.0 { return false }
+    bind k = 0.0
+    while k < str_len(s) {
+        if str_find("0123456789abcdefABCDEF", str_slice(s, k, 1.0)) < 0.0 { return false }
+        bind k = k + 1.0
+    }
+    return true
+}
+
+fn p_dechunk(body) {
+    bind parts = str_split(body, "\r\n")
+    if len(parts) < 2.0 { return body }
+    bind first = list_get(parts, 0.0)
+    bind semi = str_find(first, ";")
+    if semi >= 0.0 { bind first = str_slice(first, 0.0, semi) }
+    if !p_is_hex_line(first) { return body }
+    # rebuild: every part that is a bare hex line between CRLFs is a size line, the rest is data
+    bind out = ""
+    bind k = 1.0
+    bind p = ""
+    bind in_data = true
+    while k < len(parts) {
+        bind p = list_get(parts, k)
+        if p_is_hex_line(p) && k > 1.0 {
+            # the last chunk ("0", then the empty trailer) ends the body
+            if p == "0" && k >= len(parts) - 3.0 { return out }
+        } else {
+            if out != "" && k > 1.0 && !p_is_hex_line(list_get(parts, k - 1.0)) { bind out = out + "\r\n" }
+            bind out = out + p
+        }
+        bind k = k + 1.0
+    }
+    return out
+}
+
+# <video> and YouTube: LingOS plays them itself (the kernel's videoplay.rs). It asks YouTube for
+# the video's H.264 + AAC streams, fetches them over its own HTTPS, and decodes them in the kernel
+# (ling-mp4, ling-h264, ling-aac); nothing else on the network is involved.
+fn p_video_open(u) { return os_video_open(u) }
+fn p_video_state(v) { return os_video_state(v) }
+fn p_video_error(v) { return os_video_error(v) }
+fn p_video_note(v) { return os_video_note(v) }
+fn p_video_frame(v) { return os_video_frame(v) }
+fn p_video_width(v) { return os_video_width(v) }
+fn p_video_height(v) { return os_video_height(v) }
+fn p_video_duration(v) { return os_video_duration(v) }
+fn p_video_time(v) { return os_video_time(v) }
+fn p_video_playing(v) { return sel(os_video_playing(v), 1.0, 0.0) }
+fn p_video_play(v) { return os_video_play(v) }
+fn p_video_pause(v) { return os_video_pause(v) }
+fn p_video_seek(v, t) { return os_video_seek(v, t) }
+fn p_video_close(v) { return os_video_close(v) }
+# streaming: how far the fetched part reaches (seconds), waiting on the network, "480p · 3.4 Mbit/s"
+fn p_video_buffered(v) { return os_video_buffered(v) }
+fn p_video_buffering(v) { return sel(os_video_buffering(v), 1.0, 0.0) }
+fn p_video_quality(v) { return os_video_quality(v) }
+# YouTube on LingOS goes straight to the player above (no download into a temp folder first)
+fn p_yt_direct() { return true }
+fn p_yt_poster(id) { return "https://i.ytimg.com/vi/" + id + "/hqdefault.jpg" }
+fn p_yt_note() { return "LingOS plays the video itself: H.264 up to 720p (360p on a Raspberry Pi) with AAC sound, decoded on this machine." }
+# Downloads (the kernel's ytsave.rs): the same streams joined into one MP4, or the sound decoded
+# into FLAC / WAV, streamed onto the disk. A job id; state 0 working, 1 done, -1 failed.
+fn p_yt_save_ok() { return true }
+fn p_yt_save(url, path, kind) { return os_video_save(url, path, kind) }
+fn p_yt_save_state(j) { return os_video_save_state(j) }
+fn p_yt_save_progress(j) { return os_video_save_progress(j) }
+fn p_yt_save_note(j) { return os_video_save_note(j) }
+fn p_yt_save_cancel(j) { return os_video_save_cancel(j) }
+# YouTube sign-in (the kernel's ytauth.rs): the user's own browser cookies from a cookies.txt,
+# sealed for this LingOS account and sent with YouTube's requests. login -> "ok:..." / "err:...";
+# status -> "" signed out, else the account's name (or "signed in")
+fn p_yt_auth_ok() { return true }
+fn p_yt_login(path) { return os_yt_auth_login(path) }
+fn p_yt_logout() { return os_yt_auth_logout() }
+fn p_yt_auth_status() { return os_yt_auth_status() }
+# the kernel's Save dialog (folder + name; "" = cancelled), opening in `dir`
+fn p_save_as(title, ext, name, dir) { return dlg_save(title, ext, name, dir) }
+fn p_home_dir() { return fs_home() }
+
+# several addresses at once: every fetch is its own job on its own green thread and socket
+# (the kernel multiplexes them on the network, reusing kept-alive connections to the same host),
+# so a page's stylesheets and scripts take about as long as the slowest one, not their sum.
+# Each job's status comes with it (http_get_status describes the job just taken).
+fn p_http_get_all(urls) {
+    bind n = len(urls)
+    bind ids = []
+    bind k = 0.0
+    while k < n {
+        bind ids = list_push(ids, http_get_async(list_get(urls, k)))
+        bind k = k + 1.0
+    }
+    bind out = []
+    bind k = 0.0
+    while k < n {
+        bind out = list_push(out, "")
+        bind k = k + 1.0
+    }
+    bind left = n
+    bind done = []
+    bind k = 0.0
+    while k < n {
+        bind done = list_push(done, false)
+        bind k = k + 1.0
+    }
+    bind t0 = os_uptime()
+    while left > 0.0 && os_uptime() - t0 < 60.0 {
+        bind k = 0.0
+        while k < n {
+            if !list_get(done, k) {
+                bind r = http_job_poll(list_get(ids, k))
+                if r != "" {
+                    bind st = http_get_status()
+                    if str_starts_with(r, "ERROR:") || st >= 400.0 { bind r = "" }
+                    if r == " " { bind r = "" }
+                    bind out = list_set(out, k, r)
+                    bind done = list_set(done, k, true)
+                    bind left = left - 1.0
+                }
+            }
+            bind k = k + 1.0
+        }
+        if left > 0.0 { fetch_tick() }
+    }
+    return out
+}
+
+fn p_video_volume(v, x) { return os_video_volume(v, x) }
+
+# saving files: LingOS keeps them in the user's storage folder; the kernel has no byte download yet
+fn p_downloads_dir() { return "downloads" }
+fn p_file_fetch(u, path) { return 0.0 - 1.0 }
+fn p_file_job(j) { return 0.0 - 1.0 }
+# Programs: LingOS runs none of the PC's helpers, except Spotify's -- the kernel has it built in
+# (ling-kernel lingspot/: the access point, zeroconf sign-in, the Web API and the player), started
+# here like the PC starts ling-spotify, and reached at the same ws://127.0.0.1:<port>/<key>.
+# Only the Spotify app's start (it passes --name) gets it; any other program is "not installed".
+fn p_argv_get(argv, name, d) {
+    bind k = 0.0
+    while k + 1.0 < len(argv) {
+        if list_get(argv, k) == name { return list_get(argv, k + 1.0) }
+        bind k = k + 1.0
+    }
+    return d
+}
+fn p_proc_start(cmd, argv, log) {
+    if cmd != "ling-spotify" || p_argv_get(argv, "--name", "") == "" { return 0.0 - 1.0 }
+    if p_argv_get(argv, "--fixture", "") != "" { return 0.0 - 1.0 }
+    return spotify_engine_start(p_argv_get(argv, "--port", "0"), p_argv_get(argv, "--key", ""), p_argv_get(argv, "--name", "Horizon"))
+}
+fn p_proc_poll(j) {
+    if j < 0.0 { return 0.0 - 1.0 }
+    return spotify_engine_poll(j)
+}
+fn p_proc_kill(j) {
+    if j >= 0.0 { spotify_engine_kill(j) }
+    return 0.0
+}
+fn p_temp_dir() { return "" }
+# the vault: the kernel checks the account password on every call (vault.rs)
+fn p_vault_status() { return os_vault_status() }
+fn p_vault_open(pw) { return os_vault_open(pw) }
+fn p_vault_save(pw, text) { return os_vault_save(pw, text) }
+fn p_vault_error() { return os_vault_error() }
+fn p_totp(secret) { return os_totp(secret) }
+fn p_os_user() { return os_user() }
+
+# ── Horizon's apps (apps.ling: Discord, YouTube search) over LingSockets ──
+# The kernel's LingSockets (ling-kernel lingsock.rs) answers with the same builtins as the PC
+# runtime (netx.rs): requests with a method and headers, WebSockets (each its own TLS 1.3 stream,
+# pumped while the window polls), JSON documents, RSA-OAEP for Discord's QR sign-in. Everything
+# stays in memory: no cookie jar, no cache.
+fn p_net_apps() { return true }
+fn p_req_start(method, u, headers, body) { return http_request_async(method, u, headers, body) }
+fn p_req_poll(id) {
+    if id == "" { return "0
+ERROR: the request could not start" }
+    return http_req_poll(id)
+}
+fn p_ws_open(u, headers) { return ws_open(u, headers) }
+fn p_ws_state(id) { return ws_state(id) }
+fn p_ws_send(id, t) { return ws_send(id, t) }
+fn p_ws_recv(id) { return ws_recv(id) }
+fn p_ws_close(id) { return ws_close(id) }
+fn p_json_open(t) { return json_open(t) }
+fn p_json_get(h, path) { return json_get(h, path) }
+fn p_json_num(h, path) { return json_num(h, path) }
+fn p_json_len(h, path) { return json_len(h, path) }
+fn p_json_type(h, path) { return json_type(h, path) }
+fn p_json_keys(h, path) { return json_keys(h, path) }
+fn p_json_close(h) { return json_close(h) }
+fn p_rsa_new() { return rsa_oaep_new() }
+fn p_rsa_public(k) { return rsa_public_b64(k) }
+fn p_rsa_decrypt(k, b) { return rsa_oaep_decrypt(k, b) }
+fn p_rsa_free(k) { return rsa_free(k) }
+fn p_b64_text(b) { return base64_decode_text(b) }
+fn p_b64(t) { return base64_encode(t) }
+fn p_sha256_b64url(b) { return sha256_b64url(b) }
+fn p_qr_svg(t) { return qr_svg(t) }
+# a captcha solved on the phone: the kernel serves one page on the LAN (netapi capsrv)
+fn p_capsrv_start(page) { return capsrv_start(page) }
+fn p_capsrv_poll() { return capsrv_poll() }
+fn p_capsrv_hits() { return capsrv_hits() }
+fn p_capsrv_stop() { return capsrv_stop() }
+fn p_apps_path() { return "horizon_apps.txt" }
+fn p_wipe_media() { return 0.0 }
+# Chat media (the kernel's hxmedia.rs): sound attachments fetched and decoded by LingOS itself and
+# played inline (MP3, M4A / AAC, Ogg Vorbis, FLAC, WAV; Opus has no decoder yet), uploads of a
+# file's bytes, colour emoji as Twemoji pictures (the kernel's fonts have none).
+fn p_audio_open(u, headers) { return hx_audio_open(u, headers) }
+fn p_audio_state(a) { return hx_audio_state(a) }
+fn p_audio_info(a) { return hx_audio_info(a) }
+fn p_audio_duration(a) { return hx_audio_duration(a) }
+fn p_audio_pos(a) { return hx_audio_pos(a) }
+fn p_audio_playing(a) { return hx_audio_playing(a) }
+fn p_audio_play(a) { return hx_audio_play(a) }
+fn p_audio_pause(a) { return hx_audio_pause(a) }
+fn p_audio_seek(a, t) { return hx_audio_seek(a, t) }
+fn p_audio_close(a) { return hx_audio_close(a) }
+fn p_can_upload() { return true }
+fn p_upload_start(method, u, headers, path) { return hx_upload_async(method, u, headers, path) }
+fn p_upload_poll(id) {
+    if id == "" { return "0
+ERROR: the upload could not start" }
+    return hx_upload_poll(id)
+}
+fn p_file_size(path) { return hx_file_size(path) }
+fn p_pick_file(title, start) { return dlg_open(title, "", start) }
+# "reading" / "sending <bytes>" while an upload runs (the kernel sends it in one request)
+fn p_upload_stage(id) { return hx_upload_stage(id) }
+fn p_fs_delete(path) { return fs_delete(path) }
+# the picture clipboard (PrtSc, Copy in Files): copied after the last text? Save it as a PNG at
+# `path` (another name when taken), returning the path written or ""
+fn p_clip_image_latest() { return clipboard_latest_is_image() }
+fn p_clip_image_save(path) { return clipboard_image_paste_to(path) }
+fn p_clip_image_wh() { return [clipboard_image_w(), clipboard_image_h()] }
+# the file the picture was copied from ("" for pixels from an app or an unsaved screenshot)
+fn p_clip_image_src() { return clipboard_image_path() }
+fn p_emoji_html(t, base, cls) { return hx_emoji_html(t, base, cls) }
+fn p_cp(hex) { return hx_cp(hex) }
+# the message chime (synthesised in the kernel), and staying awake while parked: "monitor" gives
+# Horizon a few turns a second while it is minimised or behind another app, so the Discord
+# gateway keeps being read and the chime still sounds
+fn p_chime(vol) { return hx_chime(vol) }
+fn p_background(mode) { return os_app_background(mode) }
+fn p_app_visible() { return os_app_visible() }
+# "the helper": on LingOS only Spotify's exists (in the kernel); a Discord call's start gets -1 above
+fn p_call_helper() { return "ling-spotify" }
+fn p_call_key() {
+    bind out = ""
+    bind k = 0.0
+    while k < 32.0 {
+        bind out = out + str_slice("0123456789abcdef", floor(rand() * 16.0), 1.0)
+        bind k = k + 1.0
+    }
+    return out
+}
+
+# (the PC's keychain hooks: on LingOS the kernel asks for the password on every vault use)
+fn p_vault_session() { return false }
+fn p_vault_words() { return "encrypted with your LingOS password" }
+# a page navigation: the kernel's http_nav_async sends what a browser sends for a page (Accept: text/html,
+# Accept-Language, Upgrade-Insecure-Requests) -- without them Cloudflare-fronted sites (claude.ai ...)
+# answer every GET with its "Just a moment..." challenge
+fn p_nav_get(u) {
+    st_set("p_post", 0.0)
+    bind body = p_job_wait(http_nav_async(u))
+    if str_starts_with(body, "ERROR:") { return "" }
+    if str_find(str_lower(http_header("transfer-encoding")), "chunked") >= 0.0 { return p_dechunk(body) }
+    return body
+}
+fn p_nav_post(u, body) { return p_http_post(u, body) }
+fn p_cookie_get(u) { return "" }
+fn p_cookie_set(u, line) { return false }

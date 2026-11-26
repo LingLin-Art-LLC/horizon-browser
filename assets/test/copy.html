@@ -1,0 +1,13 @@
+<!DOCTYPE html><html><body><pre id="cmd">cargo install ling-lang</pre><button id="b" class="copy-btn" data-copy="#cmd">copy</button><p id="out"></p>
+<script>
+document.querySelectorAll('.copy-btn').forEach(btn => {
+  btn.addEventListener('click', () => {
+    const target = document.querySelector(btn.dataset.copy);
+    if (!target) { document.getElementById('out').textContent = 'no target'; return; }
+    navigator.clipboard.writeText(target.textContent.trim()).then(() => {
+      document.getElementById('out').textContent = 'copied ok';
+      btn.textContent = '✓';
+    }, (e) => { document.getElementById('out').textContent = 'refused ' + e.message; });
+  });
+});
+</script></body></html>

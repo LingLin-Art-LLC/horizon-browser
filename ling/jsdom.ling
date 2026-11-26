@@ -1,0 +1,3991 @@
+# jsdom.ling - Horizon's script sandbox, part 3: what a page's script can reach.
+#   document / elements   getElementById, querySelector(All), text, innerHTML, attributes, classList,
+#                         style, value / checked, appendChild / remove, events (addEventListener, on...)
+#   window                timers, requestAnimationFrame, alert (to the status line), location (a
+#                         navigation like a link click), localStorage / sessionStorage (in memory for
+#                         this page only), console (to the dump log), Math, JSON, Date, performance
+#   <canvas> 2-D          rectangles, paths, arcs, lines, text, transforms; recorded as drawing ops
+#                         that the browser paints with px_* every frame
+# Deliberately missing, so a script cannot phone home or follow anyone around: fetch,
+# XMLHttpRequest, WebSocket, EventSource, sendBeacon, cookies (document.cookie is always empty),
+# eval / Function, workers, window.open, postMessage, indexedDB. Calling them throws a SecurityError.
+
+fn JD_BLOCKED() { return " fetch XMLHttpRequest WebSocket EventSource eval Function Worker SharedWorker importScripts indexedDB caches open postMessage RTCPeerConnection BroadcastChannel Notification " }
+
+fn jd_log(msg) {
+    bind l = st_get("js_log", "")
+    if str_len(l) < 4000.0 { st_set("js_log", l + sel(l == "", "", " | ") + msg) }
+    return 0.0
+}
+
+fn jd_dirty() { st_set("js_dirty", 1.0) }
+
+fn js_budget(kind) {
+    bind os = p_is_os()
+    # step backstops; j_time_limit turns them into time (page 1.5 s, events 0.4 s, a frame's callback 60 ms)
+    if kind == "page" { return sel(os, 1000000.0, 3000000.0) }
+    if kind == "tick" { return sel(os, 20000.0, 60000.0) }
+    return sel(os, 100000.0, 400000.0)
+}
+
+# ── a fresh sandbox for each page ──
+
+fn js_reset() {
+    bind keep = st_get("jo_n", 0.0)
+    # object ids keep counting across pages (old keys are never read again); everything else starts over
+    st_set("jo_base", keep)
+    st_set("je_n", 1.0)
+    st_lclear("je_free")
+    st_lclear("jep")
+    st_lclear("jecap")
+    st_lset("jep", 0.0, 0.0 - 1.0)
+    st_lset("jecap", 0.0, 1.0)
+    # the global environment is reused: forget its names
+    bind lk = "jen:0"
+    bind n = st_llen(lk)
+    bind k = 0.0
+    while k < n {
+        st_set("jw:" + jkey(0.0, st_lget(lk, k)), 0.0)
+        bind k = k + 1.0
+    }
+    st_lclear(lk)
+    st_lclear("xk")
+    st_lclear("x1")
+    st_lclear("x2")
+    st_lclear("x3")
+    st_lclear("x4")
+    st_lclear("xs")
+    st_lclear("xn")
+    st_lclear("xl")
+    st_lclear("jf_node")
+    st_lclear("jf_env")
+    st_lclear("jf_this")
+    st_set("jf_n", 0.0)
+    st_lclear("jt_f")
+    st_lclear("jt_at")
+    st_lclear("jt_iv")
+    st_lclear("jt_on")
+    st_lclear("jr_f")
+    st_lclear("jl_all")
+    st_lclear("jcv_nodes")
+    st_set("js_scripts", 0.0)
+    st_set("js_failed", 0.0)
+    st_set("js_blocked", 0.0)
+    st_set("js_log", "")
+    st_set("js_error", "")
+    st_set("js_dirty", 0.0)
+    st_set("js_nav", "")
+    st_set("jkeys", 0.0)
+    st_set("jmouse", 0.0)
+    # a location question the last page asked goes away with it (answers given stay for the window)
+    st_lclear("geo_ok")
+    st_lclear("geo_err")
+    st_set("geo_due", 0.0)
+    st_set("perm_ask", "")
+    st_set("jd_gen", st_get("jd_gen", 0.0) + 1.0)
+    st_set("jdepth_max", sel(p_is_os(), 24.0, 64.0))
+    st_set("j_now", sel(st_get("dump", "") != "", 0.0, p_now()))
+    st_set("jr_last", 0.0 - 1.0)
+    st_set("jd_win", jo_new("win", 0.0))
+    st_set("jd_doc", jo_new("doc", 0.0))
+    st_set("jd_con", jo_new("con", 0.0))
+    st_set("jd_math", jo_new("math", 0.0))
+    st_set("jd_json", jo_new("json", 0.0))
+    st_set("jd_loc", jo_new("loc", 0.0))
+    st_set("jd_nav", jo_new("nav", 0.0))
+    st_set("jd_perf", jo_new("perf", 0.0))
+    st_set("jd_ls", jo_new("stor", 0.0))
+    st_set("jd_ss", jo_new("stor", 0.0))
+    return 0.0
+}
+
+# names a page's script reaches without declaring them
+fn jd_global(name) {
+    st_set("jd_found", 1.0)
+    if name == "window" || name == "self" || name == "globalThis" || name == "top" || name == "parent" || name == "frames" { return jv_obj(st_get("jd_win", 0.0)) }
+    if name == "document" { return jv_obj(st_get("jd_doc", 0.0)) }
+    if name == "console" { return jv_obj(st_get("jd_con", 0.0)) }
+    if name == "Math" { return jv_obj(st_get("jd_math", 0.0)) }
+    if name == "JSON" { return jv_obj(st_get("jd_json", 0.0)) }
+    if name == "location" { return jv_obj(st_get("jd_loc", 0.0)) }
+    if name == "navigator" { return jv_obj(st_get("jd_nav", 0.0)) }
+    if name == "performance" { return jv_obj(st_get("jd_perf", 0.0)) }
+    if name == "localStorage" { return jv_obj(st_get("jd_ls", 0.0)) }
+    if name == "sessionStorage" { return jv_obj(st_get("jd_ss", 0.0)) }
+    if name == "NaN" { return jv_nan() }
+    if name == "Infinity" { return jv_num(J_BIG()) }
+    if str_find(" setTimeout setInterval clearTimeout clearInterval requestAnimationFrame cancelAnimationFrame queueMicrotask alert confirm prompt parseInt parseFloat isNaN isFinite String Number Boolean Array Object Date Error TypeError RangeError SyntaxError ReferenceError encodeURIComponent decodeURIComponent encodeURI decodeURI addEventListener removeEventListener getComputedStyle scrollTo scrollBy focus blur matchMedia Image Symbol Promise Map Set RegExp WeakMap WeakSet IntersectionObserver ResizeObserver MutationObserver ", " " + name + " ") >= 0.0 { return jv_native(name, JV_U()) }
+    if str_find(JD_BLOCKED(), " " + name + " ") >= 0.0 { return jv_native("blocked." + name, JV_U()) }
+    # a window.onload-style property set earlier
+    st_set("jd_found", 0.0)
+    return JV_U()
+}
+
+fn jd_blocked(name) {
+    st_set("js_blocked", st_get("js_blocked", 0.0) + 1.0)
+    return j_throw("SecurityError", name + " is not available: Horizon runs page scripts in a private sandbox")
+}
+
+# ── elements ──
+
+fn jd_el(node) {
+    if node < 0.0 { return JV_NULL() }
+    bind key = "jel:" + num_str(st_get("jd_gen", 0.0)) + ":" + num_str(node)
+    if st_has(key) { return jv_obj(st_get(key, 0.0)) }
+    bind id = jo_new("el", node)
+    st_set(key, id)
+    return jv_obj(id)
+}
+
+fn jd_node_of(v) {
+    if jt(v) != 5.0 { return 0.0 - 1.0 }
+    bind kind = jo_kind(jp(v))
+    if kind == "el" { return jo_host(jp(v)) }
+    if kind == "doc" { return jd_find_tag(0.0, "html") }
+    return 0.0 - 1.0
+}
+
+fn jd_find_tag(from, tag) {
+    bind n = n_count()
+    bind k = from
+    while k < n {
+        if n_tag(k) == tag && jd_attached(k) { return k }
+        bind k = k + 1.0
+    }
+    return 0.0 - 1.0
+}
+
+fn jd_body() {
+    bind b = jd_find_tag(0.0, "body")
+    if b < 0.0 { return 0.0 }
+    return b
+}
+
+# is the node still in the page (not removed, not made and never added)?
+fn jd_attached(node) {
+    bind n = node
+    bind steps = 0.0
+    while n > 0.0 && steps < 400.0 {
+        bind n = n_par(n)
+        bind steps = steps + 1.0
+    }
+    return n == 0.0
+}
+
+fn js_by_id(id) {
+    if id == "" { return 0.0 - 1.0 }
+    bind n = n_count()
+    bind k = 0.0
+    while k < n {
+        if n_tag(k) != "#text" && n_attrs(k) != "" {
+            if h_attr(k, "id") == id && jd_attached(k) { return k }
+        }
+        bind k = k + 1.0
+    }
+    return 0.0 - 1.0
+}
+
+# ── attributes (rewriting the attribute string the parser keeps) ──
+
+# the attribute string as [name, value, name, value ...] (names lowercased, values raw)
+fn jd_attr_list(attrs) {
+    bind out = []
+    bind n = str_len(attrs)
+    bind i = 0.0
+    bind name = ""
+    bind val = ""
+    bind ch = ""
+    bind q = ""
+    while i < n {
+        bind ch = str_slice(attrs, i, 1.0)
+        if ch == " " || ch == "/" {
+            bind i = i + 1.0
+        } else {
+            bind name = ""
+            while i < n && str_slice(attrs, i, 1.0) != " " && str_slice(attrs, i, 1.0) != "=" {
+                bind name = name + str_slice(attrs, i, 1.0)
+                bind i = i + 1.0
+            }
+            bind val = ""
+            bind has_val = false
+            if i < n && str_slice(attrs, i, 1.0) == "=" {
+                bind has_val = true
+                bind i = i + 1.0
+                bind q = str_slice(attrs, i, 1.0)
+                if q == "\"" || q == "'" {
+                    bind i = i + 1.0
+                    while i < n && str_slice(attrs, i, 1.0) != q {
+                        bind val = val + str_slice(attrs, i, 1.0)
+                        bind i = i + 1.0
+                    }
+                    bind i = i + 1.0
+                } else {
+                    while i < n && str_slice(attrs, i, 1.0) != " " {
+                        bind val = val + str_slice(attrs, i, 1.0)
+                        bind i = i + 1.0
+                    }
+                }
+            }
+            if name != "" {
+                bind out = list_push(out, str_lower(name))
+                bind out = list_push(out, val)
+            }
+        }
+    }
+    return out
+}
+
+fn jd_attr_join(l) {
+    bind out = ""
+    bind k = 0.0
+    while k + 1.0 < len(l) {
+        bind out = out + sel(out == "", "", " ") + list_get(l, k) + "=\"" + str_replace(list_get(l, k + 1.0), "\"", "&quot;") + "\""
+        bind k = k + 2.0
+    }
+    return out
+}
+
+fn jd_set_attr(node, name, value) {
+    bind l = jd_attr_list(n_attrs(node))
+    bind nm = str_lower(name)
+    bind k = 0.0
+    bind found = false
+    while k + 1.0 < len(l) {
+        if list_get(l, k) == nm {
+            bind l = list_set(l, k + 1.0, value)
+            bind found = true
+        }
+        bind k = k + 2.0
+    }
+    if !found {
+        bind l = list_push(l, nm)
+        bind l = list_push(l, value)
+    }
+    st_lset("n_attr", node, jd_attr_join(l))
+    jd_dirty()
+    return 0.0
+}
+
+fn jd_remove_attr(node, name) {
+    bind l = jd_attr_list(n_attrs(node))
+    bind out = []
+    bind nm = str_lower(name)
+    bind k = 0.0
+    while k + 1.0 < len(l) {
+        if list_get(l, k) != nm {
+            bind out = list_push(out, list_get(l, k))
+            bind out = list_push(out, list_get(l, k + 1.0))
+        }
+        bind k = k + 2.0
+    }
+    st_lset("n_attr", node, jd_attr_join(out))
+    jd_dirty()
+    return 0.0
+}
+
+fn jd_has_attr(node, name) {
+    bind l = jd_attr_list(n_attrs(node))
+    return list_find_str(l, str_lower(name)) >= 0.0
+}
+
+# style="" as a property: "background-color" <-> backgroundColor
+fn jd_kebab(name) {
+    bind out = ""
+    bind k = 0.0
+    bind ch = ""
+    while k < str_len(name) {
+        bind ch = str_slice(name, k, 1.0)
+        if str_find("ABCDEFGHIJKLMNOPQRSTUVWXYZ", ch) >= 0.0 { bind out = out + "-" + str_lower(ch) } else { bind out = out + ch }
+        bind k = k + 1.0
+    }
+    if name == "cssFloat" { return "float" }
+    return out
+}
+
+fn jd_style_get(node, prop) {
+    bind decls = str_split(h_attr(node, "style"), ";")
+    bind k = 0.0
+    bind d = ""
+    bind c = 0.0
+    bind want = jd_kebab(prop)
+    while k < len(decls) {
+        bind d = list_get(decls, k)
+        bind c = str_find(d, ":")
+        if c > 0.0 && str_lower(str_trim(str_slice(d, 0.0, c))) == want { return str_trim(str_slice(d, c + 1.0, str_len(d))) }
+        bind k = k + 1.0
+    }
+    return ""
+}
+
+fn jd_style_set(node, prop, value) {
+    bind decls = str_split(h_attr(node, "style"), ";")
+    bind want = jd_kebab(prop)
+    bind out = ""
+    bind k = 0.0
+    bind d = ""
+    bind c = 0.0
+    while k < len(decls) {
+        bind d = str_trim(list_get(decls, k))
+        bind c = str_find(d, ":")
+        if d != "" && !(c > 0.0 && str_lower(str_trim(str_slice(d, 0.0, c))) == want) { bind out = out + d + "; " }
+        bind k = k + 1.0
+    }
+    if value != "" { bind out = out + want + ": " + str_replace(value, "\"", "'") }
+    jd_set_attr(node, "style", str_trim(out))
+    return 0.0
+}
+
+fn jd_classes(node) {
+    bind parts = str_split(str_trim(h_attr(node, "class")), " ")
+    bind out = []
+    bind k = 0.0
+    while k < len(parts) {
+        if list_get(parts, k) != "" { bind out = list_push(out, list_get(parts, k)) }
+        bind k = k + 1.0
+    }
+    return out
+}
+
+fn jd_set_classes(node, l) {
+    bind s = ""
+    bind k = 0.0
+    while k < len(l) {
+        bind s = s + sel(s == "", "", " ") + list_get(l, k)
+        bind k = k + 1.0
+    }
+    jd_set_attr(node, "class", s)
+    return 0.0
+}
+
+# ── the tree ──
+
+fn jd_children(node, elements_only) {
+    bind out = []
+    bind c = n_first(node)
+    while c >= 0.0 {
+        if !elements_only || n_tag(c) != "#text" { bind out = list_push(out, c) }
+        bind c = n_next(c)
+    }
+    return out
+}
+
+# take `c` out of its parent's child list
+fn jd_unlink(c) {
+    bind p = n_par(c)
+    if p < 0.0 { return 0.0 }
+    bind prev = 0.0 - 1.0
+    bind x = n_first(p)
+    while x >= 0.0 && x != c {
+        bind prev = x
+        bind x = n_next(x)
+    }
+    if x == c {
+        if prev < 0.0 { st_lset("n_first", p, n_next(c)) } else { st_lset("n_next", prev, n_next(c)) }
+        if st_lget("n_last", p) == c { st_lset("n_last", p, prev) }
+    }
+    st_lset("n_next", c, 0.0 - 1.0)
+    st_lset("n_par", c, 0.0 - 2.0)
+    jd_dirty()
+    return 0.0
+}
+
+# put `c` under `p`, before `before` (or last)
+fn jd_link(p, c, before) {
+    if c == p || c <= 0.0 { return 0.0 }
+    # already where it is asked to go (prepend of the first child, insertBefore itself)
+    if before == c { return 0.0 }
+    if before >= 0.0 && n_par(c) == p && n_next(c) == before { return 0.0 }
+    jd_unlink(c)
+    st_lset("n_par", c, p)
+    if before < 0.0 || n_par(before) != p {
+        bind l = st_lget("n_last", p)
+        if l < 0.0 { st_lset("n_first", p, c) } else { st_lset("n_next", l, c) }
+        st_lset("n_last", p, c)
+    } else {
+        bind prev = 0.0 - 1.0
+        bind x = n_first(p)
+        while x >= 0.0 && x != before {
+            bind prev = x
+            bind x = n_next(x)
+        }
+        st_lset("n_next", c, before)
+        if prev < 0.0 { st_lset("n_first", p, c) } else { st_lset("n_next", prev, c) }
+    }
+    jd_dirty()
+    return 0.0
+}
+
+fn jd_clear_children(node) {
+    bind c = n_first(node)
+    bind nx = 0.0
+    while c >= 0.0 {
+        bind nx = n_next(c)
+        st_lset("n_par", c, 0.0 - 2.0)
+        st_lset("n_next", c, 0.0 - 1.0)
+        bind c = nx
+    }
+    st_lset("n_first", node, 0.0 - 1.0)
+    st_lset("n_last", node, 0.0 - 1.0)
+    jd_dirty()
+    return 0.0
+}
+
+fn jd_set_text(node, text) {
+    if n_tag(node) == "#text" {
+        st_lset("n_txt", node, text)
+        jd_dirty()
+        return 0.0
+    }
+    if n_tag(node) == "textarea" {
+        f_set_value(node, text)
+        return 0.0
+    }
+    jd_clear_children(node)
+    if text != "" { h_add(node, "#text", text, "") }
+    jd_dirty()
+    return 0.0
+}
+
+fn jd_set_html(node, html) {
+    jd_clear_children(node)
+    bind keep = st_llen("h_script")
+    h_parse_into(node, html)
+    # scripts that arrive through innerHTML do not run (as in every browser)
+    while st_llen("h_script") > keep {
+        st_ldel("h_script", st_llen("h_script") - 1.0)
+        st_ldel("h_script_node", st_llen("h_script_node") - 1.0)
+    }
+    jd_dirty()
+    return 0.0
+}
+
+fn jd_esc(s) { return str_replace(str_replace(str_replace(s, "&", "&amp;"), "<", "&lt;"), ">", "&gt;") }
+
+fn jd_serialize(node) {
+    bind out = ""
+    bind c = n_first(node)
+    bind t = ""
+    while c >= 0.0 {
+        bind t = n_tag(c)
+        if t == "#text" {
+            bind out = out + jd_esc(n_txt(c))
+        } else {
+            bind out = out + "<" + t + sel(n_attrs(c) == "", "", " " + n_attrs(c)) + ">"
+            if !h_is_void(t) { bind out = out + jd_serialize(c) + "</" + t + ">" }
+        }
+        bind c = n_next(c)
+    }
+    return out
+}
+
+# ── selectors: compounds (tag.class#id[attr]) joined by descendant / child combinators, comma lists ──
+
+fn jd_match_compound(node, comp) {
+    if n_tag(node) == "#text" || node <= 0.0 { return false }
+    bind c = comp
+    # [attr] and [attr=value] parts
+    while str_find(c, "[") >= 0.0 {
+        bind a = str_find(c, "[")
+        bind b = str_find(c, "]")
+        if b < a { return false }
+        bind inner = str_slice(c, a + 1.0, b - a - 1.0)
+        bind c = str_slice(c, 0.0, a) + str_slice(c, b + 1.0, str_len(c))
+        bind eq = str_find(inner, "=")
+        if eq < 0.0 {
+            if !jd_has_attr(node, str_trim(inner)) { return false }
+        } else {
+            bind an = str_trim(str_replace(str_replace(str_replace(str_replace(str_slice(inner, 0.0, eq), "~", ""), "^", ""), "$", ""), "*", ""))
+            bind av = str_trim(str_replace(str_replace(str_slice(inner, eq + 1.0, str_len(inner)), "\"", ""), "'", ""))
+            if h_attr(node, an) != av { return false }
+        }
+    }
+    # pseudo-classes are not tracked: :hover and friends match nothing, the rest are ignored
+    bind colon = str_find(c, ":")
+    if colon >= 0.0 {
+        bind pseudo = str_slice(c, colon, str_len(c))
+        if str_find(pseudo, "hover") >= 0.0 || str_find(pseudo, "focus") >= 0.0 || str_find(pseudo, "active") >= 0.0 { return false }
+        if str_find(pseudo, "checked") >= 0.0 && !f_checked(node) { return false }
+        bind c = str_slice(c, 0.0, colon)
+    }
+    if c == "" { return true }
+    return c_match(str_lower(c), n_tag(node), str_lower(h_attr(node, "class")), str_lower(h_attr(node, "id")))
+}
+
+fn jd_match_one(node, sel_text) {
+    bind parts0 = str_split(str_trim(str_replace(str_replace(str_replace(sel_text, ">", " "), "+", " "), "~", " ")), " ")
+    bind parts = []
+    bind k = 0.0
+    while k < len(parts0) {
+        if list_get(parts0, k) != "" { bind parts = list_push(parts, list_get(parts0, k)) }
+        bind k = k + 1.0
+    }
+    if len(parts) == 0.0 { return false }
+    if !jd_match_compound(node, list_get(parts, len(parts) - 1.0)) { return false }
+    bind i = len(parts) - 2.0
+    bind a = n_par(node)
+    while i >= 0.0 {
+        while a > 0.0 && !jd_match_compound(a, list_get(parts, i)) { bind a = n_par(a) }
+        if a <= 0.0 { return false }
+        bind a = n_par(a)
+        bind i = i - 1.0
+    }
+    return true
+}
+
+fn jd_matches(node, sel_text) {
+    bind alts = str_split(sel_text, ",")
+    bind k = 0.0
+    while k < len(alts) {
+        if jd_match_one(node, list_get(alts, k)) { return true }
+        bind k = k + 1.0
+    }
+    return false
+}
+
+# elements under `root` (in document order) that match; `limit` 1 = querySelector
+fn jd_query(root, sel_text, limit) {
+    bind out = []
+    bind n = n_count()
+    bind k = root + 1.0
+    while k < n && (limit < 0.5 || len(out) < limit) {
+        if n_tag(k) != "#text" && jd_is_under(k, root) && jd_matches(k, sel_text) { bind out = list_push(out, k) }
+        bind k = k + 1.0
+    }
+    return out
+}
+
+fn jd_is_under(node, root) {
+    bind a = n_par(node)
+    bind steps = 0.0
+    while a >= 0.0 && steps < 400.0 {
+        if a == root { return true }
+        bind a = n_par(a)
+        bind steps = steps + 1.0
+    }
+    return false
+}
+
+fn jd_el_list(nodes) {
+    bind vals = []
+    bind k = 0.0
+    while k < len(nodes) {
+        bind vals = list_push(vals, jd_el(list_get(nodes, k)))
+        bind k = k + 1.0
+    }
+    return jarr_from(vals)
+}
+
+# ── events ──
+
+fn jd_target_key(v) {
+    if jt(v) != 5.0 { return "" }
+    bind kind = jo_kind(jp(v))
+    if kind == "el" { return "n" + num_str(jo_host(jp(v))) }
+    if kind == "doc" { return "doc" }
+    if kind == "win" { return "win" }
+    return ""
+}
+
+fn jd_listen(tkey, type, f) {
+    if tkey == "" || jt(f) < 5.5 { return 0.0 }
+    st_lpush("jl:" + tkey + ":" + type, f)
+    if str_find(" keydown keyup keypress ", " " + type + " ") >= 0.0 { st_set("jkeys", 1.0) }
+    if str_find(" mousemove mousedown mouseup pointermove pointerdown pointerup touchstart touchend touchmove ", " " + type + " ") >= 0.0 { st_set("jmouse", 1.0) }
+    return 0.0
+}
+
+fn jd_unlisten(tkey, type, f) {
+    bind lk = "jl:" + tkey + ":" + type
+    bind k = 0.0
+    while k < st_llen(lk) {
+        if j_strict_eq(st_lget(lk, k), f) { st_lset(lk, k, JV_U()) }
+        bind k = k + 1.0
+    }
+    return 0.0
+}
+
+fn jd_event(type, node) {
+    bind id = jo_new("ev", 0.0)
+    jo_put(id, "type", jv_str(type))
+    jo_put(id, "target", jd_el(node))
+    jo_put(id, "srcElement", jd_el(node))
+    jo_put(id, "bubbles", jv_bool(true))
+    jo_put(id, "defaultPrevented", jv_bool(false))
+    jo_put(id, "timeStamp", jv_num(floor(st_get("j_now", 0.0) * 1000.0)))
+    return id
+}
+
+fn jd_ev_flag(ev, f) { return st_get("jef:" + num_str(ev) + ":" + f, 0.0) > 0.5 }
+
+# an inline on<type>="code" attribute, made into a function once (or 0 when it does not parse)
+fn jd_inline_handler(node, type) {
+    bind key = "jia:" + num_str(st_get("jd_gen", 0.0)) + ":" + num_str(node) + ":" + type
+    if st_has(key) { return st_get(key, 0.0) }
+    bind code = h_decode(h_attr(node, "on" + type))
+    bind f = 0.0
+    bind body = js_parse(code)
+    if body >= 0.0 {
+        bind fnode = ja_new("func")
+        bind p = ja_new("param")
+        ja_ss(p, "event")
+        ja_s1(fnode, p)
+        ja_s2(fnode, body)
+        bind f = j_closure(fnode, 0.0)
+    } else {
+        jd_log("on" + type + " handler skipped: " + st_get("jp_err", ""))
+    }
+    st_set(key, f)
+    return f
+}
+
+# call the handlers one target has for `type`; false once propagation is stopped
+fn jd_fire_on(tkey, thisv, ev, type, node) {
+    bind lk = "jl:" + tkey + ":" + type
+    bind n = st_llen(lk)
+    bind k = 0.0
+    bind f = 0.0
+    # a page sets itself up in its DOMContentLoaded / load handlers: those get a script's time
+    bind budget = sel(type == "DOMContentLoaded" || type == "load", js_budget("page"), js_budget("event"))
+    while k < n {
+        bind f = st_lget(lk, k)
+        if jt(f) > 5.5 {
+            jo_put(ev, "currentTarget", thisv)
+            j_run_call(f, thisv, [jv_obj(ev)], budget)
+            if jd_ev_flag(ev, "now") { return false }
+        }
+        bind k = k + 1.0
+    }
+    # el.onclick = function ...
+    bind hp = st_get("jh:" + num_str(st_get("jd_gen", 0.0)) + ":" + tkey + ":" + type, 0.0)
+    if hp != 0.0 {
+        if jt(hp) > 5.5 {
+            jo_put(ev, "currentTarget", thisv)
+            j_run_call(hp, thisv, [jv_obj(ev)], budget)
+            if j_strict_eq(st_get("j_last", JV_U()), jv_bool(false)) { st_set("jef:" + num_str(ev) + ":prev", 1.0) }
+        }
+    }
+    # <button onclick="...">
+    if node >= 0.0 && n_tag(node) != "#text" {
+        if h_attr(node, "on" + type) != "" {
+            bind ih = jd_inline_handler(node, type)
+            if ih != 0.0 {
+                j_run_call(ih, thisv, [jv_obj(ev)], budget)
+                if j_strict_eq(st_get("j_last", JV_U()), jv_bool(false)) { st_set("jef:" + num_str(ev) + ":prev", 1.0) }
+            }
+        }
+    }
+    return !jd_ev_flag(ev, "stop")
+}
+
+# Fire `type` at `node` and let it bubble to the document and the window.
+# Returns true when a handler called preventDefault (or returned false).
+fn js_dispatch(node, type) {
+    return js_dispatch_ev(node, type, jd_event(type, node))
+}
+
+fn js_dispatch_ev(node, type, ev) {
+    bind n = node
+    bind go = true
+    bind bubbles = type != "focus" && type != "blur" && type != "load"
+    while n > 0.0 && go {
+        if n_tag(n) != "#text" { bind go = jd_fire_on("n" + num_str(n), jd_el(n), ev, type, n) }
+        if !bubbles { bind go = false }
+        bind n = n_par(n)
+    }
+    if go && (bubbles || node < 0.0) { bind go = jd_fire_on("doc", jv_obj(st_get("jd_doc", 0.0)), ev, type, 0.0 - 1.0) }
+    if go && (bubbles || node < 0.0) { jd_fire_on("win", jv_obj(st_get("jd_win", 0.0)), ev, type, 0.0 - 1.0) }
+    return jd_ev_flag(ev, "prev")
+}
+
+# a navigation a script asked for (location.href = ..., form.submit()); true when one happened
+fn js_take_nav() {
+    bind u = st_get("js_nav", "")
+    if u == "" { return false }
+    st_set("js_nav", "")
+    if str_starts_with(u, "\tsubmit:") {
+        f_submit(to_number(str_slice(u, 8.0, str_len(u))), 0.0 - 1.0, true)
+        return true
+    }
+    load(u, true)
+    return true
+}
+
+# ── keys and the pointer, for pages that listen for them (games, canvases) ──
+
+fn jd_key_name(k) {
+    if k == "left" { return "ArrowLeft" }
+    if k == "right" { return "ArrowRight" }
+    if k == "up" { return "ArrowUp" }
+    if k == "down" { return "ArrowDown" }
+    if k == "space" { return " " }
+    if k == "enter" { return "Enter" }
+    if k == "escape" { return "Escape" }
+    if k == "backspace" { return "Backspace" }
+    if k == "tab" { return "Tab" }
+    return k
+}
+
+fn jd_key_code(k) {
+    if k == "left" { return 37.0 }
+    if k == "up" { return 38.0 }
+    if k == "right" { return 39.0 }
+    if k == "down" { return 40.0 }
+    if k == "space" { return 32.0 }
+    if k == "enter" { return 13.0 }
+    if k == "escape" { return 27.0 }
+    if k == "backspace" { return 8.0 }
+    if k == "tab" { return 9.0 }
+    bind up = str_upper(k)
+    return jx_ord(up)
+}
+
+fn jd_key_ev(type, k) {
+    bind ev = jd_event(type, jd_body())
+    jo_put(ev, "key", jv_str(jd_key_name(k)))
+    bind code = "Key" + str_upper(k)
+    if str_len(k) > 1.0 { bind code = jd_key_name(k) }
+    if k == "space" { bind code = "Space" }
+    if jx_is_digit(k) { bind code = "Digit" + k }
+    jo_put(ev, "code", jv_str(code))
+    jo_put(ev, "keyCode", jv_num(jd_key_code(k)))
+    jo_put(ev, "which", jv_num(jd_key_code(k)))
+    jo_put(ev, "repeat", jv_bool(false))
+    jo_put(ev, "shiftKey", jv_bool(key_down("lshift") || key_down("rshift")))
+    return ev
+}
+
+# keydown / keyup for the keys games use; true when the page wants the arrows / space for itself
+fn js_keys() {
+    if st_get("jkeys", 0.0) < 0.5 { return false }
+    bind keys = ["left", "right", "up", "down", "space", "enter", "escape", "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p", "q", "r", "s", "t", "u", "v", "w", "x", "y", "z", "0", "1", "2", "3", "4", "5", "6", "7", "8", "9"]
+    bind k = 0.0
+    bind name = ""
+    bind was = false
+    bind now = false
+    while k < len(keys) {
+        bind name = list_get(keys, k)
+        bind was = st_get("jkd:" + name, 0.0) > 0.5
+        bind now = key_down(name)
+        if now && !was {
+            bind ev = jd_key_ev("keydown", name)
+            js_dispatch_ev(jd_body(), "keydown", ev)
+        }
+        if !now && was {
+            bind ev = jd_key_ev("keyup", name)
+            js_dispatch_ev(jd_body(), "keyup", ev)
+        }
+        st_set("jkd:" + name, sel(now, 1.0, 0.0))
+        bind k = k + 1.0
+    }
+    return true
+}
+
+# pointer events over the page: `px`, `py` in page pixels, `node` the element under it
+fn js_mouse(node, px, py, ix, iy, down, pressed, released) {
+    if st_get("jmouse", 0.0) < 0.5 { return 0.0 }
+    bind moved = px != st_get("jm_x", 0.0 - 1.0) || py != st_get("jm_y", 0.0 - 1.0)
+    st_set("jm_x", px)
+    st_set("jm_y", py)
+    bind tgt = sel(node >= 0.0, node, jd_body())
+    if moved { jd_mouse_ev(tgt, "mousemove", "pointermove", px, py, ix, iy, down) }
+    if pressed { jd_mouse_ev(tgt, "mousedown", "pointerdown", px, py, ix, iy, down) }
+    if released { jd_mouse_ev(tgt, "mouseup", "pointerup", px, py, ix, iy, down) }
+    return 0.0
+}
+
+fn jd_mouse_ev(node, type, ptype, px, py, ix, iy, down) {
+    bind ev = jd_event(type, node)
+    jo_put(ev, "clientX", jv_num(px))
+    jo_put(ev, "clientY", jv_num(py - st_get("scroll", 0.0)))
+    jo_put(ev, "pageX", jv_num(px))
+    jo_put(ev, "pageY", jv_num(py))
+    jo_put(ev, "offsetX", jv_num(px - ix))
+    jo_put(ev, "offsetY", jv_num(py - iy))
+    jo_put(ev, "button", jv_num(0.0))
+    jo_put(ev, "buttons", jv_num(sel(down, 1.0, 0.0)))
+    js_dispatch_ev(node, type, ev)
+    bind ev2 = jd_event(ptype, node)
+    jo_put(ev2, "clientX", jv_num(px))
+    jo_put(ev2, "clientY", jv_num(py - st_get("scroll", 0.0)))
+    jo_put(ev2, "offsetX", jv_num(px - ix))
+    jo_put(ev2, "offsetY", jv_num(py - iy))
+    js_dispatch_ev(node, ptype, ev2)
+    return 0.0
+}
+
+# ── timers and animation frames ──
+
+fn jd_timer_add(f, ms, repeat) {
+    bind id = st_llen("jt_f")
+    bind sec = max(0.0, j_tonum(ms)) / 1000.0
+    if j_isnan(sec) { bind sec = 0.0 }
+    if repeat && sec < 0.004 { bind sec = 0.004 }
+    st_lpush("jt_f", f)
+    st_lpush("jt_at", st_get("j_now", 0.0) + sec)
+    st_lpush("jt_iv", sel(repeat, sec, 0.0))
+    st_lpush("jt_on", 1.0)
+    return id + 1.0
+}
+
+# Run what is due: timers, then one animation frame (at most 60 a second). The page re-lays out
+# afterwards when a script changed it (js_dirty).
+fn js_tick(now) {
+    st_set("j_now", now)
+    jd_geo_resolve()
+    bind n = st_llen("jt_f")
+    bind k = 0.0
+    bind budget = js_budget("tick")
+    bind ran = 0.0
+    while k < n && ran < 50.0 {
+        if st_lget("jt_on", k) > 0.5 && st_lget("jt_at", k) <= now {
+            bind f = st_lget("jt_f", k)
+            if st_lget("jt_iv", k) > 0.0 {
+                bind next = st_lget("jt_at", k) + st_lget("jt_iv", k)
+                if next < now { bind next = now + st_lget("jt_iv", k) }
+                st_lset("jt_at", k, next)
+            } else {
+                st_lset("jt_on", k, 0.0)
+            }
+            if jt(f) == 4.0 { bind f = jd_compile_string(jp(f)) }
+            if jt(f) > 5.5 { j_run_call(f, JV_U(), [], budget) }
+            bind ran = ran + 1.0
+        }
+        bind k = k + 1.0
+    }
+    bind q = st_llen("jr_f")
+    if q > 0.0 && now - st_get("jr_last", 0.0 - 1.0) >= 0.0155 {
+        st_set("jr_last", now)
+        # this frame's callbacks; the ones they ask for go to the next frame
+        bind calls = []
+        bind i = 0.0
+        while i < q {
+            bind calls = list_push(calls, st_lget("jr_f", i))
+            bind i = i + 1.0
+        }
+        st_lclear("jr_f")
+        bind i = 0.0
+        while i < len(calls) {
+            if jt(list_get(calls, i)) > 5.5 { j_run_call(list_get(calls, i), JV_U(), [jv_num(floor(now * 1000.0))], budget) }
+            bind i = i + 1.0
+        }
+    }
+    return 0.0
+}
+
+fn jd_compile_string(code) {
+    bind body = js_parse(code)
+    if body < 0.0 { return JV_U() }
+    bind fnode = ja_new("func")
+    ja_s2(fnode, body)
+    return j_closure(fnode, 0.0)
+}
+
+# ── running a page's scripts ──
+
+fn js_script_ok_type(node) {
+    bind t = str_lower(str_trim(h_attr(node, "type")))
+    return t == "" || t == "text/javascript" || t == "application/javascript" || t == "text/ecmascript" || t == "application/ecmascript" || t == "javascript"
+}
+
+fn js_run_page() {
+    bind n = st_llen("h_script")
+    bind k = 0.0
+    bind src = ""
+    bind node = 0.0
+    bind body = 0.0
+    bind ext = ""
+    bind u = ""
+    # all of a page's scripts together get a few seconds (reading big ones takes time too);
+    # what is left over is skipped, the page keeps its markup
+    bind t_all = p_now()
+    while k < n {
+        bind node = st_lget("h_script_node", k)
+        bind src = st_lget("h_script", k)
+        bind ok = js_script_ok_type(node)
+        if ok {
+            bind ext = h_attr(node, "src")
+            if ext != "" {
+                # first-party scripts only: a script from another site is how pages follow people around
+                bind u = url_resolve(st_get("url", ""), h_decode(ext))
+                if url_host(u) != url_host(st_get("url", "")) || u == "" {
+                    st_set("js_failed", st_get("js_failed", 0.0) + 1.0)
+                    st_set("js_blocked", st_get("js_blocked", 0.0) + 1.0)
+                    bind ok = false
+                } else if str_starts_with(u, "http") {
+                    bind src = p_http_get(u)
+                    if p_http_status() != 200.0 { bind src = "" }
+                } else if str_starts_with(u, "file:") {
+                    bind src = read_file(str_replace(str_slice(u, 5.0, str_len(u)), "///", ""))
+                }
+            }
+        }
+        if ok && str_trim(src) != "" {
+            st_set("js_scripts", st_get("js_scripts", 0.0) + 1.0)
+            if p_now() - t_all > 2.5 {
+                jd_log("script " + num_str(k) + " skipped: the page's scripts used up their time")
+                st_set("js_failed", st_get("js_failed", 0.0) + 1.0)
+            } else if str_len(src) > 200000.0 {
+                jd_log("script " + num_str(k) + " skipped: too large for the sandbox")
+                st_set("js_failed", st_get("js_failed", 0.0) + 1.0)
+            } else {
+                st_set("jd_cur_script", node)
+                bind body = js_parse(src)
+                if body < 0.0 {
+                    jd_log("script " + num_str(k) + " skipped: " + st_get("jp_err", ""))
+                    st_set("js_failed", st_get("js_failed", 0.0) + 1.0)
+                } else if !j_run_program(body, js_budget("page")) {
+                    st_set("js_failed", st_get("js_failed", 0.0) + 1.0)
+                }
+            }
+        }
+        bind k = k + 1.0
+    }
+    if st_get("js_scripts", 0.0) > 0.0 || n_count() > 0.0 {
+        js_dispatch(0.0 - 1.0, "DOMContentLoaded")
+        bind b = jd_body()
+        bind ev = jd_event("load", b)
+        if b > 0.0 && h_attr(b, "onload") != "" { jd_fire_on("n" + num_str(b), jd_el(b), ev, "load", b) }
+        jd_fire_on("win", jv_obj(st_get("jd_win", 0.0)), ev, "load", 0.0 - 1.0)
+    }
+    return 0.0
+}
+
+# ── <canvas> 2-D ──
+# Per canvas node: the drawing ops in "co:<node>", state in "cf:" fill "cs:" stroke "cw:" line
+# width "cz:" font size "cal:" alpha "cta:" text align "ctb:" baseline, the transform in "cm:" and
+# the save() stack in "csv:"; the current path in "cpx:" / "cpy:" / "cpm:" (1 = a move).
+
+fn cv_key(p, node) { return p + num_str(st_get("jd_gen", 0.0)) + ":" + num_str(node) }
+
+fn cv_ctx(node) {
+    bind key = cv_key("jctx:", node)
+    if st_has(key) { return jv_obj(st_get(key, 0.0)) }
+    bind id = jo_new("ctx", node)
+    st_set(key, id)
+    st_lclear(cv_key("co:", node))
+    st_set(cv_key("cf:", node), 0.0)
+    st_set(cv_key("cs:", node), 0.0)
+    st_set(cv_key("cw:", node), 1.0)
+    st_set(cv_key("cz:", node), 10.0)
+    st_set(cv_key("cfn:", node), "10px sans-serif")
+    st_set(cv_key("cal:", node), 1.0)
+    st_set(cv_key("cta:", node), "start")
+    st_set(cv_key("ctb:", node), "alphabetic")
+    st_set(cv_key("cm:", node), [1.0, 0.0, 0.0, 1.0, 0.0, 0.0])
+    st_lclear(cv_key("csv:", node))
+    cv_path_clear(node)
+    st_lpush("jcv_nodes", node)
+    return jv_obj(id)
+}
+
+fn js_canvas_ops(node) { return st_llen(cv_key("co:", node)) }
+
+fn cv_w(node) {
+    bind w = to_number(h_attr(node, "width"))
+    return sel(w > 0.0, w, 300.0)
+}
+fn cv_h(node) {
+    bind h = to_number(h_attr(node, "height"))
+    return sel(h > 0.0, h, 150.0)
+}
+
+fn cv_op(node, op) {
+    bind key = cv_key("co:", node)
+    if st_llen(key) >= 12000.0 {
+        # a canvas that never clears: keep it bounded (the oldest drawing goes)
+        st_lclear(key)
+        jd_log("canvas ops over the limit; cleared")
+    }
+    st_lpush(key, op)
+    return 0.0
+}
+
+fn cv_color_of(v) {
+    if jt(v) == 5.0 && jo_kind(jp(v)) == "grad" { return jo_host(jp(v)) }
+    bind c = c_color(str_lower(j_tostr(v)))
+    if c < 0.0 { return 0.0 - 1.0 }
+    return c
+}
+
+# the transform applied to a point
+fn cv_tx(node, x, y) {
+    bind m = st_get(cv_key("cm:", node), [1.0, 0.0, 0.0, 1.0, 0.0, 0.0])
+    return list_get(m, 0.0) * x + list_get(m, 2.0) * y + list_get(m, 4.0)
+}
+fn cv_ty(node, x, y) {
+    bind m = st_get(cv_key("cm:", node), [1.0, 0.0, 0.0, 1.0, 0.0, 0.0])
+    return list_get(m, 1.0) * x + list_get(m, 3.0) * y + list_get(m, 5.0)
+}
+fn cv_scale(node) {
+    bind m = st_get(cv_key("cm:", node), [1.0, 0.0, 0.0, 1.0, 0.0, 0.0])
+    return sqrt(abs(list_get(m, 0.0) * list_get(m, 3.0) - list_get(m, 1.0) * list_get(m, 2.0)))
+}
+fn cv_rotated(node) {
+    bind m = st_get(cv_key("cm:", node), [1.0, 0.0, 0.0, 1.0, 0.0, 0.0])
+    return list_get(m, 1.0) != 0.0 || list_get(m, 2.0) != 0.0
+}
+
+fn cv_mul(node, a, b, c, d, e, f) {
+    bind m = st_get(cv_key("cm:", node), [1.0, 0.0, 0.0, 1.0, 0.0, 0.0])
+    bind ma = list_get(m, 0.0)
+    bind mb = list_get(m, 1.0)
+    bind mc = list_get(m, 2.0)
+    bind md = list_get(m, 3.0)
+    bind me = list_get(m, 4.0)
+    bind mf = list_get(m, 5.0)
+    st_set(cv_key("cm:", node), [ma * a + mc * b, mb * a + md * b, ma * c + mc * d, mb * c + md * d, ma * e + mc * f + me, mb * e + md * f + mf])
+    return 0.0
+}
+
+fn cv_path_clear(node) {
+    st_lclear(cv_key("cpx:", node))
+    st_lclear(cv_key("cpy:", node))
+    st_lclear(cv_key("cpm:", node))
+    st_set(cv_key("cpc:", node), 0.0 - 1.0)
+    return 0.0
+}
+
+fn cv_path_add(node, x, y, mv) {
+    st_lpush(cv_key("cpx:", node), cv_tx(node, x, y))
+    st_lpush(cv_key("cpy:", node), cv_ty(node, x, y))
+    st_lpush(cv_key("cpm:", node), mv)
+    return 0.0
+}
+
+fn cv_arc(node, cx, cy, r, a0, a1, ccw) {
+    bind full = abs(a1 - a0) >= 6.283
+    bind n0 = st_llen(cv_key("cpx:", node))
+    # a lone full circle fills as a disc (rounder than a polygon)
+    if full && n0 == 0.0 && !cv_rotated(node) { st_set(cv_key("cpc:", node), [cv_tx(node, cx, cy), cv_ty(node, cx, cy), r * cv_scale(node)]) } else { st_set(cv_key("cpc:", node), 0.0 - 1.0) }
+    bind sweep = a1 - a0
+    if full { bind sweep = sel(ccw, 0.0 - 6.2831853, 6.2831853) }
+    else if ccw && sweep > 0.0 { bind sweep = sweep - 6.2831853 * (floor(sweep / 6.2831853) + 1.0) }
+    else if !ccw && sweep < 0.0 { bind sweep = sweep + 6.2831853 * (floor((0.0 - sweep) / 6.2831853) + 1.0) }
+    bind steps = max(6.0, min(64.0, floor(abs(sweep) * max(r, 2.0) * cv_scale(node) / 4.0)))
+    bind i = 0.0
+    bind a = 0.0
+    while i <= steps {
+        bind a = a0 + sweep * i / steps
+        cv_path_add(node, cx + cos(a) * r, cy + sin(a) * r, sel(i == 0.0 && n0 == 0.0, 1.0, 0.0))
+        bind i = i + 1.0
+    }
+    if full { st_set(cv_key("cpfull:", node), 1.0) }
+    return 0.0
+}
+
+# the current path's subpaths as lists of [x, y, x, y ...]
+fn cv_subpaths(node) {
+    bind out = []
+    bind cur = []
+    bind n = st_llen(cv_key("cpx:", node))
+    bind k = 0.0
+    while k < n {
+        if st_lget(cv_key("cpm:", node), k) > 0.5 && len(cur) > 0.0 {
+            bind out = list_push(out, cur)
+            bind cur = []
+        }
+        bind cur = list_push(cur, st_lget(cv_key("cpx:", node), k))
+        bind cur = list_push(cur, st_lget(cv_key("cpy:", node), k))
+        bind k = k + 1.0
+    }
+    if len(cur) > 0.0 { bind out = list_push(out, cur) }
+    return out
+}
+
+fn cv_fill_path(node) {
+    bind col = st_get(cv_key("cf:", node), 0.0)
+    if col < 0.0 { return 0.0 }
+    bind al = st_get(cv_key("cal:", node), 1.0)
+    bind circ = st_get(cv_key("cpc:", node), 0.0 - 1.0)
+    if circ != 0.0 - 1.0 {
+        cv_op(node, ["disc", list_get(circ, 0.0), list_get(circ, 1.0), list_get(circ, 2.0), col, al])
+        return 0.0
+    }
+    bind subs = cv_subpaths(node)
+    bind k = 0.0
+    while k < len(subs) {
+        if len(list_get(subs, k)) >= 6.0 { cv_op(node, ["poly", list_get(subs, k), col, al]) }
+        bind k = k + 1.0
+    }
+    return 0.0
+}
+
+fn cv_stroke_path(node) {
+    bind col = st_get(cv_key("cs:", node), 0.0)
+    if col < 0.0 { return 0.0 }
+    bind al = st_get(cv_key("cal:", node), 1.0)
+    bind lw = st_get(cv_key("cw:", node), 1.0) * cv_scale(node)
+    bind subs = cv_subpaths(node)
+    bind k = 0.0
+    while k < len(subs) {
+        if len(list_get(subs, k)) >= 4.0 { cv_op(node, ["lines", list_get(subs, k), col, al, lw]) }
+        bind k = k + 1.0
+    }
+    return 0.0
+}
+
+fn cv_rect_op(node, kind, x, y, w, h) {
+    bind col = st_get(cv_key(sel(kind == "fill", "cf:", "cs:"), node), 0.0)
+    bind al = st_get(cv_key("cal:", node), 1.0)
+    if kind == "clear" {
+        bind col = 0.0 - 2.0
+        bind al = 1.0
+    }
+    if col == 0.0 - 1.0 { return 0.0 }
+    if cv_rotated(node) {
+        bind pts = [cv_tx(node, x, y), cv_ty(node, x, y), cv_tx(node, x + w, y), cv_ty(node, x + w, y), cv_tx(node, x + w, y + h), cv_ty(node, x + w, y + h), cv_tx(node, x, y + h), cv_ty(node, x, y + h)]
+        if kind == "stroke" { cv_op(node, ["lines", list_push(list_push(pts, list_get(pts, 0.0)), list_get(pts, 1.0)), col, al, st_get(cv_key("cw:", node), 1.0)]) } else { cv_op(node, ["poly", pts, col, al]) }
+        return 0.0
+    }
+    bind x0 = cv_tx(node, x, y)
+    bind y0 = cv_ty(node, x, y)
+    bind x1 = cv_tx(node, x + w, y + h)
+    bind y1 = cv_ty(node, x + w, y + h)
+    bind rx = min(x0, x1)
+    bind ry = min(y0, y1)
+    bind rw = abs(x1 - x0)
+    bind rh = abs(y1 - y0)
+    # covering the whole canvas opaquely makes everything before it invisible: drop it
+    if kind != "stroke" && al >= 1.0 && rx <= 0.0 && ry <= 0.0 && rx + rw >= cv_w(node) && ry + rh >= cv_h(node) { st_lclear(cv_key("co:", node)) }
+    if kind == "clear" && rx <= 0.0 && ry <= 0.0 && rx + rw >= cv_w(node) && ry + rh >= cv_h(node) { return 0.0 }
+    cv_op(node, [sel(kind == "stroke", "srect", "rect"), rx, ry, rw, rh, col, al, st_get(cv_key("cw:", node), 1.0)])
+    return 0.0
+}
+
+fn cv_font_size(f) {
+    bind parts = str_split(f, " ")
+    bind k = 0.0
+    bind p = ""
+    while k < len(parts) {
+        bind p = list_get(parts, k)
+        if str_ends_with(p, "px") { return max(4.0, to_number(str_slice(p, 0.0, str_len(p) - 2.0))) }
+        if str_ends_with(p, "pt") { return max(4.0, to_number(str_slice(p, 0.0, str_len(p) - 2.0)) * 1.333) }
+        if str_ends_with(p, "em") { return max(4.0, to_number(str_slice(p, 0.0, str_len(p) - 2.0)) * 16.0) }
+        bind k = k + 1.0
+    }
+    return 10.0
+}
+
+fn cv_save_state(node) {
+    return [st_get(cv_key("cf:", node), 0.0), st_get(cv_key("cs:", node), 0.0), st_get(cv_key("cw:", node), 1.0), st_get(cv_key("cz:", node), 10.0), st_get(cv_key("cal:", node), 1.0), st_get(cv_key("cta:", node), "start"), st_get(cv_key("cm:", node), [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]), st_get(cv_key("ctb:", node), "alphabetic"), st_get(cv_key("cfn:", node), "10px sans-serif")]
+}
+
+fn cv_restore_state(node, s) {
+    st_set(cv_key("cf:", node), list_get(s, 0.0))
+    st_set(cv_key("cs:", node), list_get(s, 1.0))
+    st_set(cv_key("cw:", node), list_get(s, 2.0))
+    st_set(cv_key("cz:", node), list_get(s, 3.0))
+    st_set(cv_key("cal:", node), list_get(s, 4.0))
+    st_set(cv_key("cta:", node), list_get(s, 5.0))
+    st_set(cv_key("cm:", node), list_get(s, 6.0))
+    st_set(cv_key("ctb:", node), list_get(s, 7.0))
+    st_set(cv_key("cfn:", node), list_get(s, 8.0))
+    return 0.0
+}
+
+fn jd_ctx_call(node, m, args) {
+    bind a0 = j_tonum(jarg(args, 0.0))
+    bind a1 = j_tonum(jarg(args, 1.0))
+    bind a2 = j_tonum(jarg(args, 2.0))
+    bind a3 = j_tonum(jarg(args, 3.0))
+    if m == "fillRect" { cv_rect_op(node, "fill", a0, a1, a2, a3) }
+    else if m == "strokeRect" { cv_rect_op(node, "stroke", a0, a1, a2, a3) }
+    else if m == "clearRect" { cv_rect_op(node, "clear", a0, a1, a2, a3) }
+    else if m == "beginPath" { cv_path_clear(node) }
+    else if m == "moveTo" { cv_path_add(node, a0, a1, 1.0) }
+    else if m == "lineTo" {
+        st_set(cv_key("cpc:", node), 0.0 - 1.0)
+        cv_path_add(node, a0, a1, sel(st_llen(cv_key("cpx:", node)) == 0.0, 1.0, 0.0))
+    }
+    else if m == "closePath" {
+        bind n = st_llen(cv_key("cpx:", node))
+        bind k = n - 1.0
+        while k > 0.0 && st_lget(cv_key("cpm:", node), k) < 0.5 { bind k = k - 1.0 }
+        if n > 0.0 {
+            st_lpush(cv_key("cpx:", node), st_lget(cv_key("cpx:", node), max(0.0, k)))
+            st_lpush(cv_key("cpy:", node), st_lget(cv_key("cpy:", node), max(0.0, k)))
+            st_lpush(cv_key("cpm:", node), 0.0)
+        }
+    }
+    else if m == "rect" {
+        st_set(cv_key("cpc:", node), 0.0 - 1.0)
+        cv_path_add(node, a0, a1, 1.0)
+        cv_path_add(node, a0 + a2, a1, 0.0)
+        cv_path_add(node, a0 + a2, a1 + a3, 0.0)
+        cv_path_add(node, a0, a1 + a3, 0.0)
+        cv_path_add(node, a0, a1, 0.0)
+    }
+    else if m == "arc" { cv_arc(node, a0, a1, a2, a3, j_tonum(jarg(args, 4.0)), j_truthy(jarg(args, 5.0))) }
+    else if m == "ellipse" { cv_arc(node, a0, a1, max(a2, a3), j_tonum(jarg(args, 5.0)), j_tonum(jarg(args, 6.0)), j_truthy(jarg(args, 7.0))) }
+    else if m == "quadraticCurveTo" || m == "bezierCurveTo" || m == "arcTo" {
+        # straight to the end point (curves approximated)
+        bind ex = sel(m == "bezierCurveTo", j_tonum(jarg(args, 4.0)), a2)
+        bind ey = sel(m == "bezierCurveTo", j_tonum(jarg(args, 5.0)), a3)
+        if m == "arcTo" {
+            bind ex = a0
+            bind ey = a1
+        }
+        cv_path_add(node, ex, ey, 0.0)
+    }
+    else if m == "fill" { cv_fill_path(node) }
+    else if m == "stroke" { cv_stroke_path(node) }
+    else if m == "fillText" || m == "strokeText" {
+        bind col = st_get(cv_key(sel(m == "fillText", "cf:", "cs:"), node), 0.0)
+        if col >= 0.0 { cv_op(node, ["text", cv_tx(node, a1, a2), cv_ty(node, a1, a2), st_get(cv_key("cz:", node), 10.0) * cv_scale(node), col, j_tostr(jarg(args, 0.0)), st_get(cv_key("cta:", node), "start"), st_get(cv_key("ctb:", node), "alphabetic")]) }
+    }
+    else if m == "measureText" {
+        bind o = jobj_plain()
+        jo_put(jp(o), "width", jv_num(font_width(ui_font(), st_get(cv_key("cz:", node), 10.0), j_tostr(jarg(args, 0.0)))))
+        return o
+    }
+    else if m == "save" { st_lpush(cv_key("csv:", node), cv_save_state(node)) }
+    else if m == "restore" {
+        bind n = st_llen(cv_key("csv:", node))
+        if n > 0.0 {
+            cv_restore_state(node, st_lget(cv_key("csv:", node), n - 1.0))
+            st_ldel(cv_key("csv:", node), n - 1.0)
+        }
+    }
+    else if m == "translate" { cv_mul(node, 1.0, 0.0, 0.0, 1.0, a0, a1) }
+    else if m == "scale" { cv_mul(node, a0, 0.0, 0.0, a1, 0.0, 0.0) }
+    else if m == "rotate" { cv_mul(node, cos(a0), sin(a0), 0.0 - sin(a0), cos(a0), 0.0, 0.0) }
+    else if m == "transform" { cv_mul(node, a0, a1, a2, a3, j_tonum(jarg(args, 4.0)), j_tonum(jarg(args, 5.0))) }
+    else if m == "setTransform" { st_set(cv_key("cm:", node), [a0, a1, a2, a3, j_tonum(jarg(args, 4.0)), j_tonum(jarg(args, 5.0))]) }
+    else if m == "resetTransform" { st_set(cv_key("cm:", node), [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]) }
+    else if m == "createLinearGradient" || m == "createRadialGradient" || m == "createPattern" { return jv_obj(jo_new("grad", 0.0 - 1.0)) }
+    else if m == "drawImage" || m == "setLineDash" || m == "clip" || m == "putImageData" { return JV_U() }
+    else if m == "getImageData" || m == "createImageData" {
+        bind o = jobj_plain()
+        jo_put(jp(o), "width", jv_num(a2))
+        jo_put(jp(o), "height", jv_num(a3))
+        jo_put(jp(o), "data", jv_obj(jarr_new()))
+        return o
+    }
+    else if m == "isPointInPath" { return jv_bool(false) }
+    else { return j_throw("TypeError", "ctx." + m + " is not supported") }
+    return JV_U()
+}
+
+fn jd_ctx_get(node, key) {
+    if key == "canvas" { return jd_el(node) }
+    if key == "fillStyle" || key == "strokeStyle" {
+        bind c = st_get(cv_key(sel(key == "fillStyle", "cf:", "cs:"), node), 0.0)
+        return jv_str("#" + jd_hex2(c_r(c)) + jd_hex2(c_g(c)) + jd_hex2(c_b(c)))
+    }
+    if key == "lineWidth" { return jv_num(st_get(cv_key("cw:", node), 1.0)) }
+    if key == "globalAlpha" { return jv_num(st_get(cv_key("cal:", node), 1.0)) }
+    if key == "font" { return jv_str(st_get(cv_key("cfn:", node), "10px sans-serif")) }
+    if key == "textAlign" { return jv_str(st_get(cv_key("cta:", node), "start")) }
+    if key == "textBaseline" { return jv_str(st_get(cv_key("ctb:", node), "alphabetic")) }
+    return jv_native("ctx." + key, jv_obj(st_get(cv_key("jctx:", node), 0.0)))
+}
+
+fn jd_ctx_set(node, key, val) {
+    if key == "fillStyle" { st_set(cv_key("cf:", node), cv_color_of(val)) }
+    else if key == "strokeStyle" { st_set(cv_key("cs:", node), cv_color_of(val)) }
+    else if key == "lineWidth" { st_set(cv_key("cw:", node), max(0.0, j_tonum(val))) }
+    else if key == "globalAlpha" { st_set(cv_key("cal:", node), max(0.0, min(1.0, j_tonum(val)))) }
+    else if key == "font" {
+        st_set(cv_key("cfn:", node), j_tostr(val))
+        st_set(cv_key("cz:", node), cv_font_size(j_tostr(val)))
+    }
+    else if key == "textAlign" { st_set(cv_key("cta:", node), j_tostr(val)) }
+    else if key == "textBaseline" { st_set(cv_key("ctb:", node), j_tostr(val)) }
+    return 0.0
+}
+
+fn jd_hex2(n) {
+    bind h = "0123456789abcdef"
+    bind v = max(0.0, min(255.0, floor(n)))
+    return str_slice(h, floor(v / 16.0), 1.0) + str_slice(h, v % 16.0, 1.0)
+}
+
+# paint a canvas's ops at (x, y) on the screen, clipped to its box
+fn js_draw_canvas(node, x, y, w, h) {
+    bind key = cv_key("co:", node)
+    bind n = st_llen(key)
+    px_clip(x, y, w, h)
+    bind k = 0.0
+    bind op = 0.0
+    bind kind = ""
+    bind f = ui_font()
+    bind col = 0.0
+    while k < n {
+        bind op = st_lget(key, k)
+        bind kind = list_get(op, 0.0)
+        if kind == "rect" || kind == "srect" {
+            bind col = list_get(op, 5.0)
+            if col == 0.0 - 2.0 { bind col = st_get("page_bg", C_VIEW()) }
+            if kind == "rect" {
+                px_rect(x + list_get(op, 1.0), y + list_get(op, 2.0), list_get(op, 3.0), list_get(op, 4.0), col, list_get(op, 6.0))
+            } else {
+                px_outline(x + list_get(op, 1.0), y + list_get(op, 2.0), list_get(op, 3.0), list_get(op, 4.0), col, list_get(op, 6.0))
+                if list_get(op, 7.0) >= 2.0 { px_outline(x + list_get(op, 1.0) + 1.0, y + list_get(op, 2.0) + 1.0, list_get(op, 3.0) - 2.0, list_get(op, 4.0) - 2.0, col, list_get(op, 6.0)) }
+            }
+        } else if kind == "disc" {
+            px_disc(x + list_get(op, 1.0), y + list_get(op, 2.0), list_get(op, 3.0), list_get(op, 4.0), list_get(op, 5.0))
+        } else if kind == "poly" {
+            cv_draw_poly(list_get(op, 1.0), x, y, list_get(op, 2.0))
+        } else if kind == "lines" {
+            cv_draw_lines(list_get(op, 1.0), x, y, list_get(op, 2.0), list_get(op, 3.0), list_get(op, 4.0))
+        } else if kind == "text" {
+            bind t = list_get(op, 5.0)
+            bind size = list_get(op, 3.0)
+            bind tx = x + list_get(op, 1.0)
+            bind al = list_get(op, 6.0)
+            if al == "center" { bind tx = tx - font_width(f, size, t) / 2.0 }
+            if al == "right" || al == "end" { bind tx = tx - font_width(f, size, t) }
+            bind bl = list_get(op, 7.0)
+            bind ty = y + list_get(op, 2.0) - size * 0.95
+            if bl == "top" || bl == "hanging" { bind ty = y + list_get(op, 2.0) - size * 0.2 }
+            if bl == "middle" { bind ty = y + list_get(op, 2.0) - size * 0.6 }
+            if bl == "bottom" || bl == "ideographic" { bind ty = y + list_get(op, 2.0) - size * 1.15 }
+            px_text(f, tx, ty, size, list_get(op, 4.0), t)
+        }
+        bind k = k + 1.0
+    }
+    px_unclip()
+    return 0.0
+}
+
+# a filled polygon as a triangle fan (exact for convex shapes, which is what pages draw most)
+fn cv_draw_poly(pts, ox, oy, col) {
+    bind n = len(pts) / 2.0
+    bind k = 1.0
+    bind x0 = ox + list_get(pts, 0.0)
+    bind y0 = oy + list_get(pts, 1.0)
+    while k + 1.0 < n {
+        g_tri(x0, y0, ox + list_get(pts, k * 2.0), oy + list_get(pts, k * 2.0 + 1.0), ox + list_get(pts, k * 2.0 + 2.0), oy + list_get(pts, k * 2.0 + 3.0), col)
+        bind k = k + 1.0
+    }
+    return 0.0
+}
+
+fn cv_draw_lines(pts, ox, oy, col, al, lw) {
+    bind n = len(pts) / 2.0
+    bind k = 0.0
+    bind x0 = 0.0
+    bind y0 = 0.0
+    bind x1 = 0.0
+    bind y1 = 0.0
+    bind d = 0.0
+    bind nx = 0.0
+    bind ny = 0.0
+    bind o = 0.0
+    while k + 1.0 < n {
+        bind x0 = ox + list_get(pts, k * 2.0)
+        bind y0 = oy + list_get(pts, k * 2.0 + 1.0)
+        bind x1 = ox + list_get(pts, k * 2.0 + 2.0)
+        bind y1 = oy + list_get(pts, k * 2.0 + 3.0)
+        px_line(x0, y0, x1, y1, col, al)
+        if lw >= 1.5 {
+            # thicker lines: parallel strokes across the width
+            bind d = max(0.001, sqrt((x1 - x0) * (x1 - x0) + (y1 - y0) * (y1 - y0)))
+            bind nx = (y0 - y1) / d
+            bind ny = (x1 - x0) / d
+            bind o = 0.0 - (lw - 1.0) / 2.0
+            while o <= (lw - 1.0) / 2.0 {
+                if o != 0.0 { px_line(x0 + nx * o, y0 + ny * o, x1 + nx * o, y1 + ny * o, col, al) }
+                bind o = o + 1.0
+            }
+        }
+        bind k = k + 1.0
+    }
+    return 0.0
+}
+
+# ── host objects: reading and writing properties ──
+
+fn jarg(args, i) {
+    if i < len(args) { return list_get(args, i) }
+    return JV_U()
+}
+
+fn jd_host_tostr(id, kind) {
+    if kind == "el" { return "[object HTML" + str_upper(n_tag(jo_host(id))) + "Element]" }
+    if kind == "win" { return "[object Window]" }
+    if kind == "doc" { return "[object HTMLDocument]" }
+    if kind == "loc" { return st_get("url", "") }
+    if kind == "date" { return jd_date_str(jo_host(id)) }
+    if kind == "regexp" { return "/" + j_tostr(jo_get(id, "source")) + "/" + j_tostr(jo_get(id, "flags")) }
+    if kind == "cls" { return h_attr(jo_host(id), "class") }
+    return "[object Object]"
+}
+
+fn jd_instanceof(a, b) {
+    if jt(a) != 5.0 { return false }
+    bind kind = jo_kind(jp(a))
+    if jt(b) == 7.0 {
+        bind nm = jp(b)
+        if nm == "Array" { return kind == "arr" }
+        if nm == "Date" { return kind == "date" }
+        if nm == "RegExp" { return kind == "regexp" }
+        if nm == "Map" || nm == "WeakMap" { return kind == "map" }
+        if nm == "Set" || nm == "WeakSet" { return kind == "set" }
+        if nm == "Object" { return true }
+        if nm == "Error" || nm == "TypeError" || nm == "RangeError" { return kind == "obj" && jo_has(jp(a), "message") }
+        return false
+    }
+    if jt(b) == 6.0 && kind == "obj" && st_get("jfp:" + num_str(jp(b)), 0.0) > 0.5 {
+        bind pr = jo_get(jp(a), "__proto__")
+        return jt(pr) == 5.0 && jp(pr) == st_get("jfpo:" + num_str(jp(b)), 0.0)
+    }
+    return false
+}
+
+# the items of a host collection (none are live collections here: lists come back as arrays)
+fn jd_host_items(id, kind, keys) {
+    bind out = []
+    if kind == "cls" {
+        bind l = jd_classes(jo_host(id))
+        bind k = 0.0
+        while k < len(l) {
+            bind out = list_push(out, sel(keys, jv_str(num_str(k)), jv_str(list_get(l, k))))
+            bind k = k + 1.0
+        }
+        return out
+    }
+    if kind == "ev" || kind == "stor" {
+        bind ks = jo_keys(id)
+        bind k = 0.0
+        while k < len(ks) {
+            bind out = list_push(out, sel(keys, jv_str(list_get(ks, k)), jo_get(id, list_get(ks, k))))
+            bind k = k + 1.0
+        }
+        return out
+    }
+    return out
+}
+
+fn jd_win_w() {
+    if st_get("dump", "") != "" { return 800.0 }
+    return st_get("layout_w", 800.0)
+}
+fn jd_win_h() {
+    if st_get("dump", "") != "" { return 600.0 }
+    return page_h(get_height())
+}
+
+# where an element sits on the page (the box around its display items)
+fn jd_rect(node) {
+    bind n = st_get("d_count", 0.0)
+    bind k = 0.0
+    bind x0 = 100000.0
+    bind y0 = 100000.0
+    bind x1 = 0.0 - 100000.0
+    bind y1 = 0.0 - 100000.0
+    bind dn = 0.0
+    while k < n {
+        bind dn = st_lget("d_n", k)
+        if dn == node || (dn >= 0.0 && jd_is_under(dn, node)) {
+            bind x0 = min(x0, st_lget("d_x", k))
+            bind y0 = min(y0, st_lget("d_y", k))
+            bind x1 = max(x1, st_lget("d_x", k) + st_lget("d_w", k))
+            bind y1 = max(y1, st_lget("d_y", k) + st_lget("d_h", k))
+        }
+        bind k = k + 1.0
+    }
+    if x1 < x0 { return [0.0, 0.0, 0.0, 0.0] }
+    return [x0, y0, x1 - x0, y1 - y0]
+}
+
+fn jd_host_get(id, kind, key, v) {
+    if jo_has(id, key) { return jo_get(id, key) }
+    bind gen = num_str(st_get("jd_gen", 0.0))
+    if kind == "el" { return jd_el_get(jo_host(id), key, v) }
+    if kind == "ctx" { return jd_ctx_get(jo_host(id), key) }
+    if kind == "style" {
+        if key == "cssText" { return jv_str(h_attr(jo_host(id), "style")) }
+        if key == "setProperty" || key == "getPropertyValue" || key == "removeProperty" { return jv_native("style." + key, v) }
+        return jv_str(jd_style_get(jo_host(id), key))
+    }
+    if kind == "cls" {
+        if key == "length" { return jv_num(len(jd_classes(jo_host(id)))) }
+        if key == "value" { return jv_str(h_attr(jo_host(id), "class")) }
+        return jv_native("cls." + key, v)
+    }
+    if kind == "win" {
+        if key == "innerWidth" || key == "outerWidth" { return jv_num(jd_win_w()) }
+        if key == "innerHeight" || key == "outerHeight" { return jv_num(jd_win_h()) }
+        if key == "devicePixelRatio" { return jv_num(1.0) }
+        if key == "scrollX" || key == "pageXOffset" { return jv_num(0.0) }
+        if key == "scrollY" || key == "pageYOffset" { return jv_num(st_get("scroll", 0.0)) }
+        if key == "isSecureContext" { return jv_bool(url_scheme(st_get("url", "")) == "https") }
+        if key == "screen" {
+            bind o = jobj_plain()
+            jo_put(jp(o), "width", jv_num(jd_win_w()))
+            jo_put(jp(o), "height", jv_num(jd_win_h()))
+            return o
+        }
+        bind e = jenv_find(0.0, key)
+        if e >= 0.0 { return st_get("jv:" + jkey(0.0, key), 0.0) }
+        bind hp = st_get("jh:" + gen + ":win:" + str_slice(key, 2.0, str_len(key)), 0.0)
+        if str_starts_with(key, "on") && hp != 0.0 { return hp }
+        bind g = jd_global(key)
+        if st_get("jd_found", 0.0) > 0.5 { return g }
+        return JV_U()
+    }
+    if kind == "doc" {
+        if key == "body" { return jd_el(jd_body()) }
+        if key == "documentElement" { return jd_el(jd_find_tag(0.0, "html")) }
+        if key == "head" { return jd_el(jd_find_tag(0.0, "head")) }
+        if key == "title" { return jv_str(st_get("title", "")) }
+        if key == "cookie" { return jv_str("") }
+        if key == "readyState" { return jv_str("complete") }
+        if key == "URL" || key == "documentURI" { return jv_str(st_get("url", "")) }
+        if key == "referrer" { return jv_str("") }
+        if key == "domain" { return jv_str(url_host(st_get("url", ""))) }
+        if key == "location" { return jv_obj(st_get("jd_loc", 0.0)) }
+        if key == "defaultView" { return jv_obj(st_get("jd_win", 0.0)) }
+        if key == "visibilityState" { return jv_str("visible") }
+        if key == "hidden" { return jv_bool(false) }
+        if key == "currentScript" { return jd_el(st_get("jd_cur_script", 0.0 - 1.0)) }
+        if key == "activeElement" {
+            bind ff = st_get("ffocus", 0.0 - 1.0)
+            return jd_el(sel(ff >= 0.0, ff, jd_body()))
+        }
+        if key == "forms" { return jd_el_list(jd_query(0.0, "form", 0.0)) }
+        if key == "images" { return jd_el_list(jd_query(0.0, "img", 0.0)) }
+        if key == "links" { return jd_el_list(jd_query(0.0, "a", 0.0)) }
+        return jv_native("doc." + key, v)
+    }
+    if kind == "con" { return jv_native("con." + key, v) }
+    if kind == "math" {
+        if key == "PI" { return jv_num(3.141592653589793) }
+        if key == "E" { return jv_num(2.718281828459045) }
+        if key == "LN2" { return jv_num(0.6931471805599453) }
+        if key == "LN10" { return jv_num(2.302585092994046) }
+        if key == "SQRT2" { return jv_num(1.4142135623730951) }
+        if key == "SQRT1_2" { return jv_num(0.7071067811865476) }
+        if key == "LOG2E" { return jv_num(1.4426950408889634) }
+        if key == "LOG10E" { return jv_num(0.4342944819032518) }
+        return jv_native("math." + key, v)
+    }
+    if kind == "json" { return jv_native("json." + key, v) }
+    if kind == "perf" { return jv_native("perf." + key, v) }
+    if kind == "loc" {
+        bind u = st_get("url", "")
+        if key == "href" { return jv_str(u) }
+        if key == "protocol" { return jv_str(url_scheme(u) + ":") }
+        if key == "host" || key == "hostname" { return jv_str(url_host(u)) }
+        if key == "origin" { return jv_str(url_scheme(u) + "://" + url_host(u)) }
+        if key == "port" { return jv_str("") }
+        if key == "hash" { return jv_str("") }
+        if key == "pathname" || key == "search" {
+            bind p = url_path(u)
+            bind qi = str_find(p, "?")
+            if key == "pathname" { return jv_str(sel(qi >= 0.0, str_slice(p, 0.0, max(0.0, qi)), p)) }
+            return jv_str(sel(qi >= 0.0, str_slice(p, max(0.0, qi), str_len(p)), ""))
+        }
+        return jv_native("loc." + key, v)
+    }
+    if kind == "nav" {
+        if key == "userAgent" { return jv_str("Mozilla/5.0 (compatible; Horizon/1.0; Ling)") }
+        if key == "language" { return jv_str("en") }
+        if key == "languages" { return jarr_from([jv_str("en")]) }
+        if key == "platform" { return jv_str(sel(p_is_os(), "LingOS", "Ling")) }
+        if key == "onLine" { return jv_bool(true) }
+        if key == "cookieEnabled" { return jv_bool(false) }
+        if key == "doNotTrack" { return jv_str("1") }
+        if key == "globalPrivacyControl" { return jv_bool(true) }
+        if key == "hardwareConcurrency" { return jv_num(1.0) }
+        if key == "sendBeacon" { return jv_native("blocked.sendBeacon", v) }
+        if key == "geolocation" { return jv_obj(jd_sub_obj(0.0, "geo")) }
+        if key == "clipboard" { return jv_obj(jd_sub_obj(0.0, "clip")) }
+        if key == "vibrate" { return jv_native("Boolean", v) }
+        return JV_U()
+    }
+    if kind == "stor" {
+        if key == "length" { return jv_num(len(jo_keys(id))) }
+        if key == "getItem" || key == "setItem" || key == "removeItem" || key == "clear" || key == "key" { return jv_native("stor." + key, v) }
+        return JV_U()
+    }
+    if kind == "date" { return jv_native("date." + key, v) }
+    if kind == "map" || kind == "set" {
+        if key == "size" { return jv_num(jd_map_size(id)) }
+        return jv_native("map." + key, v)
+    }
+    if kind == "prom" {
+        if key == "then" || key == "catch" || key == "finally" { return jv_native("prom." + key, v) }
+        return JV_U()
+    }
+    if kind == "obs" {
+        if key == "observe" || key == "unobserve" || key == "disconnect" || key == "takeRecords" { return jv_native("obs." + key, v) }
+        return JV_U()
+    }
+    if kind == "regexp" {
+        if key == "test" || key == "exec" || key == "toString" { return jv_native("re." + key, v) }
+        if jo_has(id, key) { return jo_get(id, key) }
+        return JV_U()
+    }
+    if kind == "ev" {
+        if key == "preventDefault" || key == "stopPropagation" || key == "stopImmediatePropagation" || key == "composedPath" { return jv_native("ev." + key, v) }
+        if key == "defaultPrevented" { return jv_bool(jd_ev_flag(id, "prev")) }
+        return JV_U()
+    }
+    if kind == "grad" {
+        if key == "addColorStop" { return jv_native("grad.addColorStop", v) }
+        return JV_U()
+    }
+    if kind == "geo" { return jv_native("geo." + key, v) }
+    if kind == "clip" { return jv_native("clip." + key, v) }
+    return JV_U()
+}
+
+# ── location: never without asking ──
+# getCurrentPosition / watchPosition queue the page's callbacks and ask in the browser's own bar
+# ("<site> wants to know your location"  Allow / Block). Nothing is answered until the person does.
+# The answer is kept per site for this window only (private: forgotten when it closes).
+# Allowing still needs a location source on the platform (p_location); without one the page is
+# told the position is unavailable.
+
+fn jd_geo_call(m, args) {
+    if m == "clearWatch" { return JV_U() }
+    if m != "getCurrentPosition" && m != "watchPosition" { return j_throw("TypeError", "geolocation." + m + " is not a function") }
+    st_lpush("geo_ok", jarg(args, 0.0))
+    st_lpush("geo_err", jarg(args, 1.0))
+    bind host = url_host(st_get("url", ""))
+    if host == "" { bind host = st_get("url", "this page") }
+    bind d = st_get("perm_geo:" + host, "")
+    if d == "" {
+        st_set("perm_ask", host)
+        set_status(host + " wants to know your location: answer in the bar under the toolbar")
+    } else {
+        # already answered for this site in this window: reply on the next tick (callbacks are async)
+        st_set("geo_due", 1.0)
+    }
+    return jv_num(1.0)
+}
+
+# the person's answer from the permission bar
+fn js_geo_answer(allow) {
+    bind host = st_get("perm_ask", "")
+    if host == "" { return 0.0 }
+    st_set("perm_geo:" + host, sel(allow, "allow", "block"))
+    st_set("perm_ask", "")
+    st_set("geo_due", 1.0)
+    set_status(sel(allow, "location allowed for " + host + " (this window only)", "location blocked for " + host))
+    return 0.0
+}
+
+# hand the queued requests their answer (from js_tick)
+fn jd_geo_resolve() {
+    if st_get("geo_due", 0.0) < 0.5 { return 0.0 }
+    st_set("geo_due", 0.0)
+    bind host = url_host(st_get("url", ""))
+    if host == "" { bind host = st_get("url", "this page") }
+    bind allow = st_get("perm_geo:" + host, "") == "allow"
+    bind loc = ""
+    if allow { bind loc = p_location() }
+    bind n = st_llen("geo_ok")
+    bind k = 0.0
+    bind budget = js_budget("event")
+    while k < n {
+        if loc != "" {
+            # "lat,lon[,accuracy]"
+            bind parts = str_split(loc, ",")
+            bind c = jobj_plain()
+            jo_put(jp(c), "latitude", jv_num(to_number(list_get(parts, 0.0))))
+            jo_put(jp(c), "longitude", jv_num(to_number(list_get(parts, 1.0))))
+            jo_put(jp(c), "accuracy", jv_num(sel(len(parts) > 2.0, to_number(list_get(parts, 2.0)), 1000.0)))
+            bind pos = jobj_plain()
+            jo_put(jp(pos), "coords", c)
+            jo_put(jp(pos), "timestamp", jv_num(jd_now_ms()))
+            if jt(st_lget("geo_ok", k)) > 5.5 { j_run_call(st_lget("geo_ok", k), JV_U(), [pos], budget) }
+        } else {
+            bind er = jobj_plain()
+            jo_put(jp(er), "code", jv_num(sel(allow, 2.0, 1.0)))
+            jo_put(jp(er), "PERMISSION_DENIED", jv_num(1.0))
+            jo_put(jp(er), "POSITION_UNAVAILABLE", jv_num(2.0))
+            jo_put(jp(er), "TIMEOUT", jv_num(3.0))
+            jo_put(jp(er), "message", jv_str(sel(allow, "no location source on this device", "the person blocked location for this site")))
+            if jt(st_lget("geo_err", k)) > 5.5 { j_run_call(st_lget("geo_err", k), JV_U(), [er], budget) }
+        }
+        bind k = k + 1.0
+    }
+    st_lclear("geo_ok")
+    st_lclear("geo_err")
+    return 0.0
+}
+
+fn jd_host_set(id, kind, key, val) {
+    bind gen = num_str(st_get("jd_gen", 0.0))
+    if kind == "regexp" {
+        jo_put(id, key, val)
+        return 0.0
+    }
+    if kind == "el" {
+        jd_el_set(jo_host(id), key, val, id)
+        return 0.0
+    }
+    if kind == "ctx" {
+        jd_ctx_set(jo_host(id), key, val)
+        return 0.0
+    }
+    if kind == "style" {
+        if key == "cssText" { jd_set_attr(jo_host(id), "style", j_tostr(val)) } else { jd_style_set(jo_host(id), key, j_tostr(val)) }
+        return 0.0
+    }
+    if kind == "cls" {
+        if key == "value" { jd_set_attr(jo_host(id), "class", j_tostr(val)) }
+        return 0.0
+    }
+    if kind == "win" {
+        if str_starts_with(key, "on") {
+            st_set("jh:" + gen + ":win:" + str_slice(key, 2.0, str_len(key)), val)
+            if key == "onkeydown" || key == "onkeyup" { st_set("jkeys", 1.0) }
+            if key == "onmousemove" || key == "onmousedown" || key == "onmouseup" { st_set("jmouse", 1.0) }
+            return 0.0
+        }
+        if key == "location" {
+            jd_navigate(j_tostr(val))
+            return 0.0
+        }
+        jenv_def(0.0, key, val)
+        return 0.0
+    }
+    if kind == "doc" {
+        if key == "title" {
+            st_set("title", j_tostr(val))
+            return 0.0
+        }
+        if key == "cookie" { return 0.0 }
+        if key == "location" {
+            jd_navigate(j_tostr(val))
+            return 0.0
+        }
+        if str_starts_with(key, "on") {
+            st_set("jh:" + gen + ":doc:" + str_slice(key, 2.0, str_len(key)), val)
+            if key == "onkeydown" || key == "onkeyup" { st_set("jkeys", 1.0) }
+            if key == "onmousemove" || key == "onmousedown" || key == "onmouseup" { st_set("jmouse", 1.0) }
+            return 0.0
+        }
+        jo_put(id, key, val)
+        return 0.0
+    }
+    if kind == "loc" {
+        if key == "href" { jd_navigate(j_tostr(val)) }
+        if key == "hash" { return 0.0 }
+        if key == "search" { jd_navigate(url_strip_fragment(st_get("url", "")) + "?" + j_tostr(val)) }
+        return 0.0
+    }
+    if kind == "stor" {
+        jo_put(id, key, jv_str(j_tostr(val)))
+        return 0.0
+    }
+    jo_put(id, key, val)
+    return 0.0
+}
+
+fn jd_navigate(href) {
+    bind u = url_resolve(st_get("url", ""), href)
+    if u == "" { return 0.0 }
+    st_set("js_nav", u)
+    return 0.0
+}
+
+# ── elements: properties ──
+
+fn jd_num_attr(node, name, d) {
+    bind v = h_attr(node, name)
+    if v == "" { return d }
+    return to_number(v)
+}
+
+fn jd_el_get(node, key, v) {
+    bind tag = n_tag(node)
+    bind gen = num_str(st_get("jd_gen", 0.0))
+    if key == "tagName" || key == "nodeName" { return jv_str(sel(tag == "#text", "#text", str_upper(tag))) }
+    if key == "nodeType" { return jv_num(sel(tag == "#text", 3.0, 1.0)) }
+    if key == "id" { return jv_str(h_attr(node, "id")) }
+    if key == "className" { return jv_str(h_attr(node, "class")) }
+    if key == "classList" { return jv_obj(jd_sub_obj(node, "cls")) }
+    if key == "style" { return jv_obj(jd_sub_obj(node, "style")) }
+    if key == "textContent" || key == "innerText" || key == "nodeValue" || key == "data" {
+        if tag == "#text" { return jv_str(n_txt(node)) }
+        return jv_str(ly_node_text(node))
+    }
+    if key == "innerHTML" { return jv_str(jd_serialize(node)) }
+    if key == "outerHTML" { return jv_str("<" + tag + sel(n_attrs(node) == "", "", " " + n_attrs(node)) + ">" + jd_serialize(node) + "</" + tag + ">") }
+    if key == "value" {
+        if tag == "textarea" {
+            bind fv = st_get("fv:" + num_str(node), UNSET())
+            if fv != UNSET() { return jv_str(fv) }
+            return jv_str(n_txt(node))
+        }
+        return jv_str(f_value(node))
+    }
+    if key == "checked" { return jv_bool(f_checked(node)) }
+    if key == "disabled" || key == "hidden" || key == "required" || key == "readOnly" || key == "multiple" { return jv_bool(h_has_flag(node, str_lower(key))) }
+    if key == "selectedIndex" { return jv_num(f_select_index(node)) }
+    if key == "options" { return jd_el_list(f_options(node)) }
+    if key == "type" { return jv_str(sel(tag == "input", f_type(node), h_attr(node, "type"))) }
+    if key == "name" || key == "placeholder" || key == "title" || key == "alt" || key == "lang" || key == "rel" || key == "target" || key == "method" || key == "action" { return jv_str(h_decode(h_attr(node, str_lower(key)))) }
+    if key == "href" || key == "src" {
+        bind raw = h_decode(h_attr(node, key))
+        if raw == "" { return jv_str("") }
+        return jv_str(url_resolve(st_get("url", ""), raw))
+    }
+    if key == "width" || key == "height" {
+        if tag == "canvas" { return jv_num(sel(key == "width", cv_w(node), cv_h(node))) }
+        return jv_num(jd_num_attr(node, key, 0.0))
+    }
+    if key == "offsetWidth" || key == "clientWidth" || key == "scrollWidth" { return jv_num(list_get(jd_rect(node), 2.0)) }
+    if key == "offsetHeight" || key == "clientHeight" || key == "scrollHeight" { return jv_num(list_get(jd_rect(node), 3.0)) }
+    if key == "offsetLeft" { return jv_num(list_get(jd_rect(node), 0.0)) }
+    if key == "offsetTop" { return jv_num(list_get(jd_rect(node), 1.0)) }
+    if key == "scrollTop" || key == "scrollLeft" { return jv_num(0.0) }
+    if key == "parentNode" || key == "parentElement" {
+        bind p = n_par(node)
+        if p <= 0.0 { return JV_NULL() }
+        return jd_el(p)
+    }
+    if key == "children" { return jd_el_list(jd_children(node, true)) }
+    if key == "childNodes" { return jd_el_list(jd_children(node, false)) }
+    if key == "childElementCount" { return jv_num(len(jd_children(node, true))) }
+    if key == "firstChild" { return jd_el(n_first(node)) }
+    if key == "lastChild" { return jd_el(st_lget("n_last", node)) }
+    if key == "firstElementChild" || key == "lastElementChild" {
+        bind ch = jd_children(node, true)
+        if len(ch) == 0.0 { return JV_NULL() }
+        return jd_el(list_get(ch, sel(key == "firstElementChild", 0.0, len(ch) - 1.0)))
+    }
+    if key == "nextSibling" { return jd_el(n_next(node)) }
+    if key == "nextElementSibling" {
+        bind s = n_next(node)
+        while s >= 0.0 && n_tag(s) == "#text" { bind s = n_next(s) }
+        return jd_el(s)
+    }
+    if key == "previousElementSibling" || key == "previousSibling" {
+        bind p = n_par(node)
+        if p < 0.0 { return JV_NULL() }
+        bind prev = 0.0 - 1.0
+        bind s = n_first(p)
+        while s >= 0.0 && s != node {
+            if key == "previousSibling" || n_tag(s) != "#text" { bind prev = s }
+            bind s = n_next(s)
+        }
+        return jd_el(prev)
+    }
+    if key == "ownerDocument" { return jv_obj(st_get("jd_doc", 0.0)) }
+    if key == "isConnected" { return jv_bool(jd_attached(node)) }
+    if key == "form" { return jd_el(f_form_of(node)) }
+    if key == "elements" { return jd_el_list(jd_query(node, "input, select, textarea, button", 0.0)) }
+    if key == "dataset" {
+        bind o = jobj_plain()
+        bind l = jd_attr_list(n_attrs(node))
+        bind k = 0.0
+        while k + 1.0 < len(l) {
+            if str_starts_with(list_get(l, k), "data-") { jo_put(jp(o), jd_camel(str_slice(list_get(l, k), 5.0, str_len(list_get(l, k)))), jv_str(h_decode(list_get(l, k + 1.0)))) }
+            bind k = k + 2.0
+        }
+        return o
+    }
+    if str_starts_with(key, "on") {
+        bind hp = st_get("jh:" + gen + ":n" + num_str(node) + ":" + str_slice(key, 2.0, str_len(key)), 0.0)
+        if hp != 0.0 { return hp }
+        return JV_NULL()
+    }
+    return jv_native("el." + key, v)
+}
+
+fn jd_camel(s) {
+    bind parts = str_split(s, "-")
+    bind out = list_get(parts, 0.0)
+    bind k = 1.0
+    bind p = ""
+    while k < len(parts) {
+        bind p = list_get(parts, k)
+        if p != "" { bind out = out + str_upper(str_slice(p, 0.0, 1.0)) + str_slice(p, 1.0, str_len(p)) }
+        bind k = k + 1.0
+    }
+    return out
+}
+
+# one style / classList object per element
+fn jd_sub_obj(node, kind) {
+    bind key = "j" + kind + ":" + num_str(st_get("jd_gen", 0.0)) + ":" + num_str(node)
+    if st_has(key) { return st_get(key, 0.0) }
+    bind id = jo_new(kind, node)
+    st_set(key, id)
+    return id
+}
+
+fn jd_el_set(node, key, val, id) {
+    bind tag = n_tag(node)
+    bind gen = num_str(st_get("jd_gen", 0.0))
+    bind s = j_tostr(val)
+    if key == "textContent" || key == "innerText" || key == "nodeValue" || key == "data" {
+        jd_set_text(node, s)
+        return 0.0
+    }
+    if key == "innerHTML" {
+        jd_set_html(node, s)
+        return 0.0
+    }
+    if key == "value" {
+        f_set_value(node, s)
+        if tag == "select" {
+            bind opts = f_options(node)
+            bind k = 0.0
+            while k < len(opts) {
+                if f_select_value(node, k) == s { st_set("fs:" + num_str(node), k) }
+                bind k = k + 1.0
+            }
+        }
+        if st_get("ffocus", 0.0 - 1.0) == node { p_text_set(s) }
+        return 0.0
+    }
+    if key == "checked" {
+        f_set_checked(node, j_truthy(val))
+        return 0.0
+    }
+    if key == "selectedIndex" {
+        st_set("fs:" + num_str(node), j_tonum(val))
+        return 0.0
+    }
+    if key == "disabled" || key == "hidden" || key == "required" || key == "readOnly" {
+        if j_truthy(val) { jd_set_attr(node, str_lower(key), "") } else { jd_remove_attr(node, str_lower(key)) }
+        return 0.0
+    }
+    if key == "className" {
+        jd_set_attr(node, "class", s)
+        return 0.0
+    }
+    if key == "id" || key == "title" || key == "name" || key == "placeholder" || key == "type" || key == "alt" || key == "href" || key == "src" || key == "lang" {
+        jd_set_attr(node, key, s)
+        return 0.0
+    }
+    if key == "width" || key == "height" {
+        jd_set_attr(node, key, num_str(floor(j_tonum(val))))
+        if tag == "canvas" { st_lclear(cv_key("co:", node)) }
+        return 0.0
+    }
+    if str_starts_with(key, "on") {
+        st_set("jh:" + gen + ":n" + num_str(node) + ":" + str_slice(key, 2.0, str_len(key)), val)
+        bind ty = str_slice(key, 2.0, str_len(key))
+        if ty == "keydown" || ty == "keyup" { st_set("jkeys", 1.0) }
+        if ty == "mousemove" || ty == "mousedown" || ty == "mouseup" || ty == "pointermove" || ty == "pointerdown" { st_set("jmouse", 1.0) }
+        return 0.0
+    }
+    if key == "scrollTop" || key == "scrollLeft" { return 0.0 }
+    # anything else is the page's own expando property
+    jo_put(id, key, val)
+    return 0.0
+}
+
+# ── built-in functions ──
+
+fn jd_native(name, bound, thisv, args) {
+    bind dot = str_find(name, ".")
+    bind ns = ""
+    bind m = name
+    if dot >= 0.0 {
+        bind ns = str_slice(name, 0.0, dot)
+        bind m = str_slice(name, dot + 1.0, str_len(name))
+    }
+    if ns == "str" { return jd_str_call(m, j_tostr(bound), args) }
+    if ns == "arr" { return jd_arr_call(m, bound, args) }
+    if ns == "num" { return jd_num_call(m, j_tonum(bound), args) }
+    if ns == "bool" { return jv_str(j_tostr(bound)) }
+    if ns == "math" { return jd_math_call(m, args) }
+    if ns == "el" { return jd_el_call(jo_host(jp(bound)), m, args, bound) }
+    if ns == "doc" { return jd_doc_call(m, args) }
+    if ns == "ctx" { return jd_ctx_call(jo_host(jp(bound)), m, args) }
+    if ns == "con" {
+        bind out = ""
+        bind k = 0.0
+        while k < len(args) {
+            bind out = out + sel(k > 0.0, " ", "") + jd_show(list_get(args, k))
+            bind k = k + 1.0
+        }
+        jd_log(out)
+        return JV_U()
+    }
+    if ns == "blocked" { return jd_blocked(m) }
+    if ns == "geo" { return jd_geo_call(m, args) }
+    if ns == "clip" {
+        # A page may put text on the clipboard while handling a click the person made (a "copy"
+        # button); it may never read the clipboard.
+        if (m == "writeText" || m == "write") && st_get("js_gesture", 0.0) > 0.5 {
+            bind t = j_tostr(jarg(args, 0.0))
+            if m == "write" { bind t = "" }
+            if t != "" { clip_copy(t) }
+            return jd_prom_new(1.0, JV_U())
+        }
+        bind err = jobj_plain()
+        jo_put(jp(err), "name", jv_str("NotAllowedError"))
+        jo_put(jp(err), "message", jv_str(sel(m == "readText" || m == "read", "pages cannot read the clipboard in Horizon", "the clipboard can only be written in answer to a click")))
+        return jd_prom_new(2.0, err)
+    }
+    if ns == "bound" {
+        bind bid = jp(bound)
+        return j_call(jo_get(bid, "f"), jo_get(bid, "this"), args)
+    }
+    if ns == "fn" { return jd_fn_call(m, bound, args) }
+    if ns == "obj" {
+        if m == "hasOwnProperty" { return jv_bool(jt(bound) == 5.0 && jo_has(jp(bound), j_tostr(jarg(args, 0.0)))) }
+        if m == "toString" { return jv_str(j_tostr(bound)) }
+        return bound
+    }
+    if ns == "cls" { return jd_cls_call(jo_host(jp(bound)), m, args) }
+    if ns == "style" {
+        bind node = jo_host(jp(bound))
+        if m == "setProperty" { jd_style_set(node, j_tostr(jarg(args, 0.0)), j_tostr(jarg(args, 1.0))) }
+        if m == "removeProperty" { jd_style_set(node, j_tostr(jarg(args, 0.0)), "") }
+        if m == "getPropertyValue" { return jv_str(jd_style_get(node, j_tostr(jarg(args, 0.0)))) }
+        return JV_U()
+    }
+    if ns == "json" {
+        if m == "stringify" { return jd_json_out(jarg(args, 0.0), 0.0) }
+        if m == "parse" { return jd_json_in(j_tostr(jarg(args, 0.0))) }
+        return JV_U()
+    }
+    if ns == "perf" { return jv_num(floor(p_now() * 1000.0 * 1000.0) / 1000.0) }
+    if ns == "loc" {
+        if m == "assign" || m == "replace" { jd_navigate(j_tostr(jarg(args, 0.0))) }
+        if m == "reload" { jd_navigate(st_get("url", "")) }
+        if m == "toString" { return jv_str(st_get("url", "")) }
+        return JV_U()
+    }
+    if ns == "stor" {
+        bind sid = jp(bound)
+        if m == "getItem" {
+            bind key = j_tostr(jarg(args, 0.0))
+            if jo_has(sid, key) { return jo_get(sid, key) }
+            return JV_NULL()
+        }
+        if m == "setItem" { jo_put(sid, j_tostr(jarg(args, 0.0)), jv_str(j_tostr(jarg(args, 1.0)))) }
+        if m == "removeItem" { jo_del(sid, j_tostr(jarg(args, 0.0))) }
+        if m == "clear" {
+            bind ks = jo_keys(sid)
+            bind k = 0.0
+            while k < len(ks) {
+                jo_del(sid, list_get(ks, k))
+                bind k = k + 1.0
+            }
+        }
+        if m == "key" {
+            bind ks = jo_keys(sid)
+            bind i = j_tonum(jarg(args, 0.0))
+            if i >= 0.0 && i < len(ks) { return jv_str(list_get(ks, i)) }
+            return JV_NULL()
+        }
+        return JV_U()
+    }
+    if ns == "ev" {
+        bind eid = jp(bound)
+        if m == "preventDefault" { st_set("jef:" + num_str(eid) + ":prev", 1.0) }
+        if m == "stopPropagation" { st_set("jef:" + num_str(eid) + ":stop", 1.0) }
+        if m == "stopImmediatePropagation" {
+            st_set("jef:" + num_str(eid) + ":stop", 1.0)
+            st_set("jef:" + num_str(eid) + ":now", 1.0)
+        }
+        if m == "composedPath" { return jarr_from([]) }
+        return JV_U()
+    }
+    if ns == "date" { return jd_date_call(jp(bound), m, args) }
+    if ns == "re" { return jd_re_call(jp(bound), m, args) }
+    if ns == "map" { return jd_map_call(jp(bound), m, args, bound) }
+    if ns == "prom" { return jd_prom_call(jp(bound), m, args) }
+    if ns == "promr" || ns == "promj" {
+        jd_prom_settle(jp(bound), sel(ns == "promr", 1.0, 2.0), jarg(args, 0.0))
+        return JV_U()
+    }
+    if ns == "obs" {
+        # An IntersectionObserver says at once that what it watches is in view (Horizon shows
+        # the whole page, so reveal-on-scroll content appears); the others have nothing to say.
+        bind oid = jp(bound)
+        if m == "observe" && j_tostr(jo_get(oid, "__kind")) == "IntersectionObserver" {
+            bind ent = jobj_plain()
+            jo_put(jp(ent), "isIntersecting", jv_bool(true))
+            jo_put(jp(ent), "intersectionRatio", jv_num(1.0))
+            jo_put(jp(ent), "target", jarg(args, 0.0))
+            j_call(jo_host(oid), JV_U(), [jarr_from([ent]), bound])
+        }
+        if m == "takeRecords" { return jarr_from([]) }
+        return JV_U()
+    }
+    if ns == "grad" {
+        if jo_host(jp(bound)) < 0.0 { st_lset("joh", jp(bound), max(0.0, cv_color_of(jarg(args, 1.0)))) }
+        return JV_U()
+    }
+    if ns == "Object" || ns == "Array" || ns == "Number" || ns == "String" || ns == "Date" || ns == "Promise" || ns == "Symbol" { return jd_static_call(ns, m, args) }
+    return jd_global_call(name, args)
+}
+
+# what console.log prints for a value
+fn jd_show(v) {
+    if jt(v) == 5.0 {
+        bind kind = jo_kind(jp(v))
+        if kind == "arr" || kind == "obj" { return j_tostr(jd_json_out(v, 0.0)) }
+    }
+    return j_tostr(v)
+}
+
+# properties of the built-in constructors (Array.isArray, Object.keys, Date.now, Number.MAX_SAFE_INTEGER ...)
+fn jd_static(name, key) {
+    if name == "Number" {
+        if key == "MAX_SAFE_INTEGER" { return jv_num(9007199254740991.0) }
+        if key == "MIN_SAFE_INTEGER" { return jv_num(0.0 - 9007199254740991.0) }
+        if key == "EPSILON" { return jv_num(0.0000000000000002220446049250313) }
+        if key == "MAX_VALUE" { return jv_num(J_BIG()) }
+        if key == "POSITIVE_INFINITY" { return jv_num(J_BIG()) }
+        if key == "NEGATIVE_INFINITY" { return jv_num(0.0 - J_BIG()) }
+        if key == "NaN" { return jv_nan() }
+    }
+    if name == "Symbol" && key == "iterator" { return jv_str("@@iterator") }
+    return jv_native(name + "." + key, JV_U())
+}
+
+fn jd_static_call(ns, m, args) {
+    bind a = jarg(args, 0.0)
+    if ns == "Object" {
+        if m == "keys" || m == "values" || m == "entries" {
+            if jt(a) != 5.0 { return jarr_from([]) }
+            bind id = jp(a)
+            bind out = []
+            bind k = 0.0
+            if jo_kind(id) == "arr" {
+                while k < jarr_len(id) {
+                    if m == "keys" { bind out = list_push(out, jv_str(num_str(k))) }
+                    if m == "values" { bind out = list_push(out, jarr_get(id, k)) }
+                    if m == "entries" { bind out = list_push(out, jarr_from([jv_str(num_str(k)), jarr_get(id, k)])) }
+                    bind k = k + 1.0
+                }
+                return jarr_from(out)
+            }
+            bind ks = jo_keys(id)
+            while k < len(ks) {
+                if list_get(ks, k) != "__proto__" {
+                    if m == "keys" { bind out = list_push(out, jv_str(list_get(ks, k))) }
+                    if m == "values" { bind out = list_push(out, jo_get(id, list_get(ks, k))) }
+                    if m == "entries" { bind out = list_push(out, jarr_from([jv_str(list_get(ks, k)), jo_get(id, list_get(ks, k))])) }
+                }
+                bind k = k + 1.0
+            }
+            return jarr_from(out)
+        }
+        if m == "assign" {
+            bind i = 1.0
+            while i < len(args) {
+                bind src = list_get(args, i)
+                if jt(src) == 5.0 {
+                    bind ks = jo_keys(jp(src))
+                    bind k = 0.0
+                    while k < len(ks) {
+                        j_set(a, list_get(ks, k), jo_get(jp(src), list_get(ks, k)))
+                        bind k = k + 1.0
+                    }
+                }
+                bind i = i + 1.0
+            }
+            return a
+        }
+        if m == "freeze" || m == "seal" || m == "preventExtensions" { return a }
+        if m == "create" {
+            bind o = jobj_plain()
+            if jt(a) == 5.0 { jo_put(jp(o), "__proto__", a) }
+            return o
+        }
+        if m == "defineProperty" {
+            bind desc = jarg(args, 2.0)
+            if jt(desc) == 5.0 { j_set(a, j_tostr(jarg(args, 1.0)), j_get(desc, "value")) }
+            return a
+        }
+        if m == "getPrototypeOf" { return JV_NULL() }
+        if m == "is" { return jv_bool(j_strict_eq(a, jarg(args, 1.0))) }
+    }
+    if ns == "Array" {
+        if m == "isArray" { return jv_bool(jt(a) == 5.0 && jo_kind(jp(a)) == "arr") }
+        if m == "of" { return jarr_from(args) }
+        if m == "from" {
+            bind items = []
+            if jt(a) == 5.0 && jo_kind(jp(a)) != "arr" && jo_kind(jp(a)) != "obj" {
+                bind items = j_iter_items(a, false)
+            } else if jt(a) == 5.0 && jo_kind(jp(a)) == "obj" {
+                bind n = j_tonum(j_get(a, "length"))
+                bind k = 0.0
+                while k < n && k < 100000.0 {
+                    bind items = list_push(items, j_get(a, num_str(k)))
+                    bind k = k + 1.0
+                }
+            } else if !j_is_nullish(a) {
+                bind items = j_iter_items(a, false)
+            }
+            bind f = jarg(args, 1.0)
+            if jt(f) > 5.5 {
+                bind k = 0.0
+                bind mapped = []
+                while k < len(items) {
+                    bind mapped = list_push(mapped, j_call(f, JV_U(), [list_get(items, k), jv_num(k)]))
+                    if j_bad() { return JV_U() }
+                    bind k = k + 1.0
+                }
+                return jarr_from(mapped)
+            }
+            return jarr_from(items)
+        }
+    }
+    if ns == "Number" {
+        bind n = j_tonum(a)
+        if m == "isInteger" || m == "isSafeInteger" { return jv_bool(jt(a) == 3.0 && !j_isnan(n) && floor(n) == n && abs(n) < J_BIG()) }
+        if m == "isFinite" { return jv_bool(jt(a) == 3.0 && !j_isnan(n) && abs(n) < J_BIG()) }
+        if m == "isNaN" { return jv_bool(jt(a) == 3.0 && j_isnan(n)) }
+        if m == "parseFloat" || m == "parseInt" { return jd_global_call(m, args) }
+    }
+    if ns == "String" && m == "fromCharCode" {
+        bind out = ""
+        bind k = 0.0
+        while k < len(args) {
+            bind out = out + jx_chr(j_tonum(list_get(args, k)))
+            bind k = k + 1.0
+        }
+        return jv_str(out)
+    }
+    if ns == "Date" && m == "now" { return jv_num(jd_now_ms()) }
+    if ns == "Promise" {
+        if m == "resolve" {
+            if jt(jarg(args, 0.0)) == 5.0 && jo_kind(jp(jarg(args, 0.0))) == "prom" { return jarg(args, 0.0) }
+            return jd_prom_new(1.0, jarg(args, 0.0))
+        }
+        if m == "reject" { return jd_prom_new(2.0, jarg(args, 0.0)) }
+        if m == "all" || m == "allSettled" || m == "race" || m == "any" {
+            bind items = j_iter_items(jarg(args, 0.0), false)
+            bind vals = []
+            bind k = 0.0
+            bind it = []
+            while k < len(items) {
+                bind it = list_get(items, k)
+                if jt(it) == 5.0 && jo_kind(jp(it)) == "prom" { bind it = jo_get(jp(it), "__v") }
+                bind vals = list_push(vals, it)
+                bind k = k + 1.0
+            }
+            if m == "race" || m == "any" { return jd_prom_new(1.0, sel(len(vals) > 0.0, list_get(vals, 0.0), JV_U())) }
+            return jd_prom_new(1.0, jarr_from(vals))
+        }
+        return j_throw("TypeError", "Promise." + m + " is not supported")
+    }
+    return j_throw("TypeError", ns + "." + m + " is not supported")
+}
+
+fn jd_now_ms() { return floor(time_now() * 1000.0) }
+
+fn jd_global_call(name, args) {
+    bind a = jarg(args, 0.0)
+    if name == "RegExp" { return jd_re_make(args) }
+    if name == "setTimeout" || name == "setInterval" { return jv_num(jd_timer_add(a, jarg(args, 1.0), name == "setInterval")) }
+    if name == "clearTimeout" || name == "clearInterval" {
+        bind i = j_tonum(a) - 1.0
+        if i >= 0.0 && i < st_llen("jt_on") { st_lset("jt_on", i, 0.0) }
+        return JV_U()
+    }
+    if name == "requestAnimationFrame" {
+        st_lpush("jr_f", a)
+        return jv_num(st_llen("jr_f"))
+    }
+    if name == "cancelAnimationFrame" {
+        bind i = j_tonum(a) - 1.0
+        if i >= 0.0 && i < st_llen("jr_f") { st_lset("jr_f", i, JV_U()) }
+        return JV_U()
+    }
+    if name == "queueMicrotask" { return jv_num(jd_timer_add(a, jv_num(0.0), false)) }
+    if name == "alert" {
+        set_status("the page says: " + j_tostr(a))
+        jd_log("alert: " + j_tostr(a))
+        return JV_U()
+    }
+    if name == "confirm" {
+        set_status("the page asked: " + j_tostr(a) + " (Horizon answered no)")
+        return jv_bool(false)
+    }
+    if name == "prompt" { return JV_NULL() }
+    if name == "parseInt" {
+        bind s = str_trim(j_tostr(a))
+        bind radix = j_tonum(jarg(args, 1.0))
+        if j_isnan(radix) || radix == 0.0 { bind radix = 10.0 }
+        bind neg = str_starts_with(s, "-")
+        if neg || str_starts_with(s, "+") { bind s = str_slice(s, 1.0, str_len(s)) }
+        if (radix == 16.0 || radix == 10.0) && (str_starts_with(s, "0x") || str_starts_with(s, "0X")) {
+            bind s = str_slice(s, 2.0, str_len(s))
+            bind radix = 16.0
+        }
+        bind digits = str_slice("0123456789abcdefghijklmnopqrstuvwxyz", 0.0, radix)
+        bind v = 0.0
+        bind k = 0.0
+        bind d = 0.0
+        bind any = false
+        bind go = true
+        while k < str_len(s) && go {
+            bind d = str_find(digits, str_lower(str_slice(s, k, 1.0)))
+            if d < 0.0 { bind go = false } else {
+                bind v = v * radix + d
+                bind any = true
+            }
+            bind k = k + 1.0
+        }
+        if !any { return jv_nan() }
+        return jv_num(sel(neg, 0.0 - v, v))
+    }
+    if name == "parseFloat" {
+        bind s = str_trim(j_tostr(a))
+        bind k = 0.0
+        bind out = ""
+        bind seen_dot = false
+        bind seen_e = false
+        bind ch = ""
+        bind go = true
+        while k < str_len(s) && go {
+            bind ch = str_slice(s, k, 1.0)
+            if jx_is_digit(ch) { bind out = out + ch }
+            else if ch == "." && !seen_dot && !seen_e {
+                bind out = out + ch
+                bind seen_dot = true
+            }
+            else if (ch == "-" || ch == "+") && (k == 0.0 || str_ends_with(out, "e")) { bind out = out + ch }
+            else if (ch == "e" || ch == "E") && !seen_e && out != "" {
+                bind out = out + "e"
+                bind seen_e = true
+            }
+            else { bind go = false }
+            bind k = k + 1.0
+        }
+        if str_ends_with(out, "e") || str_ends_with(out, "-") { bind out = str_slice(out, 0.0, str_len(out) - 1.0) }
+        if str_starts_with(s, "Infinity") { return jv_num(J_BIG()) }
+        return jv_num(j_num_of_str(out))
+    }
+    if name == "isNaN" { return jv_bool(j_isnan(j_tonum(a))) }
+    if name == "isFinite" {
+        bind n = j_tonum(a)
+        return jv_bool(!j_isnan(n) && abs(n) < J_BIG())
+    }
+    if name == "String" {
+        if len(args) == 0.0 { return jv_str("") }
+        return jv_str(j_tostr(a))
+    }
+    if name == "Number" {
+        if len(args) == 0.0 { return jv_num(0.0) }
+        return jv_num(j_tonum(a))
+    }
+    if name == "Boolean" { return jv_bool(j_truthy(a)) }
+    if name == "Array" { return jd_new("Array", args) }
+    if name == "Object" {
+        if jt(a) == 5.0 { return a }
+        return jobj_plain()
+    }
+    if name == "Date" { return jv_str(jd_date_str(jd_now_ms())) }
+    if name == "Error" || name == "TypeError" || name == "RangeError" || name == "SyntaxError" || name == "ReferenceError" { return jd_new(name, args) }
+    if name == "Symbol" { return jv_str("@@symbol:" + j_tostr(a)) }
+    if name == "encodeURIComponent" || name == "encodeURI" { return jv_str(str_replace(url_encode(j_tostr(a)), "+", "%20")) }
+    if name == "decodeURIComponent" || name == "decodeURI" { return jv_str(jd_url_decode(j_tostr(a))) }
+    if name == "addEventListener" {
+        jd_listen("win", j_tostr(a), jarg(args, 1.0))
+        return JV_U()
+    }
+    if name == "removeEventListener" {
+        jd_unlisten("win", j_tostr(a), jarg(args, 1.0))
+        return JV_U()
+    }
+    if name == "getComputedStyle" { return jv_obj(jd_sub_obj(jd_node_of(a), "style")) }
+    if name == "scrollTo" || name == "scrollBy" {
+        bind y = j_tonum(jarg(args, 1.0))
+        if jt(a) == 5.0 { bind y = j_tonum(j_get(a, "top")) }
+        if !j_isnan(y) { st_set("scroll", max(0.0, sel(name == "scrollBy", st_get("scroll", 0.0) + y, y))) }
+        return JV_U()
+    }
+    if name == "matchMedia" {
+        bind o = jobj_plain()
+        bind q = j_tostr(a)
+        jo_put(jp(o), "matches", jv_bool(str_find(q, "dark") >= 0.0 && c_lum(st_get("page_bg", C_VIEW())) < 128.0))
+        jo_put(jp(o), "media", jv_str(q))
+        jo_put(jp(o), "addEventListener", jv_native("Boolean", JV_U()))
+        jo_put(jp(o), "addListener", jv_native("Boolean", JV_U()))
+        return o
+    }
+    if name == "focus" || name == "blur" { return JV_U() }
+    return j_throw("TypeError", name + " is not supported")
+}
+
+fn jd_url_decode(s) {
+    bind parts = str_split(str_replace(s, "+", " "), "%")
+    bind out = list_get(parts, 0.0)
+    bind k = 1.0
+    bind p = ""
+    while k < len(parts) {
+        bind p = list_get(parts, k)
+        if str_len(p) >= 2.0 && str_find("0123456789abcdefABCDEF", str_slice(p, 0.0, 1.0)) >= 0.0 && str_find("0123456789abcdefABCDEF", str_slice(p, 1.0, 1.0)) >= 0.0 {
+            bind out = out + jx_chr(jx_hexval(str_slice(p, 0.0, 2.0))) + str_slice(p, 2.0, str_len(p))
+        } else {
+            bind out = out + "%" + p
+        }
+        bind k = k + 1.0
+    }
+    return out
+}
+
+# new X(args) for the built-in constructors
+fn jd_new(name, args) {
+    bind a = jarg(args, 0.0)
+    if name == "Array" {
+        if len(args) == 1.0 && jt(a) == 3.0 {
+            bind id = jarr_new()
+            bind k = 0.0
+            while k < j_tonum(a) && k < 100000.0 {
+                jarr_push(id, JV_U())
+                bind k = k + 1.0
+            }
+            return jv_obj(id)
+        }
+        return jarr_from(args)
+    }
+    if name == "Object" { return jobj_plain() }
+    if name == "RegExp" { return jd_re_make(args) }
+    if name == "Promise" {
+        bind p = jd_prom_new(0.0, JV_U())
+        j_call(jarg(args, 0.0), JV_U(), [jv_native("promr.call", p), jv_native("promj.call", p)])
+        if j_bad() { return JV_U() }
+        return p
+    }
+    if name == "IntersectionObserver" || name == "ResizeObserver" || name == "MutationObserver" {
+        bind oid = jo_new("obs", jarg(args, 0.0))
+        jo_put(oid, "__kind", jv_str(name))
+        return jv_obj(oid)
+    }
+    if name == "Map" || name == "Set" || name == "WeakMap" || name == "WeakSet" { return jd_map_make(sel(name == "Map" || name == "WeakMap", "map", "set"), jarg(args, 0.0)) }
+    if name == "Date" {
+        bind ms = jd_now_ms()
+        if len(args) == 1.0 {
+            if jt(a) == 3.0 { bind ms = j_tonum(a) }
+            if jt(a) == 5.0 && jo_kind(jp(a)) == "date" { bind ms = jo_host(jp(a)) }
+        } else if len(args) >= 2.0 {
+            bind ms = jd_ms_from_civil(j_tonum(a), j_tonum(jarg(args, 1.0)), sel(len(args) > 2.0, j_tonum(jarg(args, 2.0)), 1.0), j_tonum(jarg(args, 3.0)), j_tonum(jarg(args, 4.0)), j_tonum(jarg(args, 5.0)))
+        }
+        return jv_obj(jo_new("date", ms))
+    }
+    if name == "Error" || name == "TypeError" || name == "RangeError" || name == "SyntaxError" || name == "ReferenceError" {
+        bind o = jobj_plain()
+        jo_put(jp(o), "name", jv_str(name))
+        jo_put(jp(o), "message", jv_str(sel(j_is_u(a), "", j_tostr(a))))
+        return o
+    }
+    if name == "Image" {
+        bind node = h_add(0.0 - 2.0, "img", "", "")
+        return jd_el(node)
+    }
+    if name == "Boolean" || name == "Number" || name == "String" { return jd_global_call(name, args) }
+    return j_throw("TypeError", name + " is not supported")
+}
+
+# ── promises ──
+# Enough for the usual `play().catch(...)`, `fetch`-less then chains and new Promise(executor):
+# a "prom" object with __st (0 pending, 1 fulfilled, 2 rejected), __v, and the callbacks that
+# wait for it (__cb: [onok, onfail, the promise then() gave back] ...). Callbacks run at once
+# when the promise settles (no microtask queue).
+
+fn jd_prom_new(state, v) {
+    bind id = jo_new("prom", 0.0)
+    jo_put(id, "__st", jv_num(state))
+    jo_put(id, "__v", v)
+    st_set("jpc:" + num_str(id), [])
+    return jv_obj(id)
+}
+
+fn jd_prom_state(id) { return j_tonum(jo_get(id, "__st")) }
+
+# run one reaction: the result settles `child`
+fn jd_prom_react(st, v, onok, onfail, child) {
+    bind f = sel(st == 1.0, onok, onfail)
+    if jt(f) < 5.5 {
+        # nothing to call: the value (or the rejection) passes through
+        jd_prom_settle(jp(child), st, v)
+        return 0.0
+    }
+    bind r = j_call(f, JV_U(), [v])
+    if j_bad() {
+        # a throw in a handler rejects the child (the error is not left pending)
+        bind err = st_get("jrv", JV_U())
+        st_set("jc", 0.0)
+        jd_prom_settle(jp(child), 2.0, err)
+        return 0.0
+    }
+    if jt(r) == 5.0 && jo_kind(jp(r)) == "prom" && jd_prom_state(jp(r)) > 0.5 {
+        jd_prom_settle(jp(child), jd_prom_state(jp(r)), jo_get(jp(r), "__v"))
+    } else {
+        jd_prom_settle(jp(child), 1.0, r)
+    }
+    return 0.0
+}
+
+fn jd_prom_settle(id, st, v) {
+    if jd_prom_state(id) > 0.5 { return 0.0 }
+    jo_put(id, "__st", jv_num(st))
+    jo_put(id, "__v", v)
+    bind cbs = st_get("jpc:" + num_str(id), [])
+    st_set("jpc:" + num_str(id), [])
+    bind k = 0.0
+    while k < len(cbs) {
+        bind c = list_get(cbs, k)
+        jd_prom_react(st, v, list_get(c, 0.0), list_get(c, 1.0), list_get(c, 2.0))
+        bind k = k + 1.0
+    }
+    return 0.0
+}
+
+fn jd_prom_call(id, m, args) {
+    bind a = jarg(args, 0.0)
+    bind b = jarg(args, 1.0)
+    bind onok = JV_U()
+    bind onfail = JV_U()
+    if m == "then" {
+        bind onok = a
+        bind onfail = b
+    }
+    if m == "catch" { bind onfail = a }
+    if m == "finally" {
+        if jt(a) > 5.5 { j_call(a, JV_U(), []) }
+        return jv_obj(id)
+    }
+    bind child = jd_prom_new(0.0, JV_U())
+    bind st = jd_prom_state(id)
+    if st > 0.5 {
+        jd_prom_react(st, jo_get(id, "__v"), onok, onfail, child)
+    } else {
+        st_set("jpc:" + num_str(id), list_push(st_get("jpc:" + num_str(id), []), [onok, onfail, child]))
+    }
+    return child
+}
+
+# ── Map / Set ──
+# kind "map" / "set"; the payload is [keys array, values array] (insertion order, a deleted
+# entry's key slot holds the tombstone) and jm:<id>:<key> gives an entry's place.
+
+fn JM_GONE() { return [9.0, 0.0] }
+
+fn jd_map_key(v) {
+    bind t = jt(v)
+    if t == 4.0 { return "s" + jp(v) }
+    if t == 3.0 { return "n" + num_str(jp(v)) }
+    if t == 7.0 { return "f" + jp(v) }
+    return num_str(t) + ":" + num_str(jp(v))
+}
+
+fn jd_map_make(kind, init) {
+    bind ka = jarr_new()
+    bind va = jarr_new()
+    bind id = jo_new(kind, [ka, va])
+    st_set("jmn:" + num_str(id), 0.0)
+    if !j_is_nullish(init) {
+        bind items = j_iter_items(init, false)
+        bind k = 0.0
+        bind it = []
+        while k < len(items) {
+            bind it = list_get(items, k)
+            if kind == "map" {
+                jd_map_put(id, j_get(it, "0"), j_get(it, "1"))
+            } else {
+                jd_map_put(id, it, it)
+            }
+            bind k = k + 1.0
+        }
+    }
+    return jv_obj(id)
+}
+
+fn jd_map_find(id, key) { return st_get("jm:" + num_str(id) + ":" + jd_map_key(key), 0.0 - 1.0) }
+
+fn jd_map_put(id, key, val) {
+    bind arrs = jo_host(id)
+    bind at = jd_map_find(id, key)
+    if at >= 0.0 {
+        jarr_set(list_get(arrs, 1.0), at, val)
+        return 0.0
+    }
+    bind n = jarr_len(list_get(arrs, 0.0))
+    jarr_push(list_get(arrs, 0.0), key)
+    jarr_push(list_get(arrs, 1.0), val)
+    st_set("jm:" + num_str(id) + ":" + jd_map_key(key), n)
+    st_set("jmn:" + num_str(id), st_get("jmn:" + num_str(id), 0.0) + 1.0)
+    return 0.0
+}
+
+fn jd_map_size(id) { return st_get("jmn:" + num_str(id), 0.0) }
+
+# the live entries: [[key, value] ...]
+fn jd_map_entries(id) {
+    bind arrs = jo_host(id)
+    bind ka = list_get(arrs, 0.0)
+    bind va = list_get(arrs, 1.0)
+    bind out = []
+    bind k = 0.0
+    bind kv = []
+    while k < jarr_len(ka) {
+        bind kv = jarr_get(ka, k)
+        if jt(kv) != 9.0 { bind out = list_push(out, [kv, jarr_get(va, k)]) }
+        bind k = k + 1.0
+    }
+    return out
+}
+
+fn jd_map_call(id, m, args, self) {
+    bind a = jarg(args, 0.0)
+    bind isset = jo_kind(id) == "set"
+    bind arrs = jo_host(id)
+    if m == "get" {
+        bind at = jd_map_find(id, a)
+        if at < 0.0 { return JV_U() }
+        return jarr_get(list_get(arrs, 1.0), at)
+    }
+    if m == "has" { return jv_bool(jd_map_find(id, a) >= 0.0) }
+    if m == "set" || m == "add" {
+        jd_map_put(id, a, sel(isset, a, jarg(args, 1.0)))
+        return self
+    }
+    if m == "delete" {
+        bind at = jd_map_find(id, a)
+        if at < 0.0 { return jv_bool(false) }
+        jarr_set(list_get(arrs, 0.0), at, JM_GONE())
+        jarr_set(list_get(arrs, 1.0), at, JV_U())
+        st_del("jm:" + num_str(id) + ":" + jd_map_key(a))
+        st_set("jmn:" + num_str(id), st_get("jmn:" + num_str(id), 0.0) - 1.0)
+        return jv_bool(true)
+    }
+    bind es = jd_map_entries(id)
+    if m == "clear" {
+        bind k = 0.0
+        while k < len(es) {
+            jd_map_call(id, "delete", [list_get(list_get(es, k), 0.0)], self)
+            bind k = k + 1.0
+        }
+        return JV_U()
+    }
+    if m == "forEach" {
+        bind k = 0.0
+        while k < len(es) {
+            j_call(a, JV_U(), [list_get(list_get(es, k), 1.0), list_get(list_get(es, k), 0.0), self])
+            if j_bad() { return JV_U() }
+            bind k = k + 1.0
+        }
+        return JV_U()
+    }
+    # keys / values / entries: arrays (they iterate the same way)
+    bind out = []
+    bind k = 0.0
+    while k < len(es) {
+        if m == "keys" { bind out = list_push(out, list_get(list_get(es, k), 0.0)) }
+        if m == "values" { bind out = list_push(out, list_get(list_get(es, k), 1.0)) }
+        if m == "entries" { bind out = list_push(out, jarr_from([list_get(list_get(es, k), 0.0), list_get(list_get(es, k), 1.0)])) }
+        bind k = k + 1.0
+    }
+    if m == "keys" || m == "values" || m == "entries" { return jarr_from(out) }
+    if m == "toString" { return jv_str(sel(isset, "[object Set]", "[object Map]")) }
+    return j_throw("TypeError", sel(isset, "Set", "Map") + "." + m + " is not supported")
+}
+
+# ── regular expressions ──
+# A RegExp is a host object (kind "regexp") holding the runtime's compiled pattern (re_compile)
+# with source / flags / global / lastIndex as its own properties. Matching is the runtime's
+# (re_exec): [start, end, whole, group ...] in characters, -1 for a group that did not take part.
+
+fn jd_is_re(v) { return jt(v) == 5.0 && jo_kind(jp(v)) == "regexp" }
+
+fn jd_re_make(args) {
+    bind a = jarg(args, 0.0)
+    bind fv = jarg(args, 1.0)
+    bind src = "(?:)"
+    bind fl = sel(j_is_u(fv), "", j_tostr(fv))
+    if jd_is_re(a) {
+        bind src = j_tostr(jo_get(jp(a), "source"))
+        if j_is_u(fv) { bind fl = j_tostr(jo_get(jp(a), "flags")) }
+    } else if !j_is_u(a) {
+        bind src = j_tostr(a)
+    }
+    bind rid = re_compile(src, fl)
+    if rid < 0.0 { return j_throw("SyntaxError", "Invalid regular expression: /" + src + "/: " + re_error()) }
+    bind id = jo_new("regexp", rid)
+    jo_put(id, "source", jv_str(src))
+    jo_put(id, "flags", jv_str(fl))
+    jo_put(id, "global", jv_bool(str_find(fl, "g") >= 0.0))
+    jo_put(id, "ignoreCase", jv_bool(str_find(fl, "i") >= 0.0))
+    jo_put(id, "multiline", jv_bool(str_find(fl, "m") >= 0.0))
+    jo_put(id, "sticky", jv_bool(str_find(fl, "y") >= 0.0))
+    jo_put(id, "unicode", jv_bool(str_find(fl, "u") >= 0.0))
+    jo_put(id, "lastIndex", jv_num(0.0))
+    return jv_obj(id)
+}
+
+fn jd_re_flag(id, f) { return str_find(j_tostr(jo_get(id, "flags")), f) >= 0.0 }
+
+# one match from lastIndex (global / sticky) or the start; lastIndex kept as JavaScript does
+fn jd_re_run(id, s) {
+    bind gy = jd_re_flag(id, "g") || jd_re_flag(id, "y")
+    bind at = 0.0
+    if gy { bind at = max(0.0, j_tonum(jo_get(id, "lastIndex"))) }
+    if at > str_len(s) {
+        jo_put(id, "lastIndex", jv_num(0.0))
+        return []
+    }
+    bind r = re_exec(jo_host(id), s, at)
+    if len(r) < 2.0 || (jd_re_flag(id, "y") && list_get(r, 0.0) != at) {
+        if gy { jo_put(id, "lastIndex", jv_num(0.0)) }
+        return []
+    }
+    if gy { jo_put(id, "lastIndex", jv_num(list_get(r, 1.0))) }
+    return r
+}
+
+# a raw match -> the array exec() gives (with index, input, groups)
+fn jd_re_array(id, r, s) {
+    bind out = jarr_new()
+    bind k = 2.0
+    bind g = 0.0
+    while k < len(r) {
+        bind g = list_get(r, k)
+        if g == 0.0 - 1.0 { jarr_push(out, JV_U()) } else { jarr_push(out, jv_str(g)) }
+        bind k = k + 1.0
+    }
+    jo_put(out, "index", jv_num(list_get(r, 0.0)))
+    jo_put(out, "input", jv_str(s))
+    bind names = re_names(jo_host(id))
+    bind groups = JV_U()
+    bind q = 0.0
+    while q < len(names) {
+        if list_get(names, q) != "" {
+            if j_is_u(groups) { bind groups = jobj_plain() }
+            bind gv = list_get(r, q + 2.0)
+            jo_put(jp(groups), list_get(names, q), sel(gv == 0.0 - 1.0, JV_U(), jv_str(gv)))
+        }
+        bind q = q + 1.0
+    }
+    jo_put(out, "groups", groups)
+    return jv_obj(out)
+}
+
+fn jd_re_call(id, m, args) {
+    bind s = j_tostr(jarg(args, 0.0))
+    if m == "toString" { return jv_str("/" + j_tostr(jo_get(id, "source")) + "/" + j_tostr(jo_get(id, "flags"))) }
+    bind r = jd_re_run(id, s)
+    if m == "test" { return jv_bool(len(r) >= 2.0) }
+    if len(r) < 2.0 { return JV_NULL() }
+    bind res = jd_re_array(id, r, s)
+    return res
+}
+
+# every match of a global pattern from the start, raw (empty matches step on by one)
+fn jd_re_all(id, s) {
+    bind out = []
+    bind at = 0.0
+    bind go = true
+    bind r = []
+    bind guard = 0.0
+    while go && guard < 100000.0 {
+        bind r = re_exec(jo_host(id), s, at)
+        if len(r) < 2.0 {
+            bind go = false
+        } else {
+            bind out = list_push(out, r)
+            bind at = sel(list_get(r, 1.0) == list_get(r, 0.0), list_get(r, 1.0) + 1.0, list_get(r, 1.0))
+            if at > str_len(s) { bind go = false }
+        }
+        bind guard = guard + 1.0
+    }
+    return out
+}
+
+# a replacement string with $& $1 $<name> $$ $` $' filled in
+fn jd_re_expand(rep, r, s, names) {
+    if str_find(rep, "$") < 0.0 { return rep }
+    bind parts = str_split(rep, "$")
+    bind out = list_get(parts, 0.0)
+    bind k = 1.0
+    bind p = ""
+    bind skip = false
+    bind d = 0.0
+    while k < len(parts) {
+        bind p = list_get(parts, k)
+        if skip {
+            bind out = out + p
+            bind skip = false
+        } else if p == "" && k < len(parts) - 1.0 {
+            # $$ is one dollar sign
+            bind out = out + "$"
+            bind skip = true
+        } else if str_starts_with(p, "&") {
+            bind out = out + list_get(r, 2.0) + str_slice(p, 1.0, str_len(p))
+        } else if str_starts_with(p, "`") {
+            bind out = out + str_slice(s, 0.0, list_get(r, 0.0)) + str_slice(p, 1.0, str_len(p))
+        } else if str_starts_with(p, "'") {
+            bind out = out + str_slice(s, list_get(r, 1.0), str_len(s)) + str_slice(p, 1.0, str_len(p))
+        } else if str_starts_with(p, "<") && str_find(p, ">") > 0.0 {
+            bind nm = str_slice(p, 1.0, str_find(p, ">") - 1.0)
+            bind gi = 0.0 - 1.0
+            bind q = 0.0
+            while q < len(names) {
+                if list_get(names, q) == nm { bind gi = q }
+                bind q = q + 1.0
+            }
+            bind gv = sel(gi >= 0.0, list_get(r, gi + 2.0), "")
+            bind out = out + sel(gv == 0.0 - 1.0, "", gv) + str_slice(p, str_find(p, ">") + 1.0, str_len(p))
+        } else if str_len(p) > 0.0 && str_find("0123456789", str_slice(p, 0.0, 1.0)) >= 0.0 {
+            bind d = str_find("0123456789", str_slice(p, 0.0, 1.0))
+            bind used = 1.0
+            if str_len(p) > 1.0 && str_find("0123456789", str_slice(p, 1.0, 1.0)) >= 0.0 && d * 10.0 + str_find("0123456789", str_slice(p, 1.0, 1.0)) < len(r) - 2.0 {
+                bind d = d * 10.0 + str_find("0123456789", str_slice(p, 1.0, 1.0))
+                bind used = 2.0
+            }
+            if d >= 1.0 && d < len(r) - 2.0 {
+                bind gv = list_get(r, d + 2.0)
+                bind out = out + sel(gv == 0.0 - 1.0, "", gv) + str_slice(p, used, str_len(p))
+            } else {
+                bind out = out + "$" + p
+            }
+        } else {
+            bind out = out + "$" + p
+        }
+        bind k = k + 1.0
+    }
+    return out
+}
+
+# String.prototype.match / matchAll / search / replace / replaceAll / split with a RegExp
+fn jd_re_str(id, m, s, b) {
+    bind glob = jd_re_flag(id, "g")
+    if m == "search" {
+        bind r = re_exec(jo_host(id), s, 0.0)
+        return jv_num(sel(len(r) >= 2.0, list_get(r, 0.0), 0.0 - 1.0))
+    }
+    if m == "match" && !glob {
+        jo_put(id, "lastIndex", jv_num(0.0))
+        bind r = re_exec(jo_host(id), s, 0.0)
+        if len(r) < 2.0 { return JV_NULL() }
+        bind res = jd_re_array(id, r, s)
+        return res
+    }
+    bind all = []
+    if glob || m == "split" {
+        bind all = jd_re_all(id, s)
+    } else {
+        bind one = re_exec(jo_host(id), s, 0.0)
+        if len(one) >= 2.0 { bind all = [one] }
+    }
+    jo_put(id, "lastIndex", jv_num(0.0))
+    bind k = 0.0
+    bind r = []
+    if m == "match" {
+        if len(all) < 1.0 { return JV_NULL() }
+        bind out = []
+        while k < len(all) {
+            bind out = list_push(out, jv_str(list_get(list_get(all, k), 2.0)))
+            bind k = k + 1.0
+        }
+        return jarr_from(out)
+    }
+    if m == "matchAll" {
+        bind out = []
+        while k < len(all) {
+            bind out = list_push(out, jd_re_array(id, list_get(all, k), s))
+            bind k = k + 1.0
+        }
+        return jarr_from(out)
+    }
+    if m == "split" {
+        bind out = []
+        bind last = 0.0
+        bind lim = sel(j_is_u(b), 1000000.0, j_tonum(b))
+        bind q = 0.0
+        while k < len(all) {
+            bind r = list_get(all, k)
+            # an empty match at the start or the end does not split
+            bind empty = list_get(r, 1.0) == list_get(r, 0.0)
+            if !(empty && (list_get(r, 0.0) == 0.0 || list_get(r, 0.0) >= str_len(s) || list_get(r, 0.0) == last)) {
+                bind out = list_push(out, jv_str(str_slice(s, last, list_get(r, 0.0) - last)))
+                bind q = 3.0
+                while q < len(r) {
+                    bind out = list_push(out, sel(list_get(r, q) == 0.0 - 1.0, JV_U(), jv_str(list_get(r, q))))
+                    bind q = q + 1.0
+                }
+                bind last = list_get(r, 1.0)
+            }
+            bind k = k + 1.0
+        }
+        bind out = list_push(out, jv_str(str_slice(s, last, str_len(s) - last)))
+        if len(out) > lim {
+            bind cut = []
+            bind q = 0.0
+            while q < lim {
+                bind cut = list_push(cut, list_get(out, q))
+                bind q = q + 1.0
+            }
+            return jarr_from(cut)
+        }
+        return jarr_from(out)
+    }
+    # replace / replaceAll
+    bind names = re_names(jo_host(id))
+    bind out = ""
+    bind last = 0.0
+    bind rep = ""
+    bind fargs = []
+    bind q = 0.0
+    while k < len(all) {
+        bind r = list_get(all, k)
+        if jt(b) > 5.5 {
+            bind fargs = []
+            bind q = 2.0
+            while q < len(r) {
+                bind fargs = list_push(fargs, sel(list_get(r, q) == 0.0 - 1.0, JV_U(), jv_str(list_get(r, q))))
+                bind q = q + 1.0
+            }
+            bind fargs = list_push(list_push(fargs, jv_num(list_get(r, 0.0))), jv_str(s))
+            bind rep = j_tostr(j_call(b, JV_U(), fargs))
+            if j_bad() { return JV_U() }
+        } else {
+            bind rep = jd_re_expand(j_tostr(b), r, s, names)
+        }
+        bind out = out + str_slice(s, last, list_get(r, 0.0) - last) + rep
+        bind last = list_get(r, 1.0)
+        bind k = k + 1.0
+    }
+    return jv_str(out + str_slice(s, last, str_len(s) - last))
+}
+
+# ── dates (UTC; LingOS without a clock counts from boot) ──
+
+fn jd_days_from_civil(y, m, d) {
+    bind yy = sel(m <= 2.0, y - 1.0, y)
+    bind era = floor(yy / 400.0)
+    bind yoe = yy - era * 400.0
+    bind mp = sel(m > 2.0, m - 3.0, m + 9.0)
+    bind doy = floor((153.0 * mp + 2.0) / 5.0) + d - 1.0
+    bind doe = yoe * 365.0 + floor(yoe / 4.0) - floor(yoe / 100.0) + doy
+    return era * 146097.0 + doe - 719468.0
+}
+
+fn jd_ms_from_civil(y, mon, d, h, mi, s) {
+    bind hh = sel(j_isnan(h), 0.0, h)
+    bind mm = sel(j_isnan(mi), 0.0, mi)
+    bind ss = sel(j_isnan(s), 0.0, s)
+    return (jd_days_from_civil(y, mon + 1.0, d) * 86400.0 + hh * 3600.0 + mm * 60.0 + ss) * 1000.0
+}
+
+# [year, month 0-11, day 1-31, weekday 0-6, hours, minutes, seconds, ms]
+fn jd_civil(ms) {
+    bind days = floor(ms / 86400000.0)
+    bind rem = ms - days * 86400000.0
+    bind z = days + 719468.0
+    bind era = floor(z / 146097.0)
+    bind doe = z - era * 146097.0
+    bind yoe = floor((doe - floor(doe / 1460.0) + floor(doe / 36524.0) - floor(doe / 146096.0)) / 365.0)
+    bind y = yoe + era * 400.0
+    bind doy = doe - (365.0 * yoe + floor(yoe / 4.0) - floor(yoe / 100.0))
+    bind mp = floor((5.0 * doy + 2.0) / 153.0)
+    bind d = doy - floor((153.0 * mp + 2.0) / 5.0) + 1.0
+    bind m = sel(mp < 10.0, mp + 3.0, mp - 9.0)
+    if m <= 2.0 { bind y = y + 1.0 }
+    bind wd = (days + 4.0) % 7.0
+    if wd < 0.0 { bind wd = wd + 7.0 }
+    return [y, m - 1.0, d, wd, floor(rem / 3600000.0), floor(rem / 60000.0) % 60.0, floor(rem / 1000.0) % 60.0, rem % 1000.0]
+}
+
+fn jd_pad(n, w) {
+    bind s = num_str(floor(n))
+    while str_len(s) < w { bind s = "0" + s }
+    return s
+}
+
+fn jd_date_str(ms) {
+    bind c = jd_civil(ms)
+    return jd_pad(list_get(c, 0.0), 4.0) + "-" + jd_pad(list_get(c, 1.0) + 1.0, 2.0) + "-" + jd_pad(list_get(c, 2.0), 2.0) + "T" + jd_pad(list_get(c, 4.0), 2.0) + ":" + jd_pad(list_get(c, 5.0), 2.0) + ":" + jd_pad(list_get(c, 6.0), 2.0) + "." + jd_pad(list_get(c, 7.0), 3.0) + "Z"
+}
+
+fn jd_date_call(id, m, args) {
+    bind ms = jo_host(id)
+    bind c = jd_civil(ms)
+    if m == "getTime" || m == "valueOf" { return jv_num(ms) }
+    if m == "getFullYear" || m == "getUTCFullYear" { return jv_num(list_get(c, 0.0)) }
+    if m == "getMonth" || m == "getUTCMonth" { return jv_num(list_get(c, 1.0)) }
+    if m == "getDate" || m == "getUTCDate" { return jv_num(list_get(c, 2.0)) }
+    if m == "getDay" || m == "getUTCDay" { return jv_num(list_get(c, 3.0)) }
+    if m == "getHours" || m == "getUTCHours" { return jv_num(list_get(c, 4.0)) }
+    if m == "getMinutes" || m == "getUTCMinutes" { return jv_num(list_get(c, 5.0)) }
+    if m == "getSeconds" || m == "getUTCSeconds" { return jv_num(list_get(c, 6.0)) }
+    if m == "getMilliseconds" { return jv_num(list_get(c, 7.0)) }
+    if m == "getTimezoneOffset" { return jv_num(0.0) }
+    if m == "toISOString" || m == "toJSON" || m == "toString" || m == "toUTCString" { return jv_str(jd_date_str(ms)) }
+    if m == "toLocaleDateString" { return jv_str(str_slice(jd_date_str(ms), 0.0, 10.0)) }
+    if m == "toLocaleTimeString" { return jv_str(str_slice(jd_date_str(ms), 11.0, 8.0)) }
+    if m == "toLocaleString" || m == "toDateString" || m == "toTimeString" { return jv_str(str_replace(str_slice(jd_date_str(ms), 0.0, 19.0), "T", " ")) }
+    if m == "setTime" {
+        st_lset("joh", id, j_tonum(jarg(args, 0.0)))
+        return jarg(args, 0.0)
+    }
+    return j_throw("TypeError", "date." + m + " is not supported")
+}
+
+# ── calls on functions, strings, numbers, arrays, Math, elements, the document ──
+
+fn jd_fn_call(m, f, args) {
+    if m == "call" {
+        bind rest = []
+        bind k = 1.0
+        while k < len(args) {
+            bind rest = list_push(rest, list_get(args, k))
+            bind k = k + 1.0
+        }
+        return j_call(f, jarg(args, 0.0), rest)
+    }
+    if m == "apply" {
+        bind al = jarg(args, 1.0)
+        bind rest = []
+        if jt(al) == 5.0 && jo_kind(jp(al)) == "arr" { bind rest = jarr_items(jp(al)) }
+        return j_call(f, jarg(args, 0.0), rest)
+    }
+    if m == "bind" {
+        # a bound function: a small wrapper object the call path recognises
+        bind id = jo_new("bound", 0.0)
+        jo_put(id, "f", f)
+        jo_put(id, "this", jarg(args, 0.0))
+        return jv_native("bound.call", jv_obj(id))
+    }
+    return JV_U()
+}
+
+fn jd_str_call(m, s, args) {
+    bind a = jarg(args, 0.0)
+    bind b = jarg(args, 1.0)
+    bind n = str_len(s)
+    if m == "charAt" {
+        bind i = sel(j_is_u(a), 0.0, j_tonum(a))
+        if i >= 0.0 && i < n { return jv_str(str_slice(s, i, 1.0)) }
+        return jv_str("")
+    }
+    if m == "charCodeAt" || m == "codePointAt" {
+        bind i = sel(j_is_u(a), 0.0, j_tonum(a))
+        if i >= 0.0 && i < n { return jv_num(jx_ord(str_slice(s, i, 1.0))) }
+        return jv_nan()
+    }
+    if m == "at" {
+        bind i = j_tonum(a)
+        if i < 0.0 { bind i = n + i }
+        if i >= 0.0 && i < n { return jv_str(str_slice(s, i, 1.0)) }
+        return JV_U()
+    }
+    if m == "indexOf" {
+        bind from = sel(j_is_u(b), 0.0, max(0.0, j_tonum(b)))
+        bind p = str_find(str_slice(s, from, n), j_tostr(a))
+        return jv_num(sel(p < 0.0, 0.0 - 1.0, p + from))
+    }
+    if m == "lastIndexOf" {
+        bind t = j_tostr(a)
+        bind best = 0.0 - 1.0
+        bind p = str_find(s, t)
+        bind base = 0.0
+        while p >= 0.0 {
+            bind best = base + p
+            bind base = best + 1.0
+            bind p = str_find(str_slice(s, base, n), t)
+            if t == "" { bind p = 0.0 - 1.0 }
+        }
+        return jv_num(best)
+    }
+    if m == "includes" { return jv_bool(str_find(s, j_tostr(a)) >= 0.0) }
+    if m == "startsWith" { return jv_bool(str_starts_with(s, j_tostr(a))) }
+    if m == "endsWith" { return jv_bool(str_ends_with(s, j_tostr(a))) }
+    if m == "slice" || m == "substring" {
+        bind i = sel(j_is_u(a), 0.0, j_tonum(a))
+        bind e = sel(j_is_u(b), n, j_tonum(b))
+        if m == "slice" {
+            if i < 0.0 { bind i = max(0.0, n + i) }
+            if e < 0.0 { bind e = max(0.0, n + e) }
+        } else {
+            bind i = max(0.0, i)
+            bind e = max(0.0, e)
+            if i > e {
+                bind t = i
+                bind i = e
+                bind e = t
+            }
+        }
+        bind i = min(i, n)
+        bind e = min(e, n)
+        if e <= i { return jv_str("") }
+        return jv_str(str_slice(s, i, e - i))
+    }
+    if m == "substr" {
+        bind i = j_tonum(a)
+        if i < 0.0 { bind i = max(0.0, n + i) }
+        bind l = sel(j_is_u(b), n - i, j_tonum(b))
+        if l <= 0.0 || i >= n { return jv_str("") }
+        return jv_str(str_slice(s, i, min(l, n - i)))
+    }
+    if m == "toUpperCase" || m == "toLocaleUpperCase" { return jv_str(str_upper(s)) }
+    if m == "toLowerCase" || m == "toLocaleLowerCase" { return jv_str(str_lower(s)) }
+    if m == "trim" { return jv_str(str_trim(s)) }
+    if m == "trimStart" || m == "trimLeft" {
+        bind t = str_trim(s)
+        if t == "" { return jv_str("") }
+        return jv_str(str_slice(s, str_find(s, str_slice(t, 0.0, 1.0)), n))
+    }
+    if m == "trimEnd" || m == "trimRight" {
+        bind t = str_trim(s)
+        if t == "" { return jv_str("") }
+        bind lead = str_find(s, t)
+        return jv_str(str_slice(s, 0.0, lead + str_len(t)))
+    }
+    if m == "split" {
+        if j_is_u(a) { return jarr_from([jv_str(s)]) }
+        if jd_is_re(a) {
+            bind r = jd_re_str(jp(a), m, s, b)
+            return r
+        }
+        bind sep = j_tostr(a)
+        bind out = []
+        bind lim = sel(j_is_u(b), 1000000.0, j_tonum(b))
+        if sep == "" {
+            bind k = 0.0
+            while k < n && k < lim {
+                bind out = list_push(out, jv_str(str_slice(s, k, 1.0)))
+                bind k = k + 1.0
+            }
+            return jarr_from(out)
+        }
+        bind parts = str_split(s, sep)
+        bind k = 0.0
+        while k < len(parts) && k < lim {
+            bind out = list_push(out, jv_str(list_get(parts, k)))
+            bind k = k + 1.0
+        }
+        return jarr_from(out)
+    }
+    if (m == "replace" || m == "replaceAll") && jd_is_re(a) {
+        bind r = jd_re_str(jp(a), m, s, b)
+        return r
+    }
+    if m == "replace" || m == "replaceAll" {
+        bind pat = j_tostr(a)
+        bind p = str_find(s, pat)
+        if p < 0.0 { return jv_str(s) }
+        if m == "replaceAll" && jt(b) < 5.5 { return jv_str(str_replace(s, pat, j_tostr(b))) }
+        bind rep = ""
+        bind out = ""
+        bind rest = s
+        bind base = 0.0
+        bind go = true
+        while go {
+            bind p = str_find(rest, pat)
+            if p < 0.0 {
+                bind go = false
+            } else {
+                if jt(b) > 5.5 {
+                    bind rep = j_tostr(j_call(b, JV_U(), [jv_str(pat), jv_num(base + p), jv_str(s)]))
+                    if j_bad() { return JV_U() }
+                } else {
+                    bind rep = str_replace(j_tostr(b), "$&", pat)
+                }
+                bind out = out + str_slice(rest, 0.0, p) + rep
+                bind rest = str_slice(rest, p + str_len(pat), str_len(rest))
+                bind base = base + p + str_len(pat)
+                if m == "replace" || pat == "" { bind go = false }
+            }
+        }
+        return jv_str(out + rest)
+    }
+    if m == "repeat" {
+        bind out = ""
+        bind k = 0.0
+        bind c = j_tonum(a)
+        while k < c && str_len(out) < 1000000.0 {
+            bind out = out + s
+            bind k = k + 1.0
+        }
+        return jv_str(out)
+    }
+    if m == "padStart" || m == "padEnd" {
+        bind w = j_tonum(a)
+        bind fill = sel(j_is_u(b), " ", j_tostr(b))
+        if fill == "" { return jv_str(s) }
+        bind pad = ""
+        while str_len(pad) + n < w { bind pad = pad + fill }
+        bind pad = str_slice(pad, 0.0, max(0.0, w - n))
+        if m == "padStart" { return jv_str(pad + s) }
+        return jv_str(s + pad)
+    }
+    if m == "concat" {
+        bind out = s
+        bind k = 0.0
+        while k < len(args) {
+            bind out = out + j_tostr(list_get(args, k))
+            bind k = k + 1.0
+        }
+        return jv_str(out)
+    }
+    if m == "localeCompare" {
+        bind c = j_strcmp(s, j_tostr(a))
+        return jv_num(sel(c < 0.0, 0.0 - 1.0, sel(c > 0.0, 1.0, 0.0)))
+    }
+    if m == "toString" || m == "valueOf" || m == "normalize" { return jv_str(s) }
+    if m == "match" || m == "matchAll" || m == "search" {
+        bind re = a
+        if !jd_is_re(a) { bind re = jd_re_make([jv_str(sel(j_is_u(a), "(?:)", j_tostr(a))), jv_str(sel(m == "matchAll", "g", ""))]) }
+        if j_bad() { return JV_U() }
+        bind r = jd_re_str(jp(re), m, s, b)
+        return r
+    }
+    return j_throw("TypeError", "string." + m + " is not a function")
+}
+
+fn jd_num_call(m, n, args) {
+    bind a = jarg(args, 0.0)
+    if m == "toFixed" {
+        bind d = max(0.0, min(20.0, sel(j_is_u(a), 0.0, j_tonum(a))))
+        if j_isnan(n) { return jv_str("NaN") }
+        bind p = pow(10.0, d)
+        bind r = round(abs(n) * p)
+        bind ip = floor(r / p)
+        bind fp = r - ip * p
+        bind s = num_str(ip)
+        if d > 0.0 { bind s = s + "." + jd_pad(fp, d) }
+        if n < 0.0 && r > 0.0 { bind s = "-" + s }
+        return jv_str(s)
+    }
+    if m == "toString" {
+        bind radix = sel(j_is_u(a), 10.0, j_tonum(a))
+        if radix == 10.0 || j_isnan(n) { return jv_str(j_numstr(n)) }
+        bind digits = "0123456789abcdefghijklmnopqrstuvwxyz"
+        bind v = floor(abs(n))
+        bind out = ""
+        if v == 0.0 { bind out = "0" }
+        while v > 0.0 {
+            bind out = str_slice(digits, v % radix, 1.0) + out
+            bind v = floor(v / radix)
+        }
+        return jv_str(sel(n < 0.0, "-", "") + out)
+    }
+    if m == "toPrecision" { return jv_str(j_numstr(n)) }
+    if m == "toLocaleString" {
+        bind ip = floor(abs(n))
+        bind s = num_str(ip)
+        bind out = ""
+        bind k = str_len(s)
+        while k > 3.0 {
+            bind out = "," + str_slice(s, k - 3.0, 3.0) + out
+            bind k = k - 3.0
+        }
+        bind out = str_slice(s, 0.0, k) + out
+        bind frac = abs(n) - ip
+        if frac > 0.0005 { bind out = out + "." + str_slice(num_str(round(frac * 1000.0) / 1000.0), 2.0, 3.0) }
+        return jv_str(sel(n < 0.0, "-", "") + out)
+    }
+    if m == "valueOf" { return jv_num(n) }
+    return j_throw("TypeError", "number." + m + " is not a function")
+}
+
+fn jd_math_call(m, args) {
+    bind a = j_tonum(jarg(args, 0.0))
+    bind b = j_tonum(jarg(args, 1.0))
+    if m == "floor" { return jv_num(floor(a)) }
+    if m == "ceil" { return jv_num(ceil(a)) }
+    if m == "round" { return jv_num(floor(a + 0.5)) }
+    if m == "trunc" { return jv_num(sel(a < 0.0, ceil(a), floor(a))) }
+    if m == "abs" { return jv_num(abs(a)) }
+    if m == "sign" { return jv_num(sel(a > 0.0, 1.0, sel(a < 0.0, 0.0 - 1.0, 0.0))) }
+    if m == "sqrt" {
+        if a < 0.0 { return jv_nan() }
+        return jv_num(sqrt(a))
+    }
+    if m == "cbrt" { return jv_num(sel(a < 0.0, 0.0 - pow(0.0 - a, 1.0 / 3.0), pow(a, 1.0 / 3.0))) }
+    if m == "pow" { return jv_num(pow(a, b)) }
+    if m == "random" { return jv_num(rand()) }
+    if m == "sin" { return jv_num(sin(a)) }
+    if m == "cos" { return jv_num(cos(a)) }
+    if m == "tan" {
+        if cos(a) == 0.0 { return jv_num(J_BIG()) }
+        return jv_num(sin(a) / cos(a))
+    }
+    if m == "atan" { return jv_num(atan2(a, 1.0)) }
+    if m == "atan2" { return jv_num(atan2(a, b)) }
+    if m == "asin" { return jv_num(atan2(a, sqrt(max(0.0, 1.0 - a * a)))) }
+    if m == "acos" { return jv_num(atan2(sqrt(max(0.0, 1.0 - a * a)), a)) }
+    if m == "exp" { return jv_num(exp(a)) }
+    if m == "log" || m == "log2" || m == "log10" || m == "log1p" {
+        bind x = sel(m == "log1p", a + 1.0, a)
+        if x <= 0.0 { return jv_num(sel(x == 0.0, 0.0 - J_BIG(), J_NAN())) }
+        bind l10 = log10(x)
+        if m == "log10" { return jv_num(l10) }
+        if m == "log2" { return jv_num(l10 * 3.321928094887362) }
+        return jv_num(l10 * 2.302585092994046)
+    }
+    if m == "hypot" {
+        bind s = 0.0
+        bind k = 0.0
+        while k < len(args) {
+            bind s = s + j_tonum(list_get(args, k)) * j_tonum(list_get(args, k))
+            bind k = k + 1.0
+        }
+        return jv_num(sqrt(s))
+    }
+    if m == "min" || m == "max" {
+        if len(args) == 0.0 { return jv_num(sel(m == "min", J_BIG(), 0.0 - J_BIG())) }
+        bind r = j_tonum(list_get(args, 0.0))
+        bind k = 1.0
+        bind x = 0.0
+        while k < len(args) {
+            bind x = j_tonum(list_get(args, k))
+            if j_isnan(x) { return jv_nan() }
+            if m == "min" { bind r = min(r, x) } else { bind r = max(r, x) }
+            bind k = k + 1.0
+        }
+        return jv_num(r)
+    }
+    return j_throw("TypeError", "Math." + m + " is not a function")
+}
+
+# Array.prototype methods; `v` is the array value
+fn jd_arr_call(m, v, args) {
+    bind id = jp(v)
+    bind a = jarg(args, 0.0)
+    bind n = jarr_len(id)
+    bind lk = "ja:" + num_str(id)
+    bind k = 0.0
+    bind r = 0.0
+    if m == "push" {
+        while k < len(args) {
+            jarr_push(id, list_get(args, k))
+            bind k = k + 1.0
+        }
+        return jv_num(jarr_len(id))
+    }
+    if m == "pop" {
+        if n == 0.0 { return JV_U() }
+        bind r = jarr_get(id, n - 1.0)
+        st_ldel(lk, n - 1.0)
+        return r
+    }
+    if m == "shift" {
+        if n == 0.0 { return JV_U() }
+        bind r = jarr_get(id, 0.0)
+        st_ldel(lk, 0.0)
+        return r
+    }
+    if m == "unshift" {
+        bind items = jarr_items(id)
+        st_lclear(lk)
+        while k < len(args) {
+            jarr_push(id, list_get(args, k))
+            bind k = k + 1.0
+        }
+        bind k = 0.0
+        while k < len(items) {
+            jarr_push(id, list_get(items, k))
+            bind k = k + 1.0
+        }
+        return jv_num(jarr_len(id))
+    }
+    if m == "indexOf" || m == "includes" || m == "lastIndexOf" {
+        bind found = 0.0 - 1.0
+        while k < n {
+            if j_strict_eq(jarr_get(id, k), a) || (m == "includes" && jt(a) == 3.0 && j_isnan(jp(a)) && jt(jarr_get(id, k)) == 3.0 && j_isnan(jp(jarr_get(id, k)))) {
+                bind found = k
+                if m != "lastIndexOf" { bind k = n }
+            }
+            bind k = k + 1.0
+        }
+        if m == "includes" { return jv_bool(found >= 0.0) }
+        return jv_num(found)
+    }
+    if m == "join" { return jv_str(j_join(id, sel(j_is_u(a), ",", j_tostr(a)))) }
+    if m == "toString" { return jv_str(j_join(id, ",")) }
+    if m == "slice" {
+        bind i = sel(j_is_u(a), 0.0, j_tonum(a))
+        bind e = sel(j_is_u(jarg(args, 1.0)), n, j_tonum(jarg(args, 1.0)))
+        if i < 0.0 { bind i = max(0.0, n + i) }
+        if e < 0.0 { bind e = max(0.0, n + e) }
+        bind out = jarr_new()
+        bind k = i
+        while k < min(e, n) {
+            jarr_push(out, jarr_get(id, k))
+            bind k = k + 1.0
+        }
+        return jv_obj(out)
+    }
+    if m == "splice" {
+        bind i = sel(j_is_u(a), 0.0, j_tonum(a))
+        if i < 0.0 { bind i = max(0.0, n + i) }
+        bind i = min(i, n)
+        bind dc = sel(len(args) < 2.0, n - i, max(0.0, j_tonum(jarg(args, 1.0))))
+        bind items = jarr_items(id)
+        bind removed = jarr_new()
+        st_lclear(lk)
+        while k < i {
+            jarr_push(id, list_get(items, k))
+            bind k = k + 1.0
+        }
+        bind j = 2.0
+        while j < len(args) {
+            jarr_push(id, list_get(args, j))
+            bind j = j + 1.0
+        }
+        bind k = i
+        while k < len(items) {
+            if k < i + dc { jarr_push(removed, list_get(items, k)) } else { jarr_push(id, list_get(items, k)) }
+            bind k = k + 1.0
+        }
+        return jv_obj(removed)
+    }
+    if m == "concat" {
+        bind out = jarr_new()
+        while k < n {
+            jarr_push(out, jarr_get(id, k))
+            bind k = k + 1.0
+        }
+        bind j = 0.0
+        while j < len(args) {
+            bind x = list_get(args, j)
+            if jt(x) == 5.0 && jo_kind(jp(x)) == "arr" {
+                bind k = 0.0
+                while k < jarr_len(jp(x)) {
+                    jarr_push(out, jarr_get(jp(x), k))
+                    bind k = k + 1.0
+                }
+            } else {
+                jarr_push(out, x)
+            }
+            bind j = j + 1.0
+        }
+        return jv_obj(out)
+    }
+    if m == "reverse" {
+        bind items = jarr_items(id)
+        st_lclear(lk)
+        bind k = len(items) - 1.0
+        while k >= 0.0 {
+            jarr_push(id, list_get(items, k))
+            bind k = k - 1.0
+        }
+        return v
+    }
+    if m == "fill" {
+        bind s = sel(j_is_u(jarg(args, 1.0)), 0.0, j_tonum(jarg(args, 1.0)))
+        bind e = sel(j_is_u(jarg(args, 2.0)), n, j_tonum(jarg(args, 2.0)))
+        bind k = s
+        while k < min(e, n) {
+            st_lset(lk, k, a)
+            bind k = k + 1.0
+        }
+        return v
+    }
+    if m == "at" {
+        bind i = j_tonum(a)
+        if i < 0.0 { bind i = n + i }
+        return jarr_get(id, i)
+    }
+    if m == "flat" {
+        bind out = jarr_new()
+        while k < n {
+            bind x = jarr_get(id, k)
+            if jt(x) == 5.0 && jo_kind(jp(x)) == "arr" {
+                bind j = 0.0
+                while j < jarr_len(jp(x)) {
+                    jarr_push(out, jarr_get(jp(x), j))
+                    bind j = j + 1.0
+                }
+            } else {
+                jarr_push(out, x)
+            }
+            bind k = k + 1.0
+        }
+        return jv_obj(out)
+    }
+    if m == "keys" {
+        bind out = []
+        while k < n {
+            bind out = list_push(out, jv_num(k))
+            bind k = k + 1.0
+        }
+        return jarr_from(out)
+    }
+    if m == "sort" { return jd_arr_sort(id, a, v) }
+    # the callback methods
+    if jt(a) < 5.5 { return j_throw("TypeError", "array." + m + " needs a function") }
+    bind thisv = jarg(args, 1.0)
+    if m == "forEach" || m == "map" || m == "filter" || m == "find" || m == "findIndex" || m == "some" || m == "every" || m == "findLast" || m == "flatMap" {
+        bind out = jarr_new()
+        bind x = 0.0
+        while k < n {
+            bind x = jarr_get(id, k)
+            bind r = j_call(a, thisv, [x, jv_num(k), v])
+            if j_bad() { return JV_U() }
+            if m == "map" { jarr_push(out, r) }
+            if m == "flatMap" {
+                if jt(r) == 5.0 && jo_kind(jp(r)) == "arr" {
+                    bind j = 0.0
+                    while j < jarr_len(jp(r)) {
+                        jarr_push(out, jarr_get(jp(r), j))
+                        bind j = j + 1.0
+                    }
+                } else {
+                    jarr_push(out, r)
+                }
+            }
+            if m == "filter" && j_truthy(r) { jarr_push(out, x) }
+            if m == "find" && j_truthy(r) { return x }
+            if m == "findIndex" && j_truthy(r) { return jv_num(k) }
+            if m == "some" && j_truthy(r) { return jv_bool(true) }
+            if m == "every" && !j_truthy(r) { return jv_bool(false) }
+            bind k = k + 1.0
+        }
+        if m == "map" || m == "filter" || m == "flatMap" { return jv_obj(out) }
+        if m == "findIndex" { return jv_num(0.0 - 1.0) }
+        if m == "some" { return jv_bool(false) }
+        if m == "every" { return jv_bool(true) }
+        return JV_U()
+    }
+    if m == "reduce" || m == "reduceRight" {
+        bind acc = jarg(args, 1.0)
+        bind start = 0.0
+        bind step = 1.0
+        bind k = 0.0
+        if m == "reduceRight" {
+            bind k = n - 1.0
+            bind step = 0.0 - 1.0
+        }
+        if len(args) < 2.0 {
+            if n == 0.0 { return j_throw("TypeError", "reduce of an empty array with no initial value") }
+            bind acc = jarr_get(id, k)
+            bind k = k + step
+        }
+        while k >= 0.0 && k < n {
+            bind acc = j_call(a, JV_U(), [acc, jarr_get(id, k), jv_num(k), v])
+            if j_bad() { return JV_U() }
+            bind k = k + step
+        }
+        return acc
+    }
+    return j_throw("TypeError", "array." + m + " is not a function")
+}
+
+# insertion sort (stable), with the page's comparator when it gives one
+fn jd_arr_sort(id, cmp, v) {
+    bind items = jarr_items(id)
+    bind n = len(items)
+    bind i = 1.0
+    bind j = 0.0
+    bind x = 0.0
+    bind c = 0.0
+    while i < n {
+        bind x = list_get(items, i)
+        bind j = i - 1.0
+        bind go = true
+        while j >= 0.0 && go {
+            if jt(cmp) > 5.5 {
+                bind c = j_tonum(j_call(cmp, JV_U(), [list_get(items, j), x]))
+                if j_bad() { return v }
+            } else {
+                bind c = j_strcmp(j_tostr(list_get(items, j)), j_tostr(x))
+            }
+            if c > 0.0 {
+                bind items = list_set(items, j + 1.0, list_get(items, j))
+                bind j = j - 1.0
+            } else {
+                bind go = false
+            }
+        }
+        bind items = list_set(items, j + 1.0, x)
+        bind i = i + 1.0
+    }
+    st_lclear("ja:" + num_str(id))
+    bind i = 0.0
+    while i < n {
+        jarr_push(id, list_get(items, i))
+        bind i = i + 1.0
+    }
+    return v
+}
+
+fn jd_cls_call(node, m, args) {
+    bind l = jd_classes(node)
+    bind name = j_tostr(jarg(args, 0.0))
+    bind i = list_find_str(l, name)
+    if m == "contains" { return jv_bool(i >= 0.0) }
+    if m == "add" {
+        bind k = 0.0
+        while k < len(args) {
+            if list_find_str(l, j_tostr(list_get(args, k))) < 0.0 { bind l = list_push(l, j_tostr(list_get(args, k))) }
+            bind k = k + 1.0
+        }
+        jd_set_classes(node, l)
+        return JV_U()
+    }
+    if m == "remove" || m == "toggle" || m == "replace" {
+        bind on = i < 0.0
+        if m == "toggle" && len(args) > 1.0 { bind on = j_truthy(list_get(args, 1.0)) }
+        bind out = []
+        bind k = 0.0
+        while k < len(l) {
+            if list_get(l, k) != name {
+                bind out = list_push(out, list_get(l, k))
+            } else if m == "replace" {
+                bind out = list_push(out, j_tostr(jarg(args, 1.0)))
+            }
+            bind k = k + 1.0
+        }
+        if m == "toggle" && on { bind out = list_push(out, name) }
+        jd_set_classes(node, out)
+        if m == "toggle" { return jv_bool(on) }
+        return JV_U()
+    }
+    if m == "item" {
+        bind k = j_tonum(jarg(args, 0.0))
+        if k >= 0.0 && k < len(l) { return jv_str(list_get(l, k)) }
+        return JV_NULL()
+    }
+    if m == "forEach" {
+        bind k = 0.0
+        while k < len(l) {
+            j_call(jarg(args, 0.0), JV_U(), [jv_str(list_get(l, k)), jv_num(k)])
+            if j_bad() { return JV_U() }
+            bind k = k + 1.0
+        }
+        return JV_U()
+    }
+    return j_throw("TypeError", "classList." + m + " is not a function")
+}
+
+fn jd_doc_call(m, args) {
+    bind a = jarg(args, 0.0)
+    if m == "getElementById" { return jd_el(js_by_id(j_tostr(a))) }
+    if m == "querySelector" {
+        bind l = jd_query(0.0, j_tostr(a), 1.0)
+        if len(l) == 0.0 { return JV_NULL() }
+        return jd_el(list_get(l, 0.0))
+    }
+    if m == "querySelectorAll" { return jd_el_list(jd_query(0.0, j_tostr(a), 0.0)) }
+    if m == "getElementsByTagName" { return jd_el_list(jd_query(0.0, sel(j_tostr(a) == "*", "*", str_lower(j_tostr(a))), 0.0)) }
+    if m == "getElementsByClassName" { return jd_el_list(jd_query(0.0, "." + str_replace(str_trim(j_tostr(a)), " ", "."), 0.0)) }
+    if m == "getElementsByName" { return jd_el_list(jd_query(0.0, "[name=" + j_tostr(a) + "]", 0.0)) }
+    if m == "createElement" { return jd_el(h_add(0.0 - 2.0, str_lower(j_tostr(a)), "", "")) }
+    if m == "createTextNode" { return jd_el(h_add(0.0 - 2.0, "#text", j_tostr(a), "")) }
+    if m == "createDocumentFragment" { return jd_el(h_add(0.0 - 2.0, "div", "", "")) }
+    if m == "addEventListener" {
+        jd_listen("doc", j_tostr(a), jarg(args, 1.0))
+        return JV_U()
+    }
+    if m == "removeEventListener" {
+        jd_unlisten("doc", j_tostr(a), jarg(args, 1.0))
+        return JV_U()
+    }
+    if m == "write" || m == "writeln" {
+        bind b = jd_body()
+        bind html = ""
+        bind k = 0.0
+        while k < len(args) {
+            bind html = html + j_tostr(list_get(args, k))
+            bind k = k + 1.0
+        }
+        # what document.write adds goes in after the script that wrote it
+        bind holder = h_add(0.0 - 2.0, "span", "", "")
+        h_parse_into(holder, html)
+        bind cur = st_get("jd_cur_script", 0.0 - 1.0)
+        bind par = sel(cur > 0.0 && n_par(cur) >= 0.0, n_par(cur), b)
+        bind anchor = sel(cur > 0.0 && n_par(cur) == par, n_next(cur), 0.0 - 1.0)
+        bind c = n_first(holder)
+        bind nx = 0.0
+        while c >= 0.0 {
+            bind nx = n_next(c)
+            jd_link(par, c, anchor)
+            bind c = nx
+        }
+        return JV_U()
+    }
+    if m == "hasFocus" { return jv_bool(true) }
+    if m == "open" || m == "close" { return JV_U() }
+    if m == "execCommand" {
+        # the old way of a copy button: the page selected some text, then asked to copy it
+        if str_lower(j_tostr(jarg(args, 0.0))) == "copy" && st_get("js_gesture", 0.0) > 0.5 {
+            bind t = sel(st_get("js_seltext", "") != "", st_get("js_seltext", ""), sel_text())
+            if t != "" {
+                clip_copy(t)
+                return jv_bool(true)
+            }
+        }
+        return jv_bool(false)
+    }
+    return j_throw("TypeError", "document." + m + " is not a function")
+}
+
+fn jd_el_call(node, m, args, v) {
+    bind a = jarg(args, 0.0)
+    bind b = jarg(args, 1.0)
+    if m == "getAttribute" {
+        bind nm = str_lower(j_tostr(a))
+        if !jd_has_attr(node, nm) { return JV_NULL() }
+        return jv_str(h_decode(h_attr(node, nm)))
+    }
+    if m == "setAttribute" {
+        jd_set_attr(node, j_tostr(a), j_tostr(b))
+        return JV_U()
+    }
+    if m == "removeAttribute" {
+        jd_remove_attr(node, j_tostr(a))
+        return JV_U()
+    }
+    if m == "hasAttribute" { return jv_bool(jd_has_attr(node, j_tostr(a))) }
+    if m == "toggleAttribute" {
+        bind on = !jd_has_attr(node, j_tostr(a))
+        if len(args) > 1.0 { bind on = j_truthy(b) }
+        if on { jd_set_attr(node, j_tostr(a), "") } else { jd_remove_attr(node, j_tostr(a)) }
+        return jv_bool(on)
+    }
+    if m == "appendChild" || m == "append" || m == "prepend" {
+        bind k = 0.0
+        bind c = 0.0
+        bind first = n_first(node)
+        while k < len(args) {
+            bind c = jd_node_of(list_get(args, k))
+            if c < 0.0 && jt(list_get(args, k)) == 4.0 { bind c = h_add(0.0 - 2.0, "#text", jp(list_get(args, k)), "") }
+            if c > 0.0 { jd_link(node, c, sel(m == "prepend", first, 0.0 - 1.0)) }
+            bind k = k + 1.0
+        }
+        return a
+    }
+    if m == "insertBefore" {
+        bind c = jd_node_of(a)
+        if c > 0.0 { jd_link(node, c, jd_node_of(b)) }
+        return a
+    }
+    if m == "removeChild" {
+        bind c = jd_node_of(a)
+        if c > 0.0 && n_par(c) == node { jd_unlink(c) }
+        return a
+    }
+    if m == "replaceChild" {
+        bind nw = jd_node_of(a)
+        bind old = jd_node_of(b)
+        if nw > 0.0 && old > 0.0 && n_par(old) == node {
+            jd_link(node, nw, old)
+            jd_unlink(old)
+        }
+        return b
+    }
+    if m == "remove" {
+        jd_unlink(node)
+        return JV_U()
+    }
+    if m == "replaceWith" || m == "before" || m == "after" {
+        bind p = n_par(node)
+        bind c = jd_node_of(a)
+        if c < 0.0 && jt(a) == 4.0 { bind c = h_add(0.0 - 2.0, "#text", jp(a), "") }
+        if p >= 0.0 && c > 0.0 {
+            jd_link(p, c, sel(m == "after", n_next(node), node))
+            if m == "replaceWith" { jd_unlink(node) }
+        }
+        return JV_U()
+    }
+    if m == "cloneNode" {
+        bind c = h_add(0.0 - 2.0, n_tag(node), n_txt(node), n_attrs(node))
+        if j_truthy(a) { h_parse_into(c, jd_serialize(node)) }
+        return jd_el(c)
+    }
+    if m == "contains" {
+        bind c = jd_node_of(a)
+        return jv_bool(c == node || (c >= 0.0 && jd_is_under(c, node)))
+    }
+    if m == "hasChildNodes" { return jv_bool(n_first(node) >= 0.0) }
+    if m == "addEventListener" {
+        jd_listen("n" + num_str(node), j_tostr(a), b)
+        return JV_U()
+    }
+    if m == "removeEventListener" {
+        jd_unlisten("n" + num_str(node), j_tostr(a), b)
+        return JV_U()
+    }
+    if m == "dispatchEvent" {
+        if jt(a) == 5.0 { return jv_bool(!js_dispatch(node, j_tostr(j_get(a, "type")))) }
+        return jv_bool(true)
+    }
+    if m == "getContext" {
+        if n_tag(node) != "canvas" { return JV_NULL() }
+        bind kind = str_lower(j_tostr(a))
+        if kind == "2d" { return cv_ctx(node) }
+        # webgl / webgl2 / webgpu: there is no GPU path for pages (see README)
+        jd_log("getContext('" + kind + "') is not available")
+        return JV_NULL()
+    }
+    if m == "querySelector" {
+        bind l = jd_query(node, j_tostr(a), 1.0)
+        if len(l) == 0.0 { return JV_NULL() }
+        return jd_el(list_get(l, 0.0))
+    }
+    if m == "querySelectorAll" { return jd_el_list(jd_query(node, j_tostr(a), 0.0)) }
+    if m == "getElementsByTagName" { return jd_el_list(jd_query(node, str_lower(j_tostr(a)), 0.0)) }
+    if m == "getElementsByClassName" { return jd_el_list(jd_query(node, "." + str_replace(str_trim(j_tostr(a)), " ", "."), 0.0)) }
+    if m == "matches" { return jv_bool(jd_matches(node, j_tostr(a))) }
+    if m == "closest" {
+        bind n = node
+        while n > 0.0 {
+            if jd_matches(n, j_tostr(a)) { return jd_el(n) }
+            bind n = n_par(n)
+        }
+        return JV_NULL()
+    }
+    if m == "getBoundingClientRect" {
+        bind r = jd_rect(node)
+        bind o = jobj_plain()
+        bind top = list_get(r, 1.0) - st_get("scroll", 0.0)
+        jo_put(jp(o), "x", jv_num(list_get(r, 0.0)))
+        jo_put(jp(o), "y", jv_num(top))
+        jo_put(jp(o), "left", jv_num(list_get(r, 0.0)))
+        jo_put(jp(o), "top", jv_num(top))
+        jo_put(jp(o), "width", jv_num(list_get(r, 2.0)))
+        jo_put(jp(o), "height", jv_num(list_get(r, 3.0)))
+        jo_put(jp(o), "right", jv_num(list_get(r, 0.0) + list_get(r, 2.0)))
+        jo_put(jp(o), "bottom", jv_num(top + list_get(r, 3.0)))
+        return o
+    }
+    if m == "focus" {
+        if f_is_text(node) { f_focus(node) }
+        return JV_U()
+    }
+    if m == "blur" {
+        if st_get("ffocus", 0.0 - 1.0) == node { st_set("ffocus", 0.0 - 1.0) }
+        return JV_U()
+    }
+    if m == "click" {
+        if !js_dispatch(node, "click") && n_tag(node) == "input" { f_click(node) }
+        return JV_U()
+    }
+    if m == "submit" || m == "requestSubmit" {
+        # form.submit() skips the submit handlers; a navigation the browser runs after the script
+        if m == "requestSubmit" && js_dispatch(node, "submit") { return JV_U() }
+        st_set("js_nav", "\tsubmit:" + num_str(node))
+        return JV_U()
+    }
+    if m == "reset" {
+        f_reset(node)
+        return JV_U()
+    }
+    if m == "select" || m == "scrollIntoView" || m == "setSelectionRange" || m == "animate" { return JV_U() }
+    # media elements: play() asks Horizon to start the video (muted when the element is)
+    if m == "play" {
+        st_lpush("js_play", node)
+        return jd_prom_new(1.0, JV_U())
+    }
+    if m == "pause" {
+        st_lpush("js_pause", node)
+        return JV_U()
+    }
+    if m == "load" { return JV_U() }
+    if m == "canPlayType" {
+        bind ty = str_lower(j_tostr(a))
+        return jv_str(sel(str_find(ty, "mp4") >= 0.0 || str_find(ty, "avc") >= 0.0, "maybe", ""))
+    }
+    if m == "insertAdjacentHTML" || m == "insertAdjacentText" {
+        bind where = str_lower(j_tostr(a))
+        bind holder = h_add(0.0 - 2.0, "span", "", "")
+        if m == "insertAdjacentHTML" { h_parse_into(holder, j_tostr(b)) } else { h_add(holder, "#text", j_tostr(b), "") }
+        bind p = n_par(node)
+        # the anchors, taken once so the new nodes keep their order
+        bind first = n_first(node)
+        bind after = n_next(node)
+        bind c = n_first(holder)
+        bind nx = 0.0
+        while c >= 0.0 {
+            bind nx = n_next(c)
+            if where == "beforeend" { jd_link(node, c, 0.0 - 1.0) }
+            if where == "afterbegin" { jd_link(node, c, first) }
+            if where == "beforebegin" && p >= 0.0 { jd_link(p, c, node) }
+            if where == "afterend" && p >= 0.0 { jd_link(p, c, after) }
+            bind c = nx
+        }
+        return JV_U()
+    }
+    if m == "checkValidity" || m == "reportValidity" { return jv_bool(true) }
+    if m == "toString" { return jv_str(jd_host_tostr(jp(v), "el")) }
+    return j_throw("TypeError", "element." + m + " is not a function")
+}
+
+# ── JSON ──
+
+fn jd_json_str(s) {
+    bind t = str_replace(s, "\\", "\\\\")
+    bind t = str_replace(t, "\"", "\\\"")
+    bind t = str_replace(t, "\n", "\\n")
+    bind t = str_replace(t, "\r", "\\r")
+    bind t = str_replace(t, "\t", "\\t")
+    return "\"" + t + "\""
+}
+
+fn jd_json_out(v, depth) {
+    if depth > 30.0 { return j_throw("TypeError", "JSON nesting too deep") }
+    bind t = jt(v)
+    if t == 0.0 || t == 6.0 || t == 7.0 { return JV_U() }
+    if t == 1.0 { return jv_str("null") }
+    if t == 2.0 { return jv_str(j_tostr(v)) }
+    if t == 3.0 {
+        if j_isnan(jp(v)) || abs(jp(v)) >= J_BIG() { return jv_str("null") }
+        return jv_str(j_numstr(jp(v)))
+    }
+    if t == 4.0 { return jv_str(jd_json_str(jp(v))) }
+    bind id = jp(v)
+    bind kind = jo_kind(id)
+    bind out = ""
+    bind k = 0.0
+    bind s = 0.0
+    if kind == "arr" {
+        while k < jarr_len(id) {
+            bind s = jd_json_out(jarr_get(id, k), depth + 1.0)
+            if j_bad() { return JV_U() }
+            bind out = out + sel(k > 0.0, ",", "") + sel(j_is_u(s), "null", jp(s))
+            bind k = k + 1.0
+        }
+        return jv_str("[" + out + "]")
+    }
+    if kind == "date" { return jv_str(jd_json_str(jd_date_str(jo_host(id)))) }
+    if kind == "obj" || kind == "ev" || kind == "stor" {
+        bind ks = jo_keys(id)
+        bind first = true
+        while k < len(ks) {
+            if list_get(ks, k) != "__proto__" {
+                bind s = jd_json_out(jo_get(id, list_get(ks, k)), depth + 1.0)
+                if j_bad() { return JV_U() }
+                if !j_is_u(s) {
+                    bind out = out + sel(first, "", ",") + jd_json_str(list_get(ks, k)) + ":" + jp(s)
+                    bind first = false
+                }
+            }
+            bind k = k + 1.0
+        }
+        return jv_str("{" + out + "}")
+    }
+    return jv_str("{}")
+}
+
+# is this tree nothing but literals (what JSON is)?
+fn jd_is_literal(e) {
+    if e < 0.0 { return true }
+    bind k = xk(e)
+    if k == "num" || k == "str" || k == "bool" || k == "null" { return true }
+    if k == "un" { return xs(e) == "-" && xk(x1(e)) == "num" }
+    if k == "arr" || k == "obj" {
+        bind c = x1(e)
+        while c >= 0.0 {
+            if !jd_is_literal(c) { return false }
+            bind c = xl(c)
+        }
+        return true
+    }
+    if k == "prop" { return x2(e) < 0.0 && jd_is_literal(x1(e)) }
+    if k == "id" { return xs(e) == "undefined" }
+    return false
+}
+
+# JSON.parse: read as an expression with the script parser, then refuse anything that is not a literal
+fn jd_json_in(s) {
+    bind save_err = st_get("jp_err", "")
+    bind body = js_parse("(" + s + "\n)")
+    st_set("jp_err", save_err)
+    if body < 0.0 { return j_throw("SyntaxError", "JSON.parse: bad JSON") }
+    bind st = x1(body)
+    if st < 0.0 || xk(st) != "expr" || xl(st) >= 0.0 { return j_throw("SyntaxError", "JSON.parse: bad JSON") }
+    if !jd_is_literal(x1(st)) { return j_throw("SyntaxError", "JSON.parse: bad JSON") }
+    return j_eval(x1(st), 0.0)
+}

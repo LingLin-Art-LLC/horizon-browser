@@ -1,0 +1,25 @@
+<!doctype html><html><head><title>parse test</title></head><body>
+<div id="t"></div><p id="out"></p>
+<script>
+var t = document.getElementById("t"), fails = [];
+function eq(n, a, b) { if (a !== b) fails.push(n + ": " + JSON.stringify(a) + " != " + JSON.stringify(b)); }
+t.innerHTML = "<p>one<p>two<ul><li>a<li>b</ul><!--?lit$123$--><b class=x title='q&amp;r'>bold</b><br/>tail";
+eq("kids", t.childNodes.length, 7);
+eq("p auto-closed", t.querySelectorAll("p").length, 2);
+eq("li", t.querySelectorAll("li").length, 2);
+eq("comment kept", t.childNodes[3].nodeType, 8);
+eq("comment data", t.childNodes[3].data, "?lit$123$");
+eq("attr decoded", t.querySelector("b").getAttribute("title"), "q&r");
+eq("outer", t.querySelector("b").outerHTML, '<b class="x" title="q&amp;r">bold</b>');
+var tpl = document.createElement("template");
+tpl.innerHTML = "<span>x</span><!--m-->";
+eq("template content", tpl.content.childNodes.length, 2);
+eq("template clone", document.importNode(tpl.content, true).firstChild.tagName, "SPAN");
+var w = document.createTreeWalker(tpl.content, 128);
+eq("walker comment", w.nextNode() && w.currentNode.data, "m");
+var d = new DOMParser().parseFromString("<html><head><title>T</title></head><body><i>it</i></body></html>", "text/html");
+eq("domparser", d.body.firstChild.tagName, "I");
+eq("domparser title", d.title, "T");
+document.getElementById("out").textContent = fails.length ? fails.join("; ") : "parse ok";
+console.log(document.getElementById("out").textContent);
+</script></body></html>

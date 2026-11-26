@@ -1,0 +1,241 @@
+# ui.ling - Horizon's share of the Ling design system (LingStationX / LingModeler / LingDev):
+# egui-dark chrome, square corners, line work (outline + hatch + corner brackets), tile lettering,
+# the ROYGBIV key palette. Colours are packed numbers r*65536 + g*256 + b.
+# Colour keys: call blue = in / out (the address, links)   bind yellow = kept things (bookmarks)
+#              mod violet = identity (private mode)          ctl green = live (scripts)   asm red = danger
+
+fn C_BG() { return 1776411.0 }           # 27,27,27   app ground
+fn C_DEEP() { return 657930.0 }          # 10,10,10   the address field
+fn C_VIEW() { return 1118481.0 }         # 17,17,17   behind the page
+fn C_LINE() { return 3947580.0 }         # 60,60,60
+fn C_LINE_SOFT() { return 2763826.0 }    # 42,44,50
+fn C_TEXT() { return 13488344.0 }        # 205,208,216
+fn C_DIM() { return 9212056.0 }          # 140,144,152
+fn C_FAINT() { return 5592405.0 }        # 85,85,85
+fn C_STRONG() { return 16119285.0 }      # 245,245,245
+fn C_WHITE() { return 16777215.0 }
+fn C_RED() { return 15551031.0 }         # 237,74,55
+fn C_ORANGE() { return 16225310.0 }      # 247,148,30
+fn C_YELLOW() { return 16242758.0 }      # 247,216,70
+fn C_GREEN() { return 4573296.0 }        # 69,200,112
+fn C_BLUE() { return 3910379.0 }         # 59,170,235
+fn C_INDIGO() { return 4875480.0 }       # 74,100,216
+fn C_VIOLET() { return 10114006.0 }      # 154,83,214
+
+fn c_r(c) { return floor(c / 65536.0) }
+fn c_g(c) { return floor(c / 256.0) % 256.0 }
+fn c_b(c) { return c % 256.0 }
+fn c_rgb(r, g, b) { return floor(max(0.0, min(255.0, r))) * 65536.0 + floor(max(0.0, min(255.0, g))) * 256.0 + floor(max(0.0, min(255.0, b))) }
+fn c_mix(a, b, t) { return c_rgb(c_r(a) + (c_r(b) - c_r(a)) * t, c_g(a) + (c_g(b) - c_g(a)) * t, c_b(a) + (c_b(b) - c_b(a)) * t) }
+# perceived brightness 0..255
+fn c_lum(c) { return c_r(c) * 0.299 + c_g(c) * 0.587 + c_b(c) * 0.114 }
+
+# ROYGBIV by index (bookmark keys)
+fn c_pal(i) {
+    bind k = floor(i) % 7.0
+    if k < 0.5 { return C_RED() }
+    if k < 1.5 { return C_ORANGE() }
+    if k < 2.5 { return C_YELLOW() }
+    if k < 3.5 { return C_GREEN() }
+    if k < 4.5 { return C_BLUE() }
+    if k < 5.5 { return C_INDIGO() }
+    return C_VIOLET()
+}
+
+# the design-system key colours, lifted 22% toward white so they read on the black ground
+fn ds_col(key) {
+    if key == "asm" { return c_mix(c_rgb(229.0, 56.0, 59.0), C_WHITE(), 0.22) }
+    if key == "bind" { return c_mix(c_rgb(209.0, 155.0, 0.0), C_WHITE(), 0.22) }
+    if key == "ctl" { return c_mix(c_rgb(42.0, 157.0, 73.0), C_WHITE(), 0.22) }
+    if key == "call" { return c_mix(c_rgb(31.0, 111.0, 214.0), C_WHITE(), 0.22) }
+    if key == "func" { return c_mix(c_rgb(75.0, 63.0, 196.0), C_WHITE(), 0.22) }
+    if key == "mod" { return c_mix(c_rgb(155.0, 63.0, 201.0), C_WHITE(), 0.22) }
+    return c_mix(c_rgb(86.0, 101.0, 122.0), C_WHITE(), 0.22)
+}
+
+fn ui_font() { return st_get("font", 0.0) }
+fn ui_text_w(size, s) { return font_width(ui_font(), size, s) }
+fn ui_text(x, y, size, c, s) { px_text(ui_font(), x, y, size, c, s) }
+
+# ── line work ──
+
+fn ds_hatch(x, y, w, h, col, ang, sp, a) {
+    if w < 1.0 || h < 1.0 { return 0.0 }
+    px_hatch(x, y, w, h, col, ang, max(1.0, sp), a)
+    return 0.0
+}
+
+fn ds_brackets(x, y, w, h, n, col) {
+    px_hline(x, y, n, col)
+    px_vline(x, y, n, col)
+    px_hline(x + w - n, y, n, col)
+    px_vline(x + w - 1.0, y, n, col)
+    px_hline(x, y + h - 1.0, n, col)
+    px_vline(x, y + h - n, n, col)
+    px_hline(x + w - n, y + h - 1.0, n, col)
+    px_vline(x + w - 1.0, y + h - n, n, col)
+    return 0.0
+}
+
+# a word in one frame, one capital per cell (the small form of LingDev's ds_word); returns the width
+fn ds_word(x, y, s, text, col, on) {
+    bind n = str_len(text)
+    bind wd = n * (s + 1.0) - 1.0
+    if on { ds_hatch(x + 1.0, y + 1.0, wd - 2.0, s - 2.0, col, 45.0, 3.0, 0.6) }
+    px_outline(x, y, wd, s, col, 0.55)
+    bind fs = min((s - 3.0) / 0.66, (s + 0.5) / 0.78)
+    bind txt = sel(on, C_WHITE(), c_mix(col, C_WHITE(), 0.3))
+    bind i = 0.0
+    bind up = ""
+    bind gw = 0.0
+    while i < n {
+        bind up = str_upper(str_slice(text, i, 1.0))
+        if up != " " {
+            bind gw = ui_text_w(fs, up)
+            px_text(ui_font(), x + i * (s + 1.0) + (s - gw) * 0.5, y + (s - fs * 0.66) * 0.5 - fs * 0.22, fs, txt, up)
+        }
+        bind i = i + 1.0
+    }
+    return n * (s + 1.0)
+}
+fn ds_word_w(s, text) { return str_len(text) * (s + 1.0) }
+
+# filled triangle by scanlines (the same g_tri the sibling apps use)
+fn g_tri(x0, y0, x1, y1, x2, y2, c) {
+    bind ay = y0
+    bind by = y1
+    bind cy = y2
+    bind ax = x0
+    bind bx = x1
+    bind cx = x2
+    bind t = 0.0
+    if by < ay { bind t = ay  bind ay = by  bind by = t  bind t = ax  bind ax = bx  bind bx = t }
+    if cy < ay { bind t = ay  bind ay = cy  bind cy = t  bind t = ax  bind ax = cx  bind cx = t }
+    if cy < by { bind t = by  bind by = cy  bind cy = t  bind t = bx  bind bx = cx  bind cx = t }
+    if cy - ay > 4000.0 || ay < 0.0 - 4000.0 { return 0.0 }
+    bind y = floor(ay)
+    bind yend = ceil(cy)
+    bind sy = 0.0
+    bind xa = 0.0
+    bind xb = 0.0
+    while y <= yend {
+        bind sy = y + 0.5
+        if sy >= ay && sy <= cy {
+            bind xa = ax
+            if cy - ay > 0.0001 { bind xa = ax + (cx - ax) * (sy - ay) / (cy - ay) }
+            bind xb = ax
+            if sy < by {
+                if by - ay > 0.0001 { bind xb = ax + (bx - ax) * (sy - ay) / (by - ay) }
+            } else {
+                bind xb = bx
+                if cy - by > 0.0001 { bind xb = bx + (cx - bx) * (sy - by) / (cy - by) }
+            }
+            px_hline(round(min(xa, xb)), y, max(1.0, round(max(xa, xb)) - round(min(xa, xb))), c)
+        }
+        bind y = y + 1.0
+    }
+    return 0.0
+}
+
+# ── icons (the shapes LingDev / LingModeler draw) ──
+
+fn icon_draw(name, cx, cy, size, c) {
+    bind h = size * 0.5
+    bind k = 0.0
+    bind a0 = 0.0
+    bind a1 = 0.0
+    if name == "back" {
+        g_tri(cx + h * 0.4, cy - h * 0.65, cx + h * 0.4, cy + h * 0.65, cx - h * 0.55, cy, c)
+    } else if name == "forward" {
+        g_tri(cx - h * 0.4, cy - h * 0.65, cx - h * 0.4, cy + h * 0.65, cx + h * 0.55, cy, c)
+    } else if name == "refresh" {
+        px_ring(cx, cy, h * 0.7, c)
+        g_tri(cx + h * 0.4, cy - h * 0.95, cx + h * 0.95, cy - h * 0.25, cx + h * 0.05, cy - h * 0.25, c)
+    } else if name == "stop" {
+        px_line(cx - h * 0.6, cy - h * 0.6, cx + h * 0.6, cy + h * 0.6, c)
+        px_line(cx - h * 0.6, cy + h * 0.6, cx + h * 0.6, cy - h * 0.6, c)
+        px_line(cx - h * 0.6 + 1.0, cy - h * 0.6, cx + h * 0.6 + 1.0, cy + h * 0.6, c)
+        px_line(cx - h * 0.6 + 1.0, cy + h * 0.6, cx + h * 0.6 + 1.0, cy - h * 0.6, c)
+    } else if name == "home" {
+        g_tri(cx - h, cy, cx + h, cy, cx, cy - h * 0.9, c)
+        px_rect(cx - h * 0.6, cy, h * 1.2, h * 0.85, c)
+        px_rect(cx - h * 0.15, cy + h * 0.3, h * 0.3, h * 0.55, C_BG())
+    } else if name == "star" || name == "star_on" {
+        # five points; filled = a pentagon fan plus the five tips
+        bind ri = h * 0.42
+        if name == "star_on" {
+            while k < 5.0 {
+                bind a0 = k * 1.25664 - 1.5708
+                bind a1 = a0 + 1.25664
+                g_tri(cx, cy, cx + cos(a0 + 0.62832) * ri, cy + sin(a0 + 0.62832) * ri, cx + cos(a1 + 0.62832) * ri, cy + sin(a1 + 0.62832) * ri, c)
+                g_tri(cx + cos(a0) * h, cy + sin(a0) * h, cx + cos(a0 - 0.62832) * ri, cy + sin(a0 - 0.62832) * ri, cx + cos(a0 + 0.62832) * ri, cy + sin(a0 + 0.62832) * ri, c)
+                bind k = k + 1.0
+            }
+        } else {
+            while k < 5.0 {
+                bind a0 = k * 1.25664 - 1.5708
+                px_line(cx + cos(a0) * h, cy + sin(a0) * h, cx + cos(a0 + 0.62832) * ri, cy + sin(a0 + 0.62832) * ri, c)
+                px_line(cx + cos(a0 + 0.62832) * ri, cy + sin(a0 + 0.62832) * ri, cx + cos(a0 + 1.25664) * h, cy + sin(a0 + 1.25664) * h, c)
+                bind k = k + 1.0
+            }
+        }
+    } else if name == "bars" {
+        px_rect(cx - h * 0.8, cy - h * 0.6, h * 1.6, 1.5, c)
+        px_rect(cx - h * 0.8, cy - 0.5, h * 1.6, 1.5, c)
+        px_rect(cx - h * 0.8, cy + h * 0.55, h * 1.6, 1.5, c)
+    } else if name == "lock" {
+        px_rect(cx - h * 0.6, cy - h * 0.1, h * 1.2, h * 0.95, c)
+        px_ring(cx, cy - h * 0.4, h * 0.4, c)
+    } else if name == "globe" {
+        px_ring(cx, cy, h * 0.85, c)
+        px_line(cx - h * 0.85, cy, cx + h * 0.85, cy, c)
+        px_line(cx, cy - h * 0.85, cx, cy + h * 0.85, c)
+        px_line(cx - h * 0.4, cy - h * 0.75, cx - h * 0.4, cy + h * 0.75, c)
+        px_line(cx + h * 0.4, cy - h * 0.75, cx + h * 0.4, cy + h * 0.75, c)
+    } else if name == "search" {
+        px_ring(cx - h * 0.2, cy - h * 0.2, h * 0.55, c)
+        px_line(cx + h * 0.2, cy + h * 0.2, cx + h * 0.8, cy + h * 0.8, c)
+        px_line(cx + h * 0.25, cy + h * 0.15, cx + h * 0.85, cy + h * 0.75, c)
+    } else if name == "chev_d" {
+        g_tri(cx - h * 0.65, cy - h * 0.4, cx + h * 0.65, cy - h * 0.4, cx, cy + h * 0.55, c)
+    } else if name == "mask" {
+        # private mode: two eye holes in a band
+        px_outline(cx - h, cy - h * 0.45, h * 2.0, h * 0.9, c, 1.0)
+        px_disc(cx - h * 0.45, cy, h * 0.25, c)
+        px_disc(cx + h * 0.45, cy, h * 0.25, c)
+    }
+    return 0.0
+}
+
+# ── widgets (immediate mode, LingDev's u_icon_button / u_chip in this program's terms) ──
+# Each takes the pointer and the click of this frame; returns true when clicked.
+
+# an icon button: ink outline at rest, key-colour hatch + brackets on hover, `on` = toggled (hatched)
+fn ui_icon_btn(x, y, w, h, icon, col, on, enabled, mx, my, click) {
+    bind hot = enabled && inside(mx, my, x, y, w, h)
+    bind kc = sel(on || hot, col, ds_col("ink"))
+    px_rect(x, y, w, h, c_mix(C_BG(), 0.0, 0.35))
+    if on { ds_hatch(x + 1.0, y + 1.0, w - 2.0, h - 2.0, col, 45.0, 5.0, 0.22) }
+    if hot { ds_hatch(x + 1.0, y + 1.0, w - 2.0, h - 2.0, col, 45.0, 4.0, 0.3) }
+    px_outline(x, y, w, h, kc, sel(!enabled, 0.3, sel(hot || on, 0.95, 0.6)))
+    if hot || on { ds_brackets(x, y, w, h, min(5.0, h * 0.3), col) }
+    bind ic = sel(enabled, sel(hot || on, C_STRONG(), C_TEXT()), C_FAINT())
+    if icon == "star_on" { bind ic = C_YELLOW() }
+    icon_draw(icon, x + w * 0.5, y + h * 0.5, 14.0, ic)
+    return hot && click
+}
+
+# a bookmark chip: a ROYGBIV key square, the title, hatched on hover
+fn ui_chip(x, y, w, h, label, key, mx, my, click) {
+    bind hot = inside(mx, my, x, y, w, h)
+    if hot {
+        ds_hatch(x + 1.0, y + 1.0, w - 2.0, h - 2.0, key, 45.0, 4.0, 0.3)
+        px_outline(x, y, w, h, key, 0.9)
+        ds_brackets(x, y, w, h, 4.0, key)
+    }
+    px_rect(x + 7.0, y + floor(h / 2.0) - 3.0, 6.0, 6.0, key)
+    px_clip(x + 18.0, y, w - 22.0, h)
+    ui_text(x + 18.0, y + floor((h - 13.0) / 2.0) - 1.0, 13.0, sel(hot, C_STRONG(), C_TEXT()), label)
+    px_unclip()
+    return hot && click
+}

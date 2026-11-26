@@ -1,0 +1,642 @@
+# Selecting, copying and saving: text selection on the page (drag, double-click a word,
+# Ctrl+A), the clipboard (Ctrl+C / X / V / A in the page, the address field and text fields),
+# the right-click menu (links, pictures, videos, fields, the selection, the page) and downloads
+# (saved in the background into the Downloads folder; the status line says how it went).
+#
+# A selection runs between two places in the display list: [item, character] for its anchor
+# (sel_ak / sel_ac, where the drag began) and its focus (sel_bk / sel_bc). Items are in reading
+# order, so everything between the two is selected. It is let go when the page is laid out again.
+
+fn SEL_COL() { return 3381759.0 }   # #3399ff, drawn see-through under the text
+
+fn sel_clear() {
+    st_set("sel_on", 0.0)
+    return 0.0
+}
+
+fn sel_is_text(k) {
+    bind kd = st_lget("d_k", k)
+    return kd == 1.0 || kd == 2.0
+}
+
+# the page point under the window point (fixed items count from the view's top)
+fn sel_page_y(k, my) { return my - page_top() + sel(st_lget("d_f", k) > 0.5, 0.0, st_get("scroll", 0.0)) }
+
+# which character of text item k the page x falls before
+fn sel_char_at(k, px) {
+    bind t = st_lget("d_t", k)
+    bind s = st_lget("d_s", k)
+    bind x0 = st_lget("d_x", k)
+    bind n = str_len(t)
+    bind q = 0.0
+    bind prev = 0.0
+    bind wq = 0.0
+    while q < n {
+        bind wq = font_width(ly_font(), s, str_slice(t, 0.0, q + 1.0))
+        if px < x0 + (prev + wq) / 2.0 { return q }
+        bind prev = wq
+        bind q = q + 1.0
+    }
+    return n
+}
+
+# the text item nearest the window point, as [item, character]; [] when the page has no text
+fn sel_hit(mx, my) {
+    bind px = mx - PAD()
+    bind n = st_get("d_count", 0.0)
+    bind best = 0.0 - 1.0
+    bind bestd = 0.0
+    bind k = 0.0
+    bind py = 0.0
+    bind x = 0.0
+    bind y = 0.0
+    bind dx = 0.0
+    bind dy = 0.0
+    bind dd = 0.0
+    while k < n {
+        if sel_is_text(k) {
+            bind py = sel_page_y(k, my)
+            bind x = st_lget("d_x", k)
+            bind y = st_lget("d_y", k)
+            bind dy = sel(py < y, y - py, sel(py > y + st_lget("d_h", k), py - y - st_lget("d_h", k), 0.0))
+            bind dx = sel(px < x, x - px, sel(px > x + st_lget("d_w", k), px - x - st_lget("d_w", k), 0.0))
+            # the same line counts far more than the same column
+            bind dd = dy * 8.0 + dx
+            if best < 0.0 || dd < bestd {
+                bind best = k
+                bind bestd = dd
+            }
+        }
+        bind k = k + 1.0
+    }
+    if best < 0.0 { return [] }
+    return [best, sel_char_at(best, px)]
+}
+
+# the selection in reading order: [k0, c0, k1, c1]
+fn sel_span() {
+    bind ak = st_get("sel_ak", 0.0)
+    bind ac = st_get("sel_ac", 0.0)
+    bind bk = st_get("sel_bk", 0.0)
+    bind bc = st_get("sel_bc", 0.0)
+    if bk < ak || (bk == ak && bc < ac) { return [bk, bc, ak, ac] }
+    return [ak, ac, bk, bc]
+}
+
+# the characters of item k inside the selection: [from, to], or [] when none
+fn sel_part(k) {
+    if st_get("sel_on", 0.0) < 0.5 || !sel_is_text(k) { return [] }
+    bind sp = sel_span()
+    bind k0 = list_get(sp, 0.0)
+    bind k1 = list_get(sp, 2.0)
+    if k < k0 || k > k1 { return [] }
+    bind n = str_len(st_lget("d_t", k))
+    bind c0 = sel(k == k0, list_get(sp, 1.0), 0.0)
+    bind c1 = sel(k == k1, list_get(sp, 3.0), n)
+    if c1 <= c0 { return [] }
+    return [c0, c1]
+}
+
+# the highlight under text item k (drawn at window position x, y, before its text)
+fn sel_draw(k, x, y, ih) {
+    bind part = sel_part(k)
+    if len(part) < 2.0 { return 0.0 }
+    bind t = st_lget("d_t", k)
+    bind s = st_lget("d_s", k)
+    bind c0 = list_get(part, 0.0)
+    bind c1 = list_get(part, 1.0)
+    bind off = font_width(ly_font(), s, str_slice(t, 0.0, c0))
+    bind wd = font_width(ly_font(), s, str_slice(t, c0, c1 - c0))
+    # the space after a fully selected word is part of the selection too
+    bind sp = sel_span()
+    if c1 == str_len(t) && k < list_get(sp, 2.0) { bind wd = wd + s * 0.28 }
+    px_rect(x + off, y, wd, ih, SEL_COL(), 0.38)
+    return 0.0
+}
+
+# the selected text: words joined by spaces, lines by line breaks
+fn sel_text() {
+    if st_get("sel_on", 0.0) < 0.5 { return "" }
+    bind sp = sel_span()
+    bind out = ""
+    bind k = list_get(sp, 0.0)
+    bind last_y = 0.0 - 1.0
+    bind last_x = 0.0
+    bind part = []
+    while k <= list_get(sp, 2.0) {
+        bind part = sel_part(k)
+        if len(part) >= 2.0 {
+            if last_y >= 0.0 {
+                if abs(st_lget("d_y", k) - last_y) > st_lget("d_s", k) * 0.5 {
+                    bind out = out + "\n"
+                } else if st_lget("d_x", k) - last_x > 1.0 {
+                    bind out = out + " "
+                }
+            }
+            bind out = out + str_slice(st_lget("d_t", k), list_get(part, 0.0), list_get(part, 1.0) - list_get(part, 0.0))
+            bind last_y = st_lget("d_y", k)
+            bind last_x = st_lget("d_x", k) + st_lget("d_w", k)
+        }
+        bind k = k + 1.0
+    }
+    return out
+}
+
+fn sel_all() {
+    bind n = st_get("d_count", 0.0)
+    bind first = 0.0 - 1.0
+    bind last = 0.0 - 1.0
+    bind k = 0.0
+    while k < n {
+        if sel_is_text(k) {
+            if first < 0.0 { bind first = k }
+            bind last = k
+        }
+        bind k = k + 1.0
+    }
+    if first < 0.0 { return 0.0 }
+    st_set("sel_ak", first)
+    st_set("sel_ac", 0.0)
+    st_set("sel_bk", last)
+    st_set("sel_bc", str_len(st_lget("d_t", last)))
+    st_set("sel_on", 1.0)
+    return 0.0
+}
+
+# ── the mouse on the page: a press starts a possible drag; a release without moving is a click ──
+
+fn sel_press(mx, my, lk) {
+    st_set("sel_down", 1.0)
+    st_set("sel_px", mx)
+    st_set("sel_py", my)
+    st_set("sel_lk", lk)
+    st_set("sel_moved", 0.0)
+    bind hit = sel_hit(mx, my)
+    st_set("sel_anchor", hit)
+    return 0.0
+}
+
+# every frame: extend a drag, or turn the release into a click (or a double-click's word)
+fn sel_update(mx, my, down, h) {
+    if st_get("sel_down", 0.0) < 0.5 { return 0.0 }
+    bind px = st_get("sel_px", 0.0)
+    bind py = st_get("sel_py", 0.0)
+    if down {
+        if st_get("sel_moved", 0.0) < 0.5 && abs(mx - px) + abs(my - py) > 5.0 {
+            bind a = st_get("sel_anchor", [])
+            if len(a) >= 2.0 {
+                st_set("sel_moved", 1.0)
+                st_set("sel_ak", list_get(a, 0.0))
+                st_set("sel_ac", list_get(a, 1.0))
+                st_set("sel_on", 1.0)
+            }
+        }
+        if st_get("sel_moved", 0.0) > 0.5 {
+            bind b = sel_hit(mx, my)
+            if len(b) >= 2.0 {
+                st_set("sel_bk", list_get(b, 0.0))
+                st_set("sel_bc", list_get(b, 1.0))
+            }
+            # dragging past the view's edge scrolls
+            if my > h - STATUS_H() - 16.0 { scroll_by(14.0) }
+            if my < page_top() + 16.0 { scroll_by(0.0 - 14.0) }
+        }
+        return 0.0
+    }
+    # released
+    st_set("sel_down", 0.0)
+    if st_get("sel_moved", 0.0) > 0.5 { return 0.0 }
+    bind now = p_now()
+    bind a = st_get("sel_anchor", [])
+    if now - st_get("sel_last_up", 0.0) < 0.4 && len(a) >= 2.0 && sel_is_text(list_get(a, 0.0)) && abs(mx - st_get("sel_last_x", 0.0)) < 6.0 {
+        # a double-click: the word
+        st_set("sel_ak", list_get(a, 0.0))
+        st_set("sel_ac", 0.0)
+        st_set("sel_bk", list_get(a, 0.0))
+        st_set("sel_bc", str_len(st_lget("d_t", list_get(a, 0.0))))
+        st_set("sel_on", 1.0)
+        st_set("sel_last_up", 0.0)
+        return 0.0
+    }
+    st_set("sel_last_up", now)
+    st_set("sel_last_x", mx)
+    sel_clear()
+    page_click(px, py, st_get("sel_lk", 0.0 - 1.0))
+    return 0.0
+}
+
+# ── the clipboard ──
+
+fn clip_copy(t) {
+    if t == "" { return 0.0 }
+    clipboard_set(t)
+    set_status("copied " + num_str(str_len(t)) + " characters")
+    return 0.0
+}
+
+# Ctrl+C / X / V / A where the keyboard is: the address field, a text field, or the page
+fn clip_keys(bar_focused, ff) {
+    bind c = key_pressed("c")
+    bind x = key_pressed("x")
+    bind v = key_pressed("v")
+    bind a = key_pressed("a")
+    if !(c || x || v || a) { return 0.0 }
+    if bar_focused {
+        bind cur = p_text_poll()
+        if c || x { clip_copy(cur) }
+        if x { p_text_set("") }
+        if v { p_text_set(cur + str_replace(str_replace(clipboard_get(), "\r", ""), "\n", "")) }
+        if a { clip_copy(cur) }
+        st_set("bar_text", p_text_poll())
+        return 0.0
+    }
+    if ff >= 0.0 && f_is_text(ff) {
+        bind cur = f_value(ff)
+        if c || x { clip_copy(cur) }
+        if x { field_set(ff, "") }
+        if v && dc_paste_wanted(ff) {
+            # a picture copied after the last text, in Discord's message box: it becomes an attachment
+            dc_paste_image(ff)
+            return 0.0
+        }
+        if v {
+            bind add = str_replace(clipboard_get(), "\r", "")
+            if f_type(ff) != "textarea" { bind add = str_replace(add, "\n", " ") }
+            field_set(ff, cur + add)
+        }
+        return 0.0
+    }
+    if c { clip_copy(sel_text()) }
+    if a { sel_all() }
+    return 0.0
+}
+
+# a text field's value set from outside the keyboard (paste, cut)
+fn field_set(node, v) {
+    f_set_value(node, v)
+    if st_get("ffocus", 0.0 - 1.0) == node { p_text_set(v) }
+    js_dispatch(node, "input")
+    return 0.0
+}
+
+# ── downloads ──
+
+# the name to save an address under: its last path part, else a plain one
+fn dl_name(u) {
+    if str_starts_with(u, "data:") {
+        bind ty = str_lower(str_slice(u, 5.0, max(0.0, str_find(u, ";") - 5.0)))
+        bind ext = "bin"
+        if str_find(ty, "png") >= 0.0 { bind ext = "png" }
+        if str_find(ty, "jpeg") >= 0.0 || str_find(ty, "jpg") >= 0.0 { bind ext = "jpg" }
+        if str_find(ty, "gif") >= 0.0 { bind ext = "gif" }
+        if str_find(ty, "svg") >= 0.0 { bind ext = "svg" }
+        if str_find(ty, "webp") >= 0.0 { bind ext = "webp" }
+        return "image." + ext
+    }
+    bind p = u
+    bind q = str_find(p, "?")
+    if q >= 0.0 { bind p = str_slice(p, 0.0, q) }
+    bind q = str_find(p, "#")
+    if q >= 0.0 { bind p = str_slice(p, 0.0, q) }
+    bind parts = str_split(p, "/")
+    bind name = url_decode(list_get(parts, len(parts) - 1.0))
+    if name == "" || len(parts) <= 3.0 { bind name = "download.html" }
+    # characters Windows does not allow in names
+    bind bad = "\\/:*?\"<>|"
+    bind k = 0.0
+    while k < str_len(bad) {
+        bind name = str_replace(name, str_slice(bad, k, 1.0), "_")
+        bind k = k + 1.0
+    }
+    return name
+}
+
+# a free path in the Downloads folder for `name` (name (1).ext, name (2).ext ...)
+fn dl_path(name) {
+    bind dir = p_downloads_dir()
+    bind dot = 0.0 - 1.0
+    bind k = str_len(name) - 1.0
+    while k > 0.0 && dot < 0.0 {
+        if str_slice(name, k, 1.0) == "." { bind dot = k }
+        bind k = k - 1.0
+    }
+    bind stem = sel(dot > 0.0, str_slice(name, 0.0, dot), name)
+    bind ext = sel(dot > 0.0, str_slice(name, dot, str_len(name)), "")
+    bind path = dir + "/" + name
+    bind n = 1.0
+    while file_exists(path) && n < 1000.0 {
+        bind path = dir + "/" + stem + " (" + num_str(n) + ")" + ext
+        bind n = n + 1.0
+    }
+    return path
+}
+
+fn dl_start(u) {
+    if u == "" { return 0.0 }
+    # a YouTube video: LingOS saves it itself (youtube.ling's Save dialog), elsewhere yt-dlp does
+    if yt_is_watch(u) && p_yt_save_ok() { return ya_download("about:youtube/dl?v=" + yt_id_of(u) + "&as=mp4") }
+    if yt_is_watch(u) { return yt_save(u) }
+    bind path = dl_path(dl_name(u))
+    bind job = p_file_fetch(u, path)
+    if job < 0.0 {
+        set_status("saving is not available here")
+        return 0.0
+    }
+    st_lpush("dl_jobs", job)
+    st_lpush("dl_paths", path)
+    set_status("saving " + path + " ...")
+    return 0.0
+}
+
+# a YouTube video: the copy already played, else yt-dlp straight into Downloads
+fn yt_save(u) {
+    bind cached = p_temp_dir() + "/yt-" + yt_id_of(u) + ".mp4"
+    bind path = dl_path("youtube-" + yt_id_of(u) + ".mp4")
+    if file_exists(cached) && file_size(cached) > 1000.0 {
+        copy_file(cached, path)
+        set_status("saved " + path + " (" + dl_size(file_size(path)) + ")")
+        return 0.0
+    }
+    bind node = 0.0 - 1.0 - st_llen("yts_jobs")
+    st_set("ytout:" + num_str(node), path)
+    bind j = yt_run(node, u, false)
+    if j < 0.0 {
+        set_status("saving YouTube videos needs yt-dlp (pip install yt-dlp)")
+        return 0.0
+    }
+    st_lpush("yts_jobs", j)
+    st_lpush("yts_paths", path)
+    set_status("saving " + path + " with yt-dlp ...")
+    return 0.0
+}
+
+fn yt_save_poll() {
+    bind n = st_llen("yts_jobs")
+    if n < 0.5 { return 0.0 }
+    bind kj = []
+    bind kp = []
+    bind k = 0.0
+    while k < n {
+        bind r = p_proc_poll(st_lget("yts_jobs", k))
+        bind path = st_lget("yts_paths", k)
+        if r < 0.0 - 1.5 {
+            bind kj = list_push(kj, st_lget("yts_jobs", k))
+            bind kp = list_push(kp, path)
+        } else if r == 0.0 && file_exists(path) {
+            set_status("saved " + path + " (" + dl_size(file_size(path)) + ")")
+        } else {
+            set_status("yt-dlp could not save this video (see " + path + ".log)")
+        }
+        bind k = k + 1.0
+    }
+    st_lclear("yts_jobs")
+    st_lclear("yts_paths")
+    bind k = 0.0
+    while k < len(kj) {
+        st_lpush("yts_jobs", list_get(kj, k))
+        st_lpush("yts_paths", list_get(kp, k))
+        bind k = k + 1.0
+    }
+    return 0.0
+}
+
+# downloads that finished since the last frame
+fn dl_poll() {
+    yt_save_poll()
+    bind n = st_llen("dl_jobs")
+    if n < 0.5 { return 0.0 }
+    bind kj = []
+    bind kp = []
+    bind k = 0.0
+    bind r = 0.0
+    while k < n {
+        bind r = p_file_job(st_lget("dl_jobs", k))
+        if r == 0.0 - 2.0 {
+            bind kj = list_push(kj, st_lget("dl_jobs", k))
+            bind kp = list_push(kp, st_lget("dl_paths", k))
+        } else if r < 0.0 {
+            set_status("could not save " + st_lget("dl_paths", k))
+        } else {
+            set_status("saved " + st_lget("dl_paths", k) + " (" + dl_size(r) + ")")
+        }
+        bind k = k + 1.0
+    }
+    st_lclear("dl_jobs")
+    st_lclear("dl_paths")
+    bind k = 0.0
+    while k < len(kj) {
+        st_lpush("dl_jobs", list_get(kj, k))
+        st_lpush("dl_paths", list_get(kp, k))
+        bind k = k + 1.0
+    }
+    return 0.0
+}
+
+fn dl_size(b) {
+    if b >= 1048576.0 { return num_str(floor(b / 104857.6) / 10.0) + " MB" }
+    if b >= 1024.0 { return num_str(floor(b / 1024.0)) + " KB" }
+    return num_str(b) + " bytes"
+}
+
+# ── the right-click menu ──
+# cm_items: [[label, action, argument] ...]; a label of "-" is a separator
+
+fn CM_ROW() { return 26.0 }
+
+fn cm_add(items, label, action, arg) { return list_push(items, [label, action, arg]) }
+
+fn cm_open(mx, my, lk) {
+    bind items = []
+    bind it = item_at(mx, my)
+    bind kind = sel(it >= 0.0, st_lget("d_k", it), 0.0 - 1.0)
+    if lk >= 0.0 {
+        bind href = url_resolve(st_get("url", ""), st_lget("l_href", lk))
+        if href != "" {
+            bind items = cm_add(items, "Open link", "open", href)
+            bind items = cm_add(items, "Copy link address", "copy", href)
+            bind items = cm_add(items, "Save link as file", "save", href)
+            bind items = cm_add(items, "-", "", "")
+        }
+    }
+    if kind == 3.0 || kind == 10.0 {
+        bind u = st_lget("d_u", it)
+        if u != "" && !str_starts_with(u, "svg:") {
+            bind items = cm_add(items, "Open image", "open", u)
+            bind items = cm_add(items, "Copy image address", "copy", u)
+            bind items = cm_add(items, "Save image", "save", u)
+            bind items = cm_add(items, "-", "", "")
+        }
+    }
+    if kind == 11.0 && st_lget("d_u", it) != "" {
+        bind what = sel(n_tag(st_lget("d_n", it)) == "audio", "audio", "video")
+        bind items = cm_add(items, "Open " + what, "open", st_lget("d_u", it))
+        bind items = cm_add(items, "Copy " + what + " address", "copy", st_lget("d_u", it))
+        bind items = cm_add(items, "Save " + what, "save", st_lget("d_u", it))
+        if st_lget("d_t", it) != "" && what == "video" { bind items = cm_add(items, "Save poster image", "save", st_lget("d_t", it)) }
+        bind items = cm_add(items, "-", "", "")
+    }
+    if kind == 6.0 && f_is_text(st_lget("d_n", it)) {
+        bind node = st_lget("d_n", it)
+        bind items = cm_add(items, "Cut", "fcut", num_str(node))
+        bind items = cm_add(items, "Copy", "fcopy", num_str(node))
+        bind items = cm_add(items, "Paste", "fpaste", num_str(node))
+        bind items = cm_add(items, "-", "", "")
+    }
+    if st_get("sel_on", 0.0) > 0.5 && sel_text() != "" {
+        bind t = sel_text()
+        bind items = cm_add(items, "Copy", "copy", t)
+        bind shortt = sel(str_len(t) > 24.0, str_slice(t, 0.0, 24.0) + "...", t)
+        bind items = cm_add(items, "Search for \"" + str_replace(shortt, "\n", " ") + "\"", "search", t)
+        bind items = cm_add(items, "-", "", "")
+    }
+    # a YouTube video (a link to one, its player, or the watch page): Download video / audio
+    bind items = ya_cm_items(items, it, lk)
+    bind items = vault_cm_items(items, it, lk)
+    bind items = cm_add(items, "Back", "back", "")
+    bind items = cm_add(items, "Forward", "forward", "")
+    bind items = cm_add(items, "Reload", "reload", "")
+    bind items = cm_add(items, "Select all", "selall", "")
+    if !str_starts_with(st_get("url", ""), "about:") { bind items = cm_add(items, "Save page as file", "save", st_get("url", "")) }
+    bind items = cm_add(items, "Copy page address", "copy", st_get("url", ""))
+    if vault_on() { bind items = cm_add(items, "Open vault", "vault_manage", "") }
+    st_set("cm_items", items)
+    st_set("cm_x", mx)
+    st_set("cm_y", my)
+    st_set("cm_on", 1.0)
+    return 0.0
+}
+
+# the address field's own menu
+fn cm_open_bar(mx, my) {
+    bind items = []
+    bind items = cm_add(items, "Cut", "bcut", "")
+    bind items = cm_add(items, "Copy", "bcopy", "")
+    bind items = cm_add(items, "Paste", "bpaste", "")
+    bind items = cm_add(items, "Paste and go", "bgo", "")
+    st_set("cm_items", items)
+    st_set("cm_x", mx)
+    st_set("cm_y", my)
+    st_set("cm_on", 1.0)
+    return 0.0
+}
+
+fn cm_on() { return st_get("cm_on", 0.0) > 0.5 }
+
+# the menu's box in the window: [x, y, w, h] (kept inside it)
+fn cm_box(w, h) {
+    bind items = st_get("cm_items", [])
+    bind mw = 120.0
+    bind k = 0.0
+    while k < len(items) {
+        bind mw = max(mw, ui_text_w(13.0, list_get(list_get(items, k), 0.0)) + 44.0)
+        bind k = k + 1.0
+    }
+    bind mh = 0.0
+    bind k = 0.0
+    while k < len(items) {
+        bind mh = mh + sel(list_get(list_get(items, k), 0.0) == "-", 9.0, CM_ROW())
+        bind k = k + 1.0
+    }
+    bind mh = mh + 8.0
+    bind x = min(st_get("cm_x", 0.0), w - mw - 4.0)
+    bind y = st_get("cm_y", 0.0)
+    if y + mh > h - 4.0 { bind y = max(4.0, y - mh) }
+    return [x, y, mw, mh]
+}
+
+# the row under the pointer, or -1
+fn cm_row_at(mx, my, w, h) {
+    bind b = cm_box(w, h)
+    if !inside(mx, my, list_get(b, 0.0), list_get(b, 1.0), list_get(b, 2.0), list_get(b, 3.0)) { return 0.0 - 1.0 }
+    bind items = st_get("cm_items", [])
+    bind y = list_get(b, 1.0) + 4.0
+    bind k = 0.0
+    bind rh = 0.0
+    while k < len(items) {
+        bind rh = sel(list_get(list_get(items, k), 0.0) == "-", 9.0, CM_ROW())
+        if my >= y && my < y + rh {
+            if list_get(list_get(items, k), 0.0) == "-" { return 0.0 - 1.0 }
+            return k
+        }
+        bind y = y + rh
+        bind k = k + 1.0
+    }
+    return 0.0 - 1.0
+}
+
+fn draw_cm(w, h, mx, my) {
+    if !cm_on() { return 0.0 }
+    bind b = cm_box(w, h)
+    bind x = list_get(b, 0.0)
+    bind y = list_get(b, 1.0)
+    bind mw = list_get(b, 2.0)
+    bind mh = list_get(b, 3.0)
+    px_rect(x + 3.0, y + 3.0, mw, mh, 0.0, 0.35)
+    px_rect(x, y, mw, mh, C_BG())
+    px_outline(x, y, mw, mh, C_LINE(), 1.0)
+    bind items = st_get("cm_items", [])
+    bind hover = cm_row_at(mx, my, w, h)
+    bind ry = y + 4.0
+    bind k = 0.0
+    bind label = ""
+    while k < len(items) {
+        bind label = list_get(list_get(items, k), 0.0)
+        if label == "-" {
+            px_rect(x + 8.0, ry + 4.0, mw - 16.0, 1.0, C_LINE())
+            bind ry = ry + 9.0
+        } else {
+            if k == hover { px_rect(x + 2.0, ry, mw - 4.0, CM_ROW(), 23680.0) }
+            ui_text(x + 16.0, ry + 6.0, 13.0, sel(k == hover, C_WHITE(), C_TEXT()), label)
+            bind ry = ry + CM_ROW()
+        }
+        bind k = k + 1.0
+    }
+    return 0.0
+}
+
+# a click while the menu is open: a row does its thing; anywhere else closes it
+fn cm_click(mx, my, w, h) {
+    bind row = cm_row_at(mx, my, w, h)
+    st_set("cm_on", 0.0)
+    if row < 0.0 { return 0.0 }
+    bind it = list_get(st_get("cm_items", []), row)
+    bind act = list_get(it, 1.0)
+    bind arg = list_get(it, 2.0)
+    if act == "open" { load(arg, true) }
+    if act == "copy" { clip_copy(arg) }
+    if act == "save" { dl_start(arg) }
+    if act == "ytdl" { ya_download(arg) }
+    if str_starts_with(act, "vault_") { vault_cm_act(act, arg) }
+    if act == "search" { navigate(str_replace(arg, "\n", " ")) }
+    if act == "back" { go_back() }
+    if act == "forward" { go_forward() }
+    if act == "reload" { load(st_get("url", ""), false) }
+    if act == "selall" { sel_all() }
+    if act == "fcut" || act == "fcopy" || act == "fpaste" {
+        bind node = to_number(arg)
+        bind cur = f_value(node)
+        if act != "fpaste" { clip_copy(cur) }
+        if act == "fcut" { field_set(node, "") }
+        if act == "fpaste" {
+            if dc_paste_wanted(node) { dc_paste_image(node) } else { field_set(node, cur + str_replace(clipboard_get(), "\r", "")) }
+        }
+    }
+    if act == "bcut" || act == "bcopy" || act == "bpaste" || act == "bgo" {
+        bind cur = sel(st_get("bar_focus", 0.0) > 0.5, p_text_poll(), st_get("url", ""))
+        if act == "bcut" || act == "bcopy" { clip_copy(cur) }
+        if act == "bcut" {
+            focus_bar()
+            p_text_set("")
+        }
+        if act == "bpaste" {
+            if st_get("bar_focus", 0.0) < 0.5 { focus_bar() }
+            p_text_set(p_text_poll() + str_replace(str_replace(clipboard_get(), "\r", ""), "\n", ""))
+            st_set("bar_text", p_text_poll())
+        }
+        if act == "bgo" {
+            st_set("bar_focus", 0.0)
+            navigate(str_trim(str_replace(str_replace(clipboard_get(), "\r", ""), "\n", "")))
+        }
+    }
+    return 0.0
+}

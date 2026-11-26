@@ -1,0 +1,1429 @@
+# lingjs.ling - a page's scripts in LingJS, Ling's own JavaScript engine (the ling runtime's
+# lingjs_* builtins over crates/ling-js). The PC build uses this; LingOS keeps the older sandbox
+# (js.ling / jsrun.ling / jsdom.ling) until its kernel carries the engine too.
+#
+# The DOM is written in JavaScript (assets/js/dom.js, dom2.js, win.js, canvas.js): the page's tree
+# is copied into the engine once, every read is answered there, and what scripts change comes
+# back as a journal Horizon applies to its own tree. The engine never calls Ling; when it needs
+# the page it suspends with a request (lj_host) and this file answers.
+#
+# Privacy, as with the old sandbox:
+#   scripts     the page's own site, and the static hosts a site serves its own scripts from
+#               (gstatic for Google, redditstatic for Reddit ...); never known trackers
+#   network     fetch / XMLHttpRequest reach the page's own site only, with its first-party
+#               cookies; known telemetry and beacon addresses are dropped
+#   blocked     WebSocket, EventSource, workers, other sites' frames, pop-up windows, the camera /
+#               microphone, readable canvas pixels; storage lives in memory for this page only
+#   location    only after the person answers Horizon's bar
+
+fn LJ_FILES() { return ["dom.js", "dom2.js", "parse.js", "win.js", "canvas.js"] }
+
+fn lj_log(msg) {
+    bind l = st_get("js_log", "")
+    if str_len(l) < 6000.0 { st_set("js_log", l + sel(l == "", "", " | ") + msg) }
+    return 0.0
+}
+
+fn lj_on() { return st_get("lj_h", 0.0) > 0.0 }
+fn lj_h() { return st_get("lj_h", 0.0) }
+
+# instruction allowances (the engine runs roughly 50-100 million a second)
+fn LJ_PAGE_STEPS() { return 400000000.0 }
+fn LJ_EVENT_STEPS() { return 60000000.0 }
+fn LJ_TICK_STEPS() { return 20000000.0 }
+
+fn js_budget(kind) { return LJ_EVENT_STEPS() }
+
+fn js_reset() {
+    if lj_on() {
+        lj_call("__hz_unload", [], LJ_EVENT_STEPS())
+        lingjs_free(lj_h())
+    }
+    st_set("lj_h", 0.0)
+    st_set("js_scripts", 0.0)
+    st_set("js_failed", 0.0)
+    st_set("js_errors", 0.0)
+    st_set("js_blocked", 0.0)
+    st_set("js_log", "")
+    st_set("js_error", "")
+    st_set("js_dirty", 0.0)
+    st_set("js_nav", "")
+    st_set("jkeys", 0.0)
+    st_set("jmouse", 0.0)
+    st_set("lj_due", 0.0 - 1.0)
+    st_set("lj_alive", 0.0)
+    st_set("lj_laid", 0.0)
+    st_set("lj_layouts", 0.0)
+    st_lclear("lj_net_id")
+    st_lclear("lj_net_req")
+    st_lclear("lj_net_url")
+    st_lclear("lj_q")
+    st_lclear("lj_inl")
+    st_lclear("lj_cvn")
+    st_set("lj_gen", st_get("lj_gen", 0.0) + 1.0)
+    st_lclear("geo_ok")
+    st_set("geo_due", 0.0)
+    st_set("perm_ask", "")
+    return 0.0
+}
+
+# ── driving the engine ──
+
+# run until the script finishes, answering its requests; the final [kind, value]
+fn lj_drive(st) {
+    bind s = st
+    bind guard = 0.0
+    while (list_get(s, 0.0) == "host" || list_get(s, 0.0) == "import") && guard < 2000000.0 {
+        if list_get(s, 0.0) == "import" {
+            bind src = lj_module_source(list_get(s, 1.0))
+            if src == "" { bind s = lingjs_throw(lj_h(), "Horizon did not load the module " + list_get(s, 1.0)) } else { bind s = lingjs_resume(lj_h(), src) }
+        } else {
+            bind ans = lj_host(list_get(s, 1.0), list_get(s, 2.0))
+            bind s = lingjs_resume(lj_h(), ans)
+        }
+        bind guard = guard + 1.0
+    }
+    if list_get(s, 0.0) == "error" { lj_log("error: " + str_slice(list_get(s, 1.0), 0.0, 400.0)) }
+    lj_console()
+    return s
+}
+
+fn lj_console() {
+    bind l = lingjs_log(lj_h())
+    bind k = 0.0
+    while k < len(l) {
+        # an error nobody caught: part of the page's code did not run
+        if str_find(list_get(l, k), "uncaught") >= 0.0 { st_set("js_errors", st_get("js_errors", 0.0) + 1.0) }
+        lj_log(str_slice(list_get(l, k), 0.0, 300.0))
+        bind k = k + 1.0
+    }
+    return 0.0
+}
+
+# an ES module's source: the same rules as scripts (the page's own site, never trackers); each
+# address is fetched once per page
+fn lj_module_source(u) {
+    bind key = "lj_mod:" + num_str(st_get("lj_gen", 0.0)) + ":" + u
+    if st_has(key) { return st_get(key, "") }
+    bind src = ""
+    if lj_same_party(st_get("url", ""), u) {
+        bind src = lj_fetch_script(u)
+        if src == "" { lj_log("module could not be fetched: " + str_slice(u, 0.0, 120.0)) }
+        if src != "" { lj_prefetch_imports(src, u) }
+    } else {
+        st_set("js_blocked", st_get("js_blocked", 0.0) + 1.0)
+        lj_log("module from another site refused: " + str_slice(u, 0.0, 120.0))
+    }
+    st_set(key, src)
+    if src != "" { lj_save("import", u, src) }
+    return src
+}
+
+# the modules `src` imports statically (from"./a.js", import"./b.js"), fetched together ahead of
+# the engine asking for them one by one
+fn lj_prefetch_imports(src, base) {
+    bind want = []
+    bind keys = []
+    bind marks = ["from\"", "from'", "from \"", "from '", "import\"", "import'", "import \"", "import '"]
+    bind m = 0.0
+    while m < len(marks) {
+        bind mk = list_get(marks, m)
+        bind q = str_slice(mk, str_len(mk) - 1.0, 1.0)
+        bind rest = src
+        bind pos = str_find(rest, mk)
+        bind guard = 0.0
+        while pos >= 0.0 && guard < 400.0 {
+            bind rest = str_slice(rest, pos + str_len(mk), str_len(rest) - pos - str_len(mk))
+            bind e = str_find(rest, q)
+            if e > 0.0 && e < 400.0 {
+                bind spec = str_slice(rest, 0.0, e)
+                if str_starts_with(spec, "./") || str_starts_with(spec, "../") || str_starts_with(spec, "/") || str_starts_with(spec, "http") {
+                    bind u = url_resolve(base, spec)
+                    bind key = "lj_mod:" + num_str(st_get("lj_gen", 0.0)) + ":" + u
+                    if u != "" && !st_has(key) && lj_index(want, u) < 0.0 && lj_same_party(st_get("url", ""), u) {
+                        bind want = list_push(want, u)
+                        bind keys = list_push(keys, key)
+                    }
+                }
+            }
+            bind pos = str_find(rest, mk)
+            bind guard = guard + 1.0
+        }
+        bind m = m + 1.0
+    }
+    if len(want) < 1.0 { return 0.0 }
+    bind bodies = p_http_get_all(want)
+    bind k = 0.0
+    while k < len(want) {
+        bind b = sel(k < len(bodies), list_get(bodies, k), "")
+        if b != "" {
+            st_set(list_get(keys, k), b)
+            lj_prefetch_imports(b, list_get(want, k))
+        }
+        bind k = k + 1.0
+    }
+    return 0.0
+}
+
+fn lj_index(l, v) {
+    bind k = 0.0
+    while k < len(l) {
+        if list_get(l, k) == v { return k }
+        bind k = k + 1.0
+    }
+    return 0.0 - 1.0
+}
+
+# --ljsave DIR: every script and module the engine is given, written to DIR (for engine debugging)
+fn lj_save(kind, u, src) {
+    bind d = p_arg("ljsave", "")
+    if d == "" { return 0.0 }
+    if !file_exists(d) { make_dir(d) }
+    bind n = st_get("lj_saved", 0.0) + 1.0
+    st_set("lj_saved", n)
+    bind name = kind + "-" + num_str(n) + ".js"
+    write_file(d + "/" + name, src)
+    bind idx = d + "/index.txt"
+    bind prev = ""
+    if file_exists(idx) { bind prev = read_file(idx) }
+    write_file(idx, prev + name + "	" + u + "
+")
+    return 0.0
+}
+
+fn lj_module(src, u, steps) {
+    lj_save("module", u, src)
+    lj_prefetch_imports(src, u)
+    if !lj_on() { return ["error", "no engine"] }
+    bind s = lj_drive(lingjs_module(lj_h(), src, u, steps))
+    lj_jobs(steps)
+    return s
+}
+
+fn lj_eval(src, steps) {
+    if !lj_on() { return ["error", "no engine"] }
+    bind s = lj_drive(lingjs_eval(lj_h(), src, steps))
+    lj_jobs(steps)
+    return s
+}
+
+fn lj_call(name, args, steps) {
+    if !lj_on() { return ["error", "no engine"] }
+    # Horizon made nodes since the engine last heard (a restyle's ::before / ::after boxes): the
+    # ids the engine gives new nodes must follow
+    if n_count() != st_get("lj_ncount", 0.0 - 1.0) && name != "__hz_next_id" {
+        st_set("lj_ncount", n_count())
+        lingjs_call(lj_h(), "__hz_next_id", [n_count()], 0.0)
+    }
+    bind s = lj_drive(lingjs_call(lj_h(), name, args, steps))
+    lj_jobs(steps)
+    return s
+}
+
+# promise jobs, then whatever they changed
+fn lj_jobs(steps) {
+    bind s = lj_drive(lingjs_jobs(lj_h(), steps))
+    # the jobs may have written to the journal without a flush
+    bind s2 = lj_drive(lingjs_call(lj_h(), "__hz_drain", [], steps))
+    if list_get(s2, 0.0) == "done" { lj_note_due(list_get(s2, 1.0)) }
+    return s
+}
+
+fn lj_note_due(v) {
+    if v == v + 0.0 { st_set("lj_due", v) }
+    return 0.0
+}
+
+# ── the page's tree, for the engine ──
+
+fn lj_script_text(node) {
+    bind n = st_llen("h_script_node")
+    bind k = 0.0
+    while k < n {
+        if st_lget("h_script_node", k) == node { return st_lget("h_script", k) }
+        bind k = k + 1.0
+    }
+    return ""
+}
+
+fn lj_snapshot(from, root) {
+    bind out = []
+    bind n = n_count()
+    bind k = from
+    bind t = ""
+    bind txt = ""
+    bind par = 0.0
+    # the script sources by node, once
+    bind smap = []
+    while k < n {
+        bind t = n_tag(k)
+        bind par = n_par(k)
+        if k == root { bind par = 0.0 - 1.0 }
+        if par == root && root >= 0.0 { bind par = 0.0 - 1.0 }
+        bind txt = ""
+        if t == "#text" || t == "textarea" { bind txt = n_txt(k) }
+        else if t == "script" { bind txt = lj_script_text(k) }
+        else if t == "title" { bind txt = st_get("h_title", "") }
+        if par > 0.0 - 1.5 || k == 0.0 {
+            bind out = list_push(out, k)
+            bind out = list_push(out, par)
+            bind out = list_push(out, t)
+            bind out = list_push(out, txt)
+            bind out = list_push(out, sel(t == "#text", "", n_attrs(k)))
+        }
+        bind k = k + 1.0
+    }
+    return out
+}
+
+fn lj_read_js(name) {
+    bind key = "lj_src:" + name
+    if st_has(key) { return st_get(key, "") }
+    bind s = read_file("assets/js/" + name)
+    if s == "" { bind s = read_file("../assets/js/" + name) }
+    st_set(key, s)
+    return s
+}
+
+# a fresh engine with Horizon's DOM; false when it could not start
+fn lj_start() {
+    bind h = lingjs_new()
+    st_set("lj_h", h)
+    bind files = LJ_FILES()
+    bind k = 0.0
+    while k < len(files) {
+        bind src = lj_read_js(list_get(files, k))
+        if src == "" {
+            lj_log("Horizon's DOM (" + list_get(files, k) + ") is missing")
+            return false
+        }
+        bind s = lj_drive(lingjs_eval(h, src, 0.0))
+        if list_get(s, 0.0) != "done" {
+            lj_log("Horizon's DOM did not start: " + list_get(files, k))
+            return false
+        }
+        bind k = k + 1.0
+    }
+    bind w = sel(st_get("dump", "") != "", 800.0, st_get("layout_w", 800.0))
+    bind vh = sel(st_get("dump", "") != "", 600.0, page_h(get_height()))
+    lj_drive(lingjs_call(h, "__hz_start", [st_get("url", ""), w, vh, false, st_get("h_title", ""), time_now() * 1000.0], 0.0))
+    lj_drive(lingjs_call(h, "__hz_load", [lj_snapshot(0.0, 0.0 - 1.0), n_count()], 0.0))
+    st_set("lj_ncount", n_count())
+    lingjs_base(h, sel(st_get("base_url", "") != "", st_get("base_url", ""), st_get("url", "")))
+    return true
+}
+
+# on<type>="..." attributes become functions the DOM calls (each compiled alone: one that does
+# not parse leaves the others working)
+fn lj_compile_inline(from) {
+    bind n = n_count()
+    bind k = from
+    bind parts = []
+    bind j = 0.0
+    bind nm = ""
+    while k < n {
+        if n_tag(k) != "#text" && str_find(n_attrs(k), "on") >= 0.0 {
+            bind parts = jd_attr_pairs(n_attrs(k))
+            bind j = 0.0
+            while j + 1.0 < len(parts) {
+                bind nm = list_get(parts, j)
+                if str_starts_with(nm, "on") && str_len(nm) > 2.0 { lj_inline_one(k, str_slice(nm, 2.0, str_len(nm) - 2.0), h_decode(list_get(parts, j + 1.0))) }
+                bind j = j + 2.0
+            }
+        }
+        bind k = k + 1.0
+    }
+    return 0.0
+}
+
+fn lj_inline_one(node, type, code) {
+    bind src = "__hz_inl(" + num_str(node) + ",\"" + type + "\",function(event){" + code + "\n})"
+    if lingjs_check(src) != "" {
+        lj_log("on" + type + " handler skipped: " + lingjs_check(src))
+        return 0.0
+    }
+    lj_drive(lingjs_eval(lj_h(), src, LJ_EVENT_STEPS()))
+    return 0.0
+}
+
+# name, value, name, value ... of an attribute string (values as written)
+fn jd_attr_pairs(attrs) {
+    bind out = []
+    bind n = str_len(attrs)
+    bind i = 0.0
+    bind name = ""
+    bind val = ""
+    bind q = ""
+    bind e = 0.0
+    while i < n {
+        bind ch = str_slice(attrs, i, 1.0)
+        if ch == " " || ch == "/" || ch == "\n" || ch == "\t" {
+            bind i = i + 1.0
+        } else {
+            bind e = i
+            while e < n && str_find(" =\n\t", str_slice(attrs, e, 1.0)) < 0.0 { bind e = e + 1.0 }
+            bind name = str_lower(str_slice(attrs, i, e - i))
+            bind i = e
+            bind val = ""
+            if i < n && str_slice(attrs, i, 1.0) == "=" {
+                bind i = i + 1.0
+                bind q = str_slice(attrs, i, 1.0)
+                if q == "\"" || q == "'" {
+                    bind e = str_find(str_slice(attrs, i + 1.0, n), q)
+                    if e < 0.0 { bind e = n - i - 1.0 }
+                    bind val = str_slice(attrs, i + 1.0, e)
+                    bind i = i + e + 2.0
+                } else {
+                    bind e = i
+                    while e < n && str_slice(attrs, e, 1.0) != " " { bind e = e + 1.0 }
+                    bind val = str_slice(attrs, i, e - i)
+                    bind i = e
+                }
+            }
+            if name != "" {
+                bind out = list_push(out, name)
+                bind out = list_push(out, val)
+            }
+        }
+    }
+    return out
+}
+
+# ── which scripts may run ──
+
+fn LJ_PUBLIC2() { return " co.uk org.uk ac.uk gov.uk com.au net.au org.au co.jp ne.jp or.jp co.kr or.kr com.cn net.cn org.cn gov.cn edu.cn com.kp edu.kp gov.kp com.tw com.hk com.br com.mx co.in co.nz co.za com.sg " }
+
+# the registrable part of a host name (example.co.uk, google.com)
+fn lj_site(host) {
+    bind parts = str_split(str_lower(host), ".")
+    bind n = len(parts)
+    if n <= 2.0 { return str_lower(host) }
+    bind last2 = list_get(parts, n - 2.0) + "." + list_get(parts, n - 1.0)
+    if str_find(LJ_PUBLIC2(), " " + last2 + " ") >= 0.0 { return list_get(parts, n - 3.0) + "." + last2 }
+    return last2
+}
+
+# sites that serve their own scripts from a second domain of theirs
+fn LJ_SIBLINGS() { return " google.com:gstatic.com google.com:googleapis.com google.com:google.co.uk youtube.com:ytimg.com youtube.com:googlevideo.com reddit.com:redditstatic.com reddit.com:redditmedia.com reddit.com:redd.it github.com:githubassets.com github.com:githubusercontent.com wikipedia.org:wikimedia.org twitter.com:twimg.com x.com:twimg.com facebook.com:fbcdn.net instagram.com:cdninstagram.com microsoft.com:msecnd.net bing.com:bing.net yahoo.com:yimg.com amazon.com:media-amazon.com amazon.com:ssl-images-amazon.com stackoverflow.com:sstatic.net discord.com:discordapp.com twitch.tv:twitchcdn.net linkedin.com:licdn.com " }
+
+# known trackers and ad networks: never run, never reached
+fn LJ_TRACKERS() { return " google-analytics.com googletagmanager.com googletagservices.com doubleclick.net googlesyndication.com googleadservices.com adservice.google.com facebook.net connect.facebook.net hotjar.com segment.io segment.com mixpanel.com amplitude.com scorecardresearch.com quantserve.com criteo.com criteo.net taboola.com outbrain.com adnxs.com rubiconproject.com pubmatic.com moatads.com chartbeat.com newrelic.com nr-data.net clarity.ms bat.bing.com fullstory.com optimizely.com cnzz.com hm.baidu.com zhanzhang.baidu.com 51.la yandex.ru mc.yandex.ru branch.io adsrvr.org amazon-adsystem.com sentry.io sentry-cdn.com bugsnag.com datadoghq.com " }
+
+fn lj_tracker(host) {
+    bind h = str_lower(host)
+    if str_find(LJ_TRACKERS(), " " + h + " ") >= 0.0 { return true }
+    # a site's own counting hosts (stat.example.com, analytics.example.com ...)
+    bind first = list_get(str_split(h, "."), 0.0)
+    if str_find(" stat stats statistics analytics analytic metrics telemetry track tracking tracker pixel beacon log logs logging collect collector tag tags tagmanager gtm ads ad adservice adserver doubleclick sentry rum ", " " + first + " ") >= 0.0 { return true }
+    if str_find(LJ_TRACKERS(), " " + lj_site(h) + " ") >= 0.0 { return true }
+    return false
+}
+
+# may the page at `page` use something from `u`?
+fn lj_same_party(page, u) {
+    if lj_tracker_script(u) { return false }
+    bind ph = url_host(page)
+    bind uh = url_host(u)
+    if uh == "" || ph == "" { return str_starts_with(u, "file:") && str_starts_with(page, "file:") }
+    if lj_tracker(uh) { return false }
+    bind ps = lj_site(ph)
+    bind us = lj_site(uh)
+    if ps == us { return true }
+    if str_find(LJ_SIBLINGS(), " " + ps + ":" + us + " ") >= 0.0 { return true }
+    return false
+}
+
+# well-known analytics scripts, wherever they are served from
+fn lj_tracker_script(u) {
+    bind l = str_lower(u)
+    bind q = str_find(l, "?")
+    bind path = sel(q >= 0.0, str_slice(l, 0.0, q), l)
+    bind parts = str_split(path, "/")
+    bind file = list_get(parts, len(parts) - 1.0)
+    return str_find(" webdig.js analytics.js ga.js gtag.js gtm.js matomo.js piwik.js stat.js stats.js hotjar.js clarity.js pixel.js fbevents.js tracker.js tracking.js beacon.js hm.js z_stat.php cnzz.js ", " " + file + " ") >= 0.0
+}
+
+# addresses pages use to report on people (analytics, beacons): dropped even on the page's own site
+fn lj_telemetry(u) {
+    bind l = str_lower(u)
+    bind q = str_find(l, "?")
+    bind path = sel(q >= 0.0, str_slice(l, 0.0, q), l)
+    if str_find(path, "/gen_204") >= 0.0 || str_find(path, "/client_204") >= 0.0 || str_find(path, "/csi") >= 0.0 { return true }
+    if str_ends_with(path, "/log") || str_find(path, "/log?") >= 0.0 || str_find(path, "/collect") >= 0.0 || str_find(path, "/beacon") >= 0.0 { return true }
+    if str_find(path, "/telemetry") >= 0.0 || str_find(path, "/analytics") >= 0.0 || str_find(path, "/pixel") >= 0.0 || str_find(path, "/track") >= 0.0 { return true }
+    if str_find(path, "/svc/shreddit/events") >= 0.0 || str_find(path, "/events/") >= 0.0 || str_ends_with(path, "/events") { return true }
+    if str_find(path, "/rum") >= 0.0 || str_find(path, "/metrics") >= 0.0 || str_find(path, "/jserror") >= 0.0 { return true }
+    return false
+}
+
+fn lj_script_type_ok(t0) {
+    bind t = str_lower(str_trim(t0))
+    return t == "" || t == "text/javascript" || t == "application/javascript" || t == "text/ecmascript" || t == "application/ecmascript" || t == "javascript" || t == "module" || t == "application/x-javascript"
+}
+
+# a script's source: "" when it may not run (and why is logged)
+fn lj_fetch_script(u) {
+    if str_starts_with(u, "file:") { return read_file(str_replace(str_slice(u, 5.0, str_len(u)), "///", "")) }
+    bind body = p_http_get(u)
+    if p_http_status() != 200.0 { return "" }
+    return body
+}
+
+# ── running the page's scripts ──
+
+fn js_run_page() {
+    bind n = st_llen("h_script")
+    if n < 0.5 && !lj_page_has_inline() { return 0.0 }
+    bind tq = p_now()
+    if !lj_start() {
+        st_set("js_failed", n)
+        return 0.0
+    }
+    if p_arg("ljtrace", "") != "" { println("phase start ", floor((p_now() - tq) * 1000.0)) }
+    bind tq = p_now()
+    lj_compile_inline(0.0)
+    if p_arg("ljtrace", "") != "" { println("phase inline ", floor((p_now() - tq) * 1000.0)) }
+    bind tq = p_now()
+    bind page = st_get("url", "")
+    # the external scripts that may run, fetched together
+    bind nodes = []
+    bind srcs = []
+    bind urls = []
+    bind k = 0.0
+    bind node = 0.0
+    bind ext = ""
+    bind u = ""
+    while k < n {
+        bind node = st_lget("h_script_node", k)
+        bind ext = h_attr(node, "src")
+        bind u = ""
+        if lj_script_type_ok(h_attr(node, "type")) && !(h_has_flag(node, "nomodule")) {
+            if ext != "" {
+                bind u = url_resolve(page, h_decode(ext))
+                if !lj_same_party(page, u) {
+                    st_set("js_blocked", st_get("js_blocked", 0.0) + 1.0)
+                    bind u = "-"
+                }
+            }
+        } else {
+            bind u = "-"
+        }
+        bind nodes = list_push(nodes, node)
+        bind srcs = list_push(srcs, st_lget("h_script", k))
+        bind urls = list_push(urls, u)
+        bind k = k + 1.0
+    }
+    # fetch the allowed external ones at once
+    bind want = []
+    bind k = 0.0
+    while k < len(urls) {
+        if list_get(urls, k) != "" && list_get(urls, k) != "-" && str_starts_with(list_get(urls, k), "http") { bind want = list_push(want, list_get(urls, k)) }
+        bind k = k + 1.0
+    }
+    bind bodies = []
+    if len(want) > 0.0 { bind bodies = p_http_get_all(want) }
+    if p_arg("ljtrace", "") != "" { println("phase fetch ", floor((p_now() - tq) * 1000.0)) }
+    bind tq = p_now()
+    bind wi = 0.0
+    bind t_all = p_now()
+    bind k = 0.0
+    while k < len(nodes) {
+        bind u = list_get(urls, k)
+        bind src = list_get(srcs, k)
+        bind ok = u != "-"
+        if ok && u != "" {
+            if str_starts_with(u, "http") {
+                bind src = sel(wi < len(bodies), list_get(bodies, wi), "")
+                bind wi = wi + 1.0
+            } else {
+                bind src = lj_fetch_script(u)
+            }
+            if src == "" { lj_log("script " + num_str(k) + " could not be fetched: " + str_slice(u, 0.0, 120.0)) }
+        }
+        if ok && str_trim(src) != "" {
+            st_set("js_scripts", st_get("js_scripts", 0.0) + 1.0)
+            if p_now() - t_all > 10.0 {
+                lj_log("script " + num_str(k) + " skipped: the page's scripts used up their time")
+                st_set("js_failed", st_get("js_failed", 0.0) + 1.0)
+            } else {
+                lj_run_script(list_get(nodes, k), src, sel(u == "", "inline " + num_str(k), u))
+            }
+        }
+        lj_run_queued()
+        bind k = k + 1.0
+    }
+    lj_call("__hz_cur_script", [0.0 - 1.0], LJ_EVENT_STEPS())
+    if p_arg("ljtrace", "") != "" { println("phase scripts ", floor((p_now() - tq) * 1000.0)) }
+    bind tq = p_now()
+    lj_call("__hz_loaded", [], LJ_PAGE_STEPS())
+    lj_run_queued()
+    if p_arg("ljtrace", "") != "" { println("phase loaded ", floor((p_now() - tq) * 1000.0)) }
+    bind tq = p_now()
+    lj_call("__hz_onload", [], LJ_PAGE_STEPS())
+    lj_run_queued()
+    if p_arg("ljtrace", "") != "" { println("phase onload ", floor((p_now() - tq) * 1000.0)) }
+    bind tq = p_now()
+    st_set("lj_alive", 1.0)
+    return 0.0
+}
+
+fn lj_page_has_inline() {
+    bind n = n_count()
+    bind k = 0.0
+    while k < n {
+        if n_tag(k) != "#text" && str_find(n_attrs(k), " on") >= 0.0 { return true }
+        if n_tag(k) != "#text" && str_starts_with(n_attrs(k), "on") { return true }
+        bind k = k + 1.0
+    }
+    return false
+}
+
+fn lj_run_script(node, src, name) {
+    return lj_run_script2(node, src, name, str_lower(str_trim(h_attr(node, "type"))) == "module")
+}
+
+fn lj_run_script2(node, src, name, module) {
+    lj_call("__hz_cur_script", [node], LJ_EVENT_STEPS())
+    bind t0 = p_now()
+    bind code = src
+    # a byte-order mark before the code
+    if str_starts_with(code, "﻿") { bind code = str_slice(code, 1.0, str_len(code) - 1.0) }
+    bind s = []
+    if module {
+        # a module: its imports load through lj_module_source; inline ones count as the page's address
+        bind mu = name
+        if !str_starts_with(mu, "http") && !str_starts_with(mu, "file:") { bind mu = st_get("url", "") + "#inline-module-" + num_str(node) }
+        bind s = lj_module(code, mu, LJ_PAGE_STEPS())
+    } else {
+        lj_save("script", name, code)
+        bind s = lj_eval(code, LJ_PAGE_STEPS())
+    }
+    if p_arg("ljtrace", "") != "" { println("script ", floor((p_now() - t0) * 1000.0), " ms ", list_get(s, 0.0), " ", str_slice(name, 0.0, 90.0)) }
+    if list_get(s, 0.0) == "error" {
+        st_set("js_failed", st_get("js_failed", 0.0) + 1.0)
+        lj_log("in " + str_slice(name, 0.0, 100.0))
+    }
+    return s
+}
+
+# scripts a script added to the page, and string timers: run in order
+fn lj_run_queued() {
+    bind guard = 0.0
+    while st_llen("lj_q") > 0.0 && guard < 200.0 {
+        bind item = st_lget("lj_q", 0.0)
+        st_ldel("lj_q", 0.0)
+        bind kind = list_get(item, 0.0)
+        if kind == "E" {
+            lj_eval(list_get(item, 1.0), LJ_EVENT_STEPS())
+        } else {
+            bind node = list_get(item, 1.0)
+            bind u = list_get(item, 2.0)
+            bind src = list_get(item, 3.0)
+            bind ok = true
+            if u != "" {
+                if !lj_same_party(st_get("url", ""), u) {
+                    st_set("js_blocked", st_get("js_blocked", 0.0) + 1.0)
+                    bind ok = false
+                } else {
+                    bind src = lj_fetch_script(u)
+                    bind ok = src != ""
+                }
+            }
+            if ok && str_trim(src) != "" {
+                st_set("js_scripts", st_get("js_scripts", 0.0) + 1.0)
+                bind s = lj_run_script2(node, src, sel(u == "", "added script", u), list_get(item, 4.0))
+                bind ok = list_get(s, 0.0) != "error"
+            }
+            lj_call("__hz_script_done", [node, ok], LJ_EVENT_STEPS())
+        }
+        bind guard = guard + 1.0
+    }
+    return 0.0
+}
+
+# ── the engine's requests ──
+
+fn lj_host(op, a) {
+    if op == "flush" {
+        lj_apply(list_get(a, 0.0))
+        return true
+    }
+    if op == "parse" { return lj_parse(list_get(a, 0.0)) }
+    if op == "rect" {
+        lj_layout_now()
+        return lj_rect(list_get(a, 0.0))
+    }
+    if op == "count" { return n_count() }
+    if op == "pageh" {
+        lj_layout_now()
+        return st_get("page_h", 0.0)
+    }
+    if op == "cookie" { return p_cookie_get(st_get("url", "")) }
+    if op == "cstyle" { return lj_cstyle(list_get(a, 0.0), list_get(a, 1.0)) }
+    if op == "at" {
+        lj_layout_now()
+        bind it = item_at(list_get(a, 0.0), list_get(a, 1.0) - st_get("scroll", 0.0) + page_top())
+        if it < 0.0 { return 0.0 - 1.0 }
+        return st_lget("d_n", it)
+    }
+    if op == "copy" {
+        if st_get("js_gesture", 0.0) < 0.5 { return false }
+        bind t = list_get(a, 0.0)
+        if t == "" { return false }
+        clipboard_set(t)
+        set_status("the page copied text to the clipboard")
+        return true
+    }
+    return false
+}
+
+fn lj_parse(html) {
+    bind c = h_add(0.0 - 2.0, "#frag", "", "")
+    bind keep = st_llen("h_script")
+    h_parse_into(c, html)
+    bind out = lj_snapshot(c + 1.0, c)
+    # scripts that arrive through innerHTML do not run (as in every browser)
+    while st_llen("h_script") > keep {
+        st_ldel("h_script", st_llen("h_script") - 1.0)
+        st_ldel("h_script_node", st_llen("h_script_node") - 1.0)
+    }
+    # the nodes leave the holder: they belong to the engine's fragment now
+    bind k = n_first(c)
+    while k >= 0.0 {
+        bind nx = n_next(k)
+        st_lset("n_par", k, 0.0 - 2.0)
+        st_lset("n_next", k, 0.0 - 1.0)
+        bind k = nx
+    }
+    st_lset("n_first", c, 0.0 - 1.0)
+    st_lset("n_last", c, 0.0 - 1.0)
+    return list_push_front(out, n_count())
+}
+
+fn list_push_front(l, v) {
+    bind out = [v]
+    bind k = 0.0
+    while k < len(l) {
+        bind out = list_push(out, list_get(l, k))
+        bind k = k + 1.0
+    }
+    return out
+}
+
+fn lj_is_under(node, root) {
+    bind a = n_par(node)
+    bind steps = 0.0
+    while a >= 0.0 && steps < 400.0 {
+        if a == root { return true }
+        bind a = n_par(a)
+        bind steps = steps + 1.0
+    }
+    return false
+}
+
+# where an element sits on the page (the box around its display items)
+fn lj_rect(node) {
+    bind n = st_get("d_count", 0.0)
+    bind k = 0.0
+    bind x0 = 100000.0
+    bind y0 = 100000.0
+    bind x1 = 0.0 - 100000.0
+    bind y1 = 0.0 - 100000.0
+    bind dn = 0.0
+    while k < n {
+        bind dn = st_lget("d_n", k)
+        if dn == node || (dn >= 0.0 && lj_is_under(dn, node)) {
+            bind x0 = min(x0, st_lget("d_x", k))
+            bind y0 = min(y0, st_lget("d_y", k))
+            bind x1 = max(x1, st_lget("d_x", k) + st_lget("d_w", k))
+            bind y1 = max(y1, st_lget("d_y", k) + st_lget("d_h", k))
+        }
+        bind k = k + 1.0
+    }
+    if x1 < x0 { return [0.0, 0.0, 0.0, 0.0] }
+    return [x0, y0, x1 - x0, y1 - y0]
+}
+
+# A script asked where something is: lay the page out first when it has never been laid out, or
+# when the script changed it since (as browsers do). A few times per page at most: a full
+# cascade on a big page takes most of a second.
+fn lj_layout_now() {
+    bind laid = st_get("lj_laid", 0.0)
+    if laid > 0.5 && st_get("js_dirty", 0.0) < 0.5 { return 0.0 }
+    if st_get("lj_layouts", 0.0) >= 2.0 { return 0.0 }
+    st_set("lj_layouts", st_get("lj_layouts", 0.0) + 1.0)
+    restyle()
+    relayout(sel(st_get("dump", "") != "", dump_w(), get_width()))
+    st_set("lj_laid", 1.0)
+    st_set("js_dirty", 0.0)
+    # (the page is laid out again once the scripts are done: what they change still shows)
+    st_set("lj_relayout", 1.0)
+    return 0.0
+}
+
+# a computed style value: the inline style, else what Horizon's cascade decided
+fn lj_cstyle(node, prop) {
+    bind inl = lj_style_decl(h_attr(node, "style"), prop)
+    if inl != "" { return inl }
+    bind s = st_lget("n_sty", node)
+    if prop == "display" {
+        if s == 0.0 { return "block" }
+        if list_get(s, S_HIDE()) > 0.5 { return "none" }
+        bind d = list_get(s, S_DISPLAY())
+        if d == 0.0 { return "none" }
+        if d == 2.0 { return "inline" }
+        if d == 4.0 { return "flex" }
+        if d == 3.0 { return "inline-block" }
+        return "block"
+    }
+    if prop == "visibility" { return "visible" }
+    if prop == "opacity" { return "1" }
+    if prop == "position" {
+        if s == 0.0 { return "static" }
+        bind p = list_get(s, S_POS())
+        if p == 1.0 { return "relative" }
+        if p == 2.0 { return "absolute" }
+        if p == 3.0 { return "fixed" }
+        if p == 4.0 { return "sticky" }
+        return "static"
+    }
+    if prop == "width" || prop == "height" {
+        lj_layout_now()
+        bind r = lj_rect(node)
+        return num_str(sel(prop == "width", list_get(r, 2.0), list_get(r, 3.0))) + "px"
+    }
+    if prop == "font-size" {
+        if s == 0.0 { return "16px" }
+        return num_str(list_get(s, S_SIZE())) + "px"
+    }
+    if prop == "direction" { return "ltr" }
+    if prop == "box-sizing" { return "content-box" }
+    if prop == "pointer-events" { return "auto" }
+    if prop == "overflow" || prop == "overflow-x" || prop == "overflow-y" { return "visible" }
+    if prop == "z-index" { return "auto" }
+    if prop == "transform" || prop == "animation-name" { return "none" }
+    if prop == "transition-duration" || prop == "animation-duration" { return "0s" }
+    return ""
+}
+
+fn lj_style_decl(style, prop) {
+    if style == "" { return "" }
+    bind decls = str_split(style, ";")
+    bind k = 0.0
+    while k < len(decls) {
+        bind d = list_get(decls, k)
+        bind c = str_find(d, ":")
+        if c > 0.0 && str_lower(str_trim(str_slice(d, 0.0, c))) == prop { return str_trim(str_replace(str_slice(d, c + 1.0, str_len(d)), "!important", "")) }
+        bind k = k + 1.0
+    }
+    return ""
+}
+
+# ── applying the journal ──
+
+fn lj_unlink(c) {
+    bind p = n_par(c)
+    if p < 0.0 { return 0.0 }
+    bind prev = 0.0 - 1.0
+    bind x = n_first(p)
+    while x >= 0.0 && x != c {
+        bind prev = x
+        bind x = n_next(x)
+    }
+    if x == c {
+        if prev < 0.0 { st_lset("n_first", p, n_next(c)) } else { st_lset("n_next", prev, n_next(c)) }
+        if st_lget("n_last", p) == c { st_lset("n_last", p, prev) }
+    }
+    st_lset("n_next", c, 0.0 - 1.0)
+    st_lset("n_par", c, 0.0 - 2.0)
+    return 0.0
+}
+
+fn lj_link(p, c, before) {
+    if c == p || c <= 0.0 || p < 0.0 { return 0.0 }
+    lj_unlink(c)
+    st_lset("n_par", c, p)
+    if before < 0.0 || n_par(before) != p {
+        bind l = st_lget("n_last", p)
+        if l < 0.0 { st_lset("n_first", p, c) } else { st_lset("n_next", l, c) }
+        st_lset("n_last", p, c)
+    } else {
+        bind prev = 0.0 - 1.0
+        bind x = n_first(p)
+        while x >= 0.0 && x != before {
+            bind prev = x
+            bind x = n_next(x)
+        }
+        st_lset("n_next", c, before)
+        if prev < 0.0 { st_lset("n_first", p, c) } else { st_lset("n_next", prev, c) }
+    }
+    return 0.0
+}
+
+fn lj_set_kids(p, kids) {
+    if p >= 0.0 {
+        bind c = n_first(p)
+        while c >= 0.0 {
+            bind nx = n_next(c)
+            st_lset("n_par", c, 0.0 - 2.0)
+            st_lset("n_next", c, 0.0 - 1.0)
+            bind c = nx
+        }
+        st_lset("n_first", p, 0.0 - 1.0)
+        st_lset("n_last", p, 0.0 - 1.0)
+    }
+    bind k = 0.0
+    while k < len(kids) {
+        if p >= 0.0 { lj_link(p, list_get(kids, k), 0.0 - 1.0) } else { lj_unlink(list_get(kids, k)) }
+        bind k = k + 1.0
+    }
+    return 0.0
+}
+
+fn lj_apply(j) {
+    bind n = len(j)
+    bind i = 0.0
+    bind op = ""
+    bind changed = false
+    while i < n {
+        bind op = list_get(j, i)
+        if op == "c" {
+            bind id = h_add(0.0 - 2.0, list_get(j, i + 2.0), "", "")
+            if id != list_get(j, i + 1.0) { lj_log("node ids out of step (" + num_str(id) + " / " + num_str(list_get(j, i + 1.0)) + ")") }
+            bind i = i + 3.0
+        } else if op == "t" {
+            bind id = h_add(0.0 - 2.0, "#text", list_get(j, i + 2.0), "")
+            if id != list_get(j, i + 1.0) { lj_log("node ids out of step (" + num_str(id) + " / " + num_str(list_get(j, i + 1.0)) + ")") }
+            bind i = i + 3.0
+        } else if op == "a" {
+            lj_link(list_get(j, i + 1.0), list_get(j, i + 2.0), list_get(j, i + 3.0))
+            bind changed = true
+            bind i = i + 4.0
+        } else if op == "r" {
+            lj_unlink(list_get(j, i + 1.0))
+            bind changed = true
+            bind i = i + 2.0
+        } else if op == "A" {
+            st_lset("n_attr", list_get(j, i + 1.0), list_get(j, i + 2.0))
+            bind changed = true
+            bind i = i + 3.0
+        } else if op == "x" {
+            bind nd = list_get(j, i + 1.0)
+            if n_tag(nd) == "textarea" { f_set_value(nd, list_get(j, i + 2.0)) } else { st_lset("n_txt", nd, list_get(j, i + 2.0)) }
+            bind changed = true
+            bind i = i + 3.0
+        } else if op == "v" {
+            f_set_value(list_get(j, i + 1.0), list_get(j, i + 2.0))
+            bind changed = true
+            bind i = i + 3.0
+        } else if op == "k" {
+            f_set_checked(list_get(j, i + 1.0), list_get(j, i + 2.0) > 0.5)
+            bind changed = true
+            bind i = i + 3.0
+        } else if op == "s" {
+            st_set("fs:" + num_str(list_get(j, i + 1.0)), list_get(j, i + 2.0))
+            bind changed = true
+            bind i = i + 3.0
+        } else if op == "T" {
+            st_set("title", list_get(j, i + 1.0))
+            bind i = i + 2.0
+        } else if op == "H" {
+            bind nd = list_get(j, i + 1.0)
+            bind tp = list_get(j, i + 2.0)
+            bind code = h_attr(nd, "on" + tp)
+            if code != "" { st_lpush("lj_inl", [nd, tp, h_decode(code)]) }
+            bind i = i + 3.0
+        } else if op == "S" {
+            if st_get("dump", "") == "" { st_set("scroll", max(0.0, list_get(j, i + 2.0))) }
+            bind i = i + 3.0
+        } else if op == "f" {
+            bind nd = list_get(j, i + 1.0)
+            if f_is_text(nd) && st_get("dump", "") == "" { st_set("ffocus", nd) }
+            bind i = i + 2.0
+        } else if op == "U" {
+            # history.pushState / a #fragment: the address changes, the page stays
+            bind nu = list_get(j, i + 1.0)
+            if url_host(nu) == url_host(st_get("url", "")) {
+                st_set("url", nu)
+                if st_get("bar_focus", 0.0) < 0.5 && st_get("dump", "") == "" { p_text_set(nu) }
+            }
+            bind i = i + 2.0
+        } else if op == "N" {
+            if st_get("js_nav", "") == "" { st_set("js_nav", list_get(j, i + 1.0)) }
+            bind i = i + 2.0
+        } else if op == "B" {
+            bind i = i + 2.0
+        } else if op == "M" {
+            set_status("the page says: " + str_slice(list_get(j, i + 1.0), 0.0, 200.0))
+            bind i = i + 2.0
+        } else if op == "C" {
+            p_cookie_set(st_get("url", ""), list_get(j, i + 1.0))
+            bind i = i + 2.0
+        } else if op == "F" {
+            if st_get("js_nav", "") == "" { st_set("js_nav", "\tsubmit:" + num_str(list_get(j, i + 1.0))) }
+            bind i = i + 3.0
+        } else if op == "R" {
+            f_reset(list_get(j, i + 1.0))
+            bind changed = true
+            bind i = i + 2.0
+        } else if op == "D" {
+            lj_default_click(list_get(j, i + 1.0))
+            bind i = i + 2.0
+        } else if op == "P" {
+            bind i = i + 3.0
+        } else if op == "X" {
+            lj_net_start(list_get(j, i + 1.0), list_get(j, i + 2.0), list_get(j, i + 3.0), list_get(j, i + 4.0), list_get(j, i + 5.0))
+            bind i = i + 6.0
+        } else if op == "L" {
+            st_lpush("lj_q", ["L", list_get(j, i + 1.0), list_get(j, i + 2.0), list_get(j, i + 3.0), list_get(j, i + 4.0) > 0.5])
+            bind i = i + 5.0
+        } else if op == "E" {
+            st_lpush("lj_q", ["E", list_get(j, i + 1.0)])
+            bind i = i + 2.0
+        } else if op == "G" {
+            lj_geo_ask()
+            bind i = i + 2.0
+        } else if op == "Y" {
+            if p_arg("ljcss", "") != "" { println("CSS+ ", str_slice(list_get(j, i + 1.0), 0.0, 4000.0)) }
+            st_set("h_css", st_get("h_css", "") + "\n" + list_get(j, i + 1.0))
+            bind changed = true
+            bind i = i + 2.0
+        } else if op == "K" {
+            lj_canvas_ops(list_get(j, i + 1.0), list_get(j, i + 2.0) > 0.5, list_get(j, i + 3.0))
+            bind i = i + 4.0
+        } else if op == "O" {
+            # a shadow host / slot: what Horizon shows as its children (-1: nodes shown nowhere)
+            if p_arg("ljtrace", "") != "" { println("O ", sel(list_get(j, i + 1.0) >= 0.0, n_tag(list_get(j, i + 1.0)), "(hide)"), " ", list_get(j, i + 1.0), " <- ", len(list_get(j, i + 2.0)), " ", str_slice(n_tag(list_get(list_get(j, i + 2.0), 0.0)), 0.0, 30.0)) }
+            lj_set_kids(list_get(j, i + 1.0), list_get(j, i + 2.0))
+            bind changed = true
+            bind i = i + 3.0
+        } else if op == "Z" {
+            st_set("ce_def:" + num_str(st_get("lj_gen", 0.0)) + ":" + list_get(j, i + 1.0), 1.0)
+            bind changed = true
+            bind i = i + 2.0
+        } else if op == "W" {
+            bind tp = list_get(j, i + 1.0)
+            if str_find(" keydown keyup keypress ", " " + tp + " ") >= 0.0 { st_set("jkeys", 1.0) }
+            if str_find(" mousemove mousedown mouseup pointermove pointerdown pointerup touchstart touchend touchmove ", " " + tp + " ") >= 0.0 { st_set("jmouse", 1.0) }
+            bind i = i + 2.0
+        } else {
+            lj_log("unknown journal op " + op)
+            bind i = n
+        }
+    }
+    if changed { st_set("js_dirty", 1.0) }
+    st_set("lj_ncount", n_count())
+    # handlers set as attributes by the script: compiled once the engine is free (see lj_after)
+    return 0.0
+}
+
+# el.click() from a script: what the element does by itself
+fn lj_default_click(node) {
+    bind t = n_tag(node)
+    if t == "a" && h_attr(node, "href") != "" {
+        bind u = url_resolve(st_get("url", ""), h_decode(h_attr(node, "href")))
+        if !str_starts_with(str_lower(u), "javascript:") && st_get("js_nav", "") == "" { st_set("js_nav", u) }
+        return 0.0
+    }
+    if (t == "button" || (t == "input" && (f_type(node) == "submit" || f_type(node) == "image"))) && f_type(node) != "button" && str_lower(h_attr(node, "type")) != "button" && str_lower(h_attr(node, "type")) != "reset" {
+        bind f = f_form_of(node)
+        if f >= 0.0 && st_get("js_nav", "") == "" { st_set("js_nav", "\tsubmit:" + num_str(f)) }
+    }
+    return 0.0
+}
+
+# work the engine left for when it is not running
+fn lj_after() {
+    while st_llen("lj_inl") > 0.0 {
+        bind it = st_lget("lj_inl", 0.0)
+        st_ldel("lj_inl", 0.0)
+        lj_inline_one(list_get(it, 0.0), list_get(it, 1.0), list_get(it, 2.0))
+    }
+    lj_run_queued()
+    return 0.0
+}
+
+# ── fetch / XMLHttpRequest ──
+
+fn lj_net_start(id, method, u, headers, body) {
+    bind page = st_get("url", "")
+    bind ok = str_starts_with(u, "http") && lj_same_party(page, u)
+    if ok && lj_telemetry(u) {
+        # a report about the person: answered as if sent, never sent
+        st_lpush("lj_net_id", id)
+        st_lpush("lj_net_req", "drop")
+        st_lpush("lj_net_url", u)
+        return 0.0
+    }
+    if !ok {
+        st_set("js_blocked", st_get("js_blocked", 0.0) + 1.0)
+        lj_log("request to another site refused: " + str_slice(u, 0.0, 100.0))
+        st_lpush("lj_net_id", id)
+        st_lpush("lj_net_req", "refused")
+        st_lpush("lj_net_url", u)
+        return 0.0
+    }
+    bind hs = headers
+    if hs != "" { bind hs = hs + "\n" }
+    bind hs = hs + "X-Horizon-Jar: 1"
+    bind req = http_request_async(method, u, hs, body)
+    st_lpush("lj_net_id", id)
+    st_lpush("lj_net_req", req)
+    st_lpush("lj_net_url", u)
+    return 0.0
+}
+
+# answers that arrived: hand them to the page
+fn lj_net_poll() {
+    bind n = st_llen("lj_net_id")
+    if n < 0.5 { return 0.0 }
+    bind keep_id = []
+    bind keep_req = []
+    bind keep_url = []
+    bind done = []
+    bind k = 0.0
+    while k < n {
+        bind req = st_lget("lj_net_req", k)
+        bind r = ""
+        if req == "drop" { bind r = "204\n" }
+        else if req == "refused" { bind r = "0\nrefused: Horizon lets pages reach only their own site" }
+        else { bind r = http_req_poll(req) }
+        if r == "" {
+            bind keep_id = list_push(keep_id, st_lget("lj_net_id", k))
+            bind keep_req = list_push(keep_req, req)
+            bind keep_url = list_push(keep_url, st_lget("lj_net_url", k))
+        } else {
+            bind nl = str_find(r, "\n")
+            bind code = to_number(str_slice(r, 0.0, nl))
+            bind done = list_push(done, [st_lget("lj_net_id", k), code, st_lget("lj_net_url", k), str_slice(r, nl + 1.0, str_len(r))])
+        }
+        bind k = k + 1.0
+    }
+    st_lclear("lj_net_id")
+    st_lclear("lj_net_req")
+    st_lclear("lj_net_url")
+    bind k = 0.0
+    while k < len(keep_id) {
+        st_lpush("lj_net_id", list_get(keep_id, k))
+        st_lpush("lj_net_req", list_get(keep_req, k))
+        st_lpush("lj_net_url", list_get(keep_url, k))
+        bind k = k + 1.0
+    }
+    bind k = 0.0
+    while k < len(done) {
+        bind d = list_get(done, k)
+        bind s = lj_call("__hz_net", [list_get(d, 0.0), list_get(d, 1.0), list_get(d, 2.0), list_get(d, 3.0)], LJ_EVENT_STEPS())
+        if list_get(s, 0.0) == "done" { lj_note_due(list_get(s, 1.0)) }
+        bind k = k + 1.0
+    }
+    return 0.0
+}
+
+# ── events, timers, the pointer and keys ──
+
+fn lj_field_value(node) {
+    if node < 0.0 { return "" }
+    bind t = n_tag(node)
+    if t == "input" || t == "textarea" { return f_value(node) }
+    if t == "select" { return f_select_index(node) }
+    return ""
+}
+
+# fire `type` at `node` (-1: the document); true when a handler prevented the default
+fn js_dispatch(node, type) {
+    return lj_event([type, node, "", "", 0.0, 0.0, 0.0, 0.0, 0.0, lj_field_value(node), sel(node >= 0.0 && n_tag(node) == "input", f_checked(node), false), false, false, false, false, st_get("js_gesture", 0.0) > 0.5])
+}
+
+fn lj_event(a) {
+    if !lj_on() || st_get("lj_alive", 0.0) < 0.5 { return false }
+    bind s = lj_call("__hz_event", [a], LJ_EVENT_STEPS())
+    lj_after()
+    if list_get(s, 0.0) != "done" { return false }
+    bind r = list_get(s, 1.0)
+    lj_note_due(list_get(r, 1.0))
+    return list_get(r, 0.0) > 0.5
+}
+
+fn js_take_nav() {
+    bind u = st_get("js_nav", "")
+    if u == "" { return false }
+    st_set("js_nav", "")
+    if str_starts_with(u, "\tsubmit:") {
+        f_submit(to_number(str_slice(u, 8.0, str_len(u))), 0.0 - 1.0, true)
+        return true
+    }
+    load(u, true)
+    return true
+}
+
+fn js_tick(now) {
+    if !lj_on() || st_get("lj_alive", 0.0) < 0.5 { return 0.0 }
+    lj_net_poll()
+    lj_geo_resolve()
+    lj_after()
+    bind due = st_get("lj_due", 0.0 - 1.0)
+    if p_arg("ljtrace", "") != "" { println("tick due=", due, " alive=", st_get("lj_alive", 0.0)) }
+    # dump mode (tests) lets each frame take its 16 ms so the page's timers come due
+    if st_get("dump", "") != "" { sleep_ms(16.0) }
+    if due >= 0.0 {
+        bind s = lj_call("__hz_tick", [st_get("scroll", 0.0)], LJ_TICK_STEPS())
+        if list_get(s, 0.0) == "done" { lj_note_due(list_get(s, 1.0)) }
+        lj_after()
+    }
+    return 0.0
+}
+
+fn js_by_id(id) {
+    if id == "" { return 0.0 - 1.0 }
+    bind n = n_count()
+    bind k = 0.0
+    while k < n {
+        if n_tag(k) != "#text" && n_attrs(k) != "" {
+            if h_attr(k, "id") == id && lj_attached(k) { return k }
+        }
+        bind k = k + 1.0
+    }
+    return 0.0 - 1.0
+}
+
+fn lj_attached(node) {
+    bind n = node
+    bind steps = 0.0
+    while n > 0.0 && steps < 400.0 {
+        bind n = n_par(n)
+        bind steps = steps + 1.0
+    }
+    return n == 0.0
+}
+
+fn jd_key_name(k) {
+    if k == "left" { return "ArrowLeft" }
+    if k == "right" { return "ArrowRight" }
+    if k == "up" { return "ArrowUp" }
+    if k == "down" { return "ArrowDown" }
+    if k == "space" { return " " }
+    if k == "enter" { return "Enter" }
+    if k == "escape" { return "Escape" }
+    if k == "backspace" { return "Backspace" }
+    if k == "tab" { return "Tab" }
+    return k
+}
+
+fn jd_key_code(k) {
+    if k == "left" { return 37.0 }
+    if k == "up" { return 38.0 }
+    if k == "right" { return 39.0 }
+    if k == "down" { return 40.0 }
+    if k == "space" { return 32.0 }
+    if k == "enter" { return 13.0 }
+    if k == "escape" { return 27.0 }
+    if k == "backspace" { return 8.0 }
+    if k == "tab" { return 9.0 }
+    return to_number(str_find("0123456789", k)) + sel(str_find("0123456789", k) >= 0.0, 48.0, 0.0) + sel(str_find("abcdefghijklmnopqrstuvwxyz", k) >= 0.0, 65.0 + str_find("abcdefghijklmnopqrstuvwxyz", k), 0.0)
+}
+
+fn lj_key(type, k) {
+    bind code = "Key" + str_upper(k)
+    if str_len(k) > 1.0 { bind code = jd_key_name(k) }
+    if k == "space" { bind code = "Space" }
+    if str_find("0123456789", k) >= 0.0 { bind code = "Digit" + k }
+    bind shift = key_down("lshift") || key_down("rshift")
+    lj_event([type, st_get("ffocus", 0.0 - 1.0), jd_key_name(k), code, jd_key_code(k), 0.0, 0.0, 0.0, 0.0, "", false, shift, ctrl_down(), false, false, true])
+    return 0.0
+}
+
+# keydown / keyup for the keys games use; true when the page wants the arrows / space for itself
+fn js_keys() {
+    if st_get("jkeys", 0.0) < 0.5 { return false }
+    bind keys = ["left", "right", "up", "down", "space", "enter", "escape", "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p", "q", "r", "s", "t", "u", "v", "w", "x", "y", "z", "0", "1", "2", "3", "4", "5", "6", "7", "8", "9"]
+    bind k = 0.0
+    while k < len(keys) {
+        bind name = list_get(keys, k)
+        bind was = st_get("jkd:" + name, 0.0) > 0.5
+        bind now = key_down(name)
+        if now && !was { lj_key("keydown", name) }
+        if !now && was { lj_key("keyup", name) }
+        st_set("jkd:" + name, sel(now, 1.0, 0.0))
+        bind k = k + 1.0
+    }
+    return true
+}
+
+fn js_mouse(node, px, py, ix, iy, down, pressed, released) {
+    if st_get("jmouse", 0.0) < 0.5 { return 0.0 }
+    bind moved = px != st_get("jm_x", 0.0 - 1.0) || py != st_get("jm_y", 0.0 - 1.0)
+    st_set("jm_x", px)
+    st_set("jm_y", py)
+    bind cy = py - st_get("scroll", 0.0)
+    bind b = sel(down, 1.0, 0.0)
+    if moved {
+        lj_event(["mousemove", node, "", "", 0.0, px, cy, 0.0, b, "", false, false, false, false, false, false])
+        lj_event(["pointermove", node, "", "", 0.0, px, cy, 0.0, b, "", false, false, false, false, false, false])
+    }
+    if pressed {
+        lj_event(["pointerdown", node, "", "", 0.0, px, cy, 0.0, 1.0, "", false, false, false, false, false, true])
+        lj_event(["mousedown", node, "", "", 0.0, px, cy, 0.0, 1.0, "", false, false, false, false, false, true])
+    }
+    if released {
+        lj_event(["pointerup", node, "", "", 0.0, px, cy, 0.0, 0.0, "", false, false, false, false, false, true])
+        lj_event(["mouseup", node, "", "", 0.0, px, cy, 0.0, 0.0, "", false, false, false, false, false, true])
+    }
+    return 0.0
+}
+
+# ── the location question ──
+
+fn lj_geo_ask() {
+    bind host = url_host(st_get("url", ""))
+    if host == "" { bind host = st_get("url", "this page") }
+    bind d = st_get("perm_geo:" + host, "")
+    if d == "" {
+        st_set("perm_ask", host)
+        set_status(host + " wants to know your location: answer in the bar under the toolbar")
+    } else {
+        st_set("geo_due", 1.0)
+    }
+    return 0.0
+}
+
+fn js_geo_answer(allow) {
+    bind host = st_get("perm_ask", "")
+    if host == "" { return 0.0 }
+    st_set("perm_geo:" + host, sel(allow, "allow", "block"))
+    st_set("perm_ask", "")
+    st_set("geo_due", 1.0)
+    set_status(sel(allow, "location allowed for " + host + " (this window only)", "location blocked for " + host))
+    return 0.0
+}
+
+fn lj_geo_resolve() {
+    if st_get("geo_due", 0.0) < 0.5 { return 0.0 }
+    st_set("geo_due", 0.0)
+    bind host = url_host(st_get("url", ""))
+    if host == "" { bind host = st_get("url", "this page") }
+    # no device here has a location source yet: an allowed page hears "position unavailable"
+    lj_call("__hz_geo", [st_get("perm_geo:" + host, "") == "allow"], LJ_EVENT_STEPS())
+    return 0.0
+}
+
+# ── <canvas> ──
+
+fn lj_cv_key(node) { return "lco:" + num_str(st_get("lj_gen", 0.0)) + ":" + num_str(node) }
+
+fn lj_color(s) {
+    if s == "" { return 0.0 - 2.0 }
+    bind c = c_color(str_lower(s))
+    if c < 0.0 { return 0.0 - 1.0 }
+    return c
+}
+
+fn lj_canvas_ops(node, wipe, ops) {
+    bind key = lj_cv_key(node)
+    if wipe { st_lclear(key) }
+    bind k = 0.0
+    while k < len(ops) {
+        bind o = list_get(ops, k)
+        bind kind = list_get(o, 0.0)
+        if kind == "rect" || kind == "srect" || kind == "clear" {
+            bind col = lj_color(list_get(o, 5.0))
+            if col != 0.0 - 1.0 { st_lpush(key, [sel(kind == "srect", "srect", "rect"), list_get(o, 1.0), list_get(o, 2.0), list_get(o, 3.0), list_get(o, 4.0), col, list_get(o, 6.0), list_get(o, 7.0)]) }
+        } else if kind == "disc" {
+            bind col = lj_color(list_get(o, 4.0))
+            if col >= 0.0 { st_lpush(key, ["disc", list_get(o, 1.0), list_get(o, 2.0), list_get(o, 3.0), col, list_get(o, 5.0)]) }
+        } else if kind == "poly" {
+            bind col = lj_color(list_get(o, 2.0))
+            if col >= 0.0 { st_lpush(key, ["poly", list_get(o, 1.0), col, list_get(o, 3.0)]) }
+        } else if kind == "lines" {
+            bind col = lj_color(list_get(o, 2.0))
+            if col >= 0.0 { st_lpush(key, ["lines", list_get(o, 1.0), col, list_get(o, 3.0), list_get(o, 4.0)]) }
+        } else if kind == "text" {
+            bind col = lj_color(list_get(o, 4.0))
+            if col >= 0.0 { st_lpush(key, ["text", list_get(o, 1.0), list_get(o, 2.0), list_get(o, 3.0), col, list_get(o, 5.0), list_get(o, 6.0), list_get(o, 7.0)]) }
+        }
+        bind k = k + 1.0
+    }
+    if st_llen(key) > 12000.0 { st_lclear(key) }
+    return 0.0
+}
+
+fn js_canvas_ops(node) { return st_llen(lj_cv_key(node)) }
+
+fn js_draw_canvas(node, x, y, w, h) {
+    bind key = lj_cv_key(node)
+    bind n = st_llen(key)
+    px_clip(x, y, w, h)
+    bind k = 0.0
+    bind f = ui_font()
+    while k < n {
+        bind op = st_lget(key, k)
+        bind kind = list_get(op, 0.0)
+        if kind == "rect" || kind == "srect" {
+            bind col = list_get(op, 5.0)
+            if col == 0.0 - 2.0 { bind col = st_get("page_bg", C_VIEW()) }
+            if kind == "rect" {
+                px_rect(x + list_get(op, 1.0), y + list_get(op, 2.0), list_get(op, 3.0), list_get(op, 4.0), col, list_get(op, 6.0))
+            } else {
+                px_outline(x + list_get(op, 1.0), y + list_get(op, 2.0), list_get(op, 3.0), list_get(op, 4.0), col, list_get(op, 6.0))
+                if list_get(op, 7.0) >= 2.0 { px_outline(x + list_get(op, 1.0) + 1.0, y + list_get(op, 2.0) + 1.0, list_get(op, 3.0) - 2.0, list_get(op, 4.0) - 2.0, col, list_get(op, 6.0)) }
+            }
+        } else if kind == "disc" {
+            px_disc(x + list_get(op, 1.0), y + list_get(op, 2.0), list_get(op, 3.0), list_get(op, 4.0), list_get(op, 5.0))
+        } else if kind == "poly" {
+            cv_draw_poly(list_get(op, 1.0), x, y, list_get(op, 2.0))
+        } else if kind == "lines" {
+            cv_draw_lines(list_get(op, 1.0), x, y, list_get(op, 2.0), list_get(op, 3.0), list_get(op, 4.0))
+        } else if kind == "text" {
+            bind t = list_get(op, 5.0)
+            bind size = list_get(op, 3.0)
+            bind tx = x + list_get(op, 1.0)
+            bind al = list_get(op, 6.0)
+            if al == "center" { bind tx = tx - font_width(f, size, t) / 2.0 }
+            if al == "right" || al == "end" { bind tx = tx - font_width(f, size, t) }
+            bind bl = list_get(op, 7.0)
+            bind ty = y + list_get(op, 2.0) - size * 0.95
+            if bl == "top" || bl == "hanging" { bind ty = y + list_get(op, 2.0) - size * 0.2 }
+            if bl == "middle" { bind ty = y + list_get(op, 2.0) - size * 0.6 }
+            if bl == "bottom" || bl == "ideographic" { bind ty = y + list_get(op, 2.0) - size * 1.15 }
+            px_text(f, tx, ty, size, list_get(op, 4.0), t)
+        }
+        bind k = k + 1.0
+    }
+    px_unclip()
+    return 0.0
+}
+
+fn cv_draw_poly(pts, ox, oy, col) {
+    bind n = len(pts) / 2.0
+    bind k = 1.0
+    bind x0 = ox + list_get(pts, 0.0)
+    bind y0 = oy + list_get(pts, 1.0)
+    while k + 1.0 < n {
+        g_tri(x0, y0, ox + list_get(pts, k * 2.0), oy + list_get(pts, k * 2.0 + 1.0), ox + list_get(pts, k * 2.0 + 2.0), oy + list_get(pts, k * 2.0 + 3.0), col)
+        bind k = k + 1.0
+    }
+    return 0.0
+}
+
+fn cv_draw_lines(pts, ox, oy, col, al, lw) {
+    bind n = len(pts) / 2.0
+    bind k = 0.0
+    while k + 1.0 < n {
+        bind x0 = ox + list_get(pts, k * 2.0)
+        bind y0 = oy + list_get(pts, k * 2.0 + 1.0)
+        bind x1 = ox + list_get(pts, k * 2.0 + 2.0)
+        bind y1 = oy + list_get(pts, k * 2.0 + 3.0)
+        px_line(x0, y0, x1, y1, col, al)
+        if lw >= 1.5 {
+            bind d = max(0.001, sqrt((x1 - x0) * (x1 - x0) + (y1 - y0) * (y1 - y0)))
+            bind nx = (y0 - y1) / d
+            bind ny = (x1 - x0) / d
+            bind o = 0.0 - (lw - 1.0) / 2.0
+            while o <= (lw - 1.0) / 2.0 {
+                if o != 0.0 { px_line(x0 + nx * o, y0 + ny * o, x1 + nx * o, y1 + ny * o, col, al) }
+                bind o = o + 1.0
+            }
+        }
+        bind k = k + 1.0
+    }
+    return 0.0
+}

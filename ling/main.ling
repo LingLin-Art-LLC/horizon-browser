@@ -1,0 +1,25 @@
+# Horizon - a private web browser written in Ling (PC entry: ling run ling/main.ling).
+#   ling run ling/main.ling --url https://example.com
+#   ling run ling/main.ling --dump https://example.com    (no window: prints the laid-out text)
+#   ling run ling/main.ling --dump file:assets/test/script.html --frames 30 --click inc
+# The LingOS image compiles ling/main_os.ling instead (same browser, LingOS platform layer).
+# The PC build needs a `ling` built with the web feature for http_get (see plat.ling).
+
+use "plat.ling"
+use "ui.ling"
+use "html.ling"
+use "css.ling"
+use "layout.ling"
+use "lingjs.ling"
+use "select.ling"
+use "vault.ling"
+use "keychain.ling"
+use "discord.ling"
+use "youtube.ling"
+use "spotify.ling"
+use "apps.ling"
+use "app.ling"
+
+bind start = do {
+    app_main()
+}

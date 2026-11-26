@@ -1,0 +1,21 @@
+<!DOCTYPE html><html><head><title>Forms test</title>
+<style>body{font-family:sans-serif;margin:24px}form{border:1px solid #888;padding:12px;margin:0 0 16px;max-width:420px}label{display:block;margin:6px 0 2px}input{width:260px;padding:4px}</style></head><body>
+<h1>Vault test</h1>
+<form id="login" action="about:echo" method="get">
+<label>Email or username</label><input type="text" name="login" autocomplete="username">
+<label>Password</label><input type="password" name="password" autocomplete="current-password">
+<p><button type="submit">Sign in</button></p>
+</form>
+<form id="otp" action="about:echo">
+<label>Authentication code</label><input type="text" name="otp" autocomplete="one-time-code" inputmode="numeric">
+</form>
+<form id="ship" action="about:echo">
+<label>Full name</label><input name="fullname" autocomplete="name">
+<label>Email</label><input type="email" name="email">
+<label>Phone</label><input type="tel" name="phone">
+<label>Street address</label><input name="address1">
+<label>City</label><input name="city">
+<label>ZIP</label><input name="zip">
+<p><button type="submit">Ship it</button></p>
+</form>
+</body></html>

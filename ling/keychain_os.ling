@@ -1,0 +1,15 @@
+# ── the keychain on LingOS: the kernel already is one ──
+# The vault (vault.rs) is sealed with the LingOS account password and asked for on every fill; the
+# cookie jar (cookies.rs) is kept sealed on the card. So there is nothing to unlock when Horizon opens,
+# and these are the PC keychain's (keychain.ling) entry points doing nothing.
+
+fn kc_on() { return false }
+fn kc_gate() { return 0.0 }
+fn kc_tick() { return 0.0 }
+fn kc_shutdown() { return 0.0 }
+fn kc_vault_text() { return "" }
+fn kc_vault_set(text) { return false }
+fn kc_app_get(k) { return "" }
+fn kc_app_set(k, v) { return false }
+fn kc_owns(url) { return str_starts_with(url, "about:keychain") }
+fn kc_route(url) { return "<!DOCTYPE html><html><head><title>Keychain</title></head><body><h1>Keychain</h1><p>On LingOS your logins live in the <a href=\"about:vault\">vault</a>, sealed with your LingOS password, and the sites' cookies are kept sealed on the card.</p></body></html>" }

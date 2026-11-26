@@ -1,0 +1,75 @@
+<!DOCTYPE html>
+<html>
+<head>
+<title>Horizon script test</title>
+<style>
+  body { background: #ffffff; color: #222; font-family: sans-serif; }
+  .box { background-color: #eef3ff; padding: 10px; margin: 8px 0; }
+  #out { color: #0a6; font-weight: bold; }
+</style>
+</head>
+<body>
+<h1>Sandboxed scripts</h1>
+<p>Everything below is driven by the page's own script, run by Horizon's Ling interpreter.</p>
+
+<div class="box">
+  <p>Counter: <span id="count">0</span></p>
+  <button id="inc">Add one</button>
+  <button id="reset" onclick="resetCount()">Reset</button>
+</div>
+
+<div class="box">
+  <canvas id="c" width="320" height="120"></canvas>
+</div>
+
+<form id="f" action="about:echo" method="get">
+  <p>Name: <input type="text" name="name" id="name" placeholder="your name"></p>
+  <p><input type="checkbox" name="tea" value="yes"> tea please</p>
+  <p><input type="submit" value="Send"></p>
+</form>
+<p id="out">waiting</p>
+
+<noscript><p>This line shows only when scripts are off.</p></noscript>
+
+<script>
+var count = 0;
+function show() { document.getElementById("count").textContent = String(count); }
+function resetCount() { count = 0; show(); }
+document.getElementById("inc").addEventListener("click", function () {
+  count += 1;
+  show();
+  if (count >= 3) { document.getElementById("out").style.color = "#c30"; }
+});
+
+var cv = document.getElementById("c");
+var ctx = cv.getContext("2d");
+var t = 0;
+function frame() {
+  ctx.fillStyle = "#101820";
+  ctx.fillRect(0, 0, cv.width, cv.height);
+  for (let i = 0; i < 6; i++) {
+    const x = 30 + i * 50 + Math.sin(t / 15 + i) * 12;
+    const y = 60 + Math.cos(t / 20 + i * 0.7) * 30;
+    ctx.fillStyle = ["#e53", "#f80", "#fd4", "#4c7", "#3ae", "#96d"][i];
+    ctx.beginPath();
+    ctx.arc(x, y, 12, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  ctx.fillStyle = "#fff";
+  ctx.font = "14px sans-serif";
+  ctx.fillText("frame " + t, 8, 112);
+  t++;
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+
+document.getElementById("f").addEventListener("submit", function (e) {
+  var n = document.getElementById("name").value;
+  if (n === "") {
+    e.preventDefault();
+    document.getElementById("out").textContent = "type a name first";
+  }
+});
+</script>
+</body>
+</html>

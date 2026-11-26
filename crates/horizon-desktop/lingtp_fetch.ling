@@ -1,0 +1,23 @@
+# lingtp_fetch.ling — a one-shot lingtp:// GET or POST, used as a subprocess
+# by horizon-desktop. Deliberately does the real PQ handshake (ML-DSA-87 +
+# hybrid KEM + XChaCha20 + DICE-42) via the interpreter's own lingtp_get/
+# lingtp_post builtins rather than reimplementing the wire protocol in Rust
+# -- this way horizon-desktop is always talking to the exact same canonical
+# implementation lingtp_serve uses, never a second, potentially-diverging
+# one. Prints ONLY the response body to stdout (nothing else), so the
+# calling process can capture it cleanly.
+
+bind start = do {
+    bind host = cli_arg("host", "127.0.0.1")
+    bind port = to_number(cli_arg("port", "7780"))
+    bind path = cli_arg("path", "/")
+    bind method = cli_arg("method", "get")
+    bind post_body = cli_arg("body", "")
+    bind resp = if method == "post" { lingtp_post(host, port, path, post_body) } else { lingtp_get(host, port, path) }
+    bind status = lingtp_get_status()
+    if status != 1 {
+        print("LINGTP_FETCH_ERROR status=", status)
+    } else {
+        print(resp)
+    }
+}
